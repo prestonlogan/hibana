@@ -13,12 +13,16 @@ from tests.qsa_fixture import TextCtx
 @pytest.mark.parametrize("rows", [1, 3, 16, 40])  # up to 16 rows: the split-K decode path
 def test_sparse_attention_matches_torch(rows):
     from hibana.kernels.qsa import sparse_attention
-    g = torch.Generator(device="cuda").manual_seed(rows)
+    g = torch.Generator(device="cuda").manual_seed(0)
     pages, heads, kv_heads, dim, width = 3000, 24, 2, 256, 2051
     k_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
     v_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
     q = torch.randn(rows, heads, dim, generator=g, device="cuda").to(torch.bfloat16)
     counts = torch.randint(1, width + 1, (rows,), generator=g, device="cuda").to(torch.int32)
+    if rows <= 16:
+        counts[0] = 1  # Only one split has any pages.
+        if rows > 1:
+            counts[-1] = width
     sel = torch.full((rows, width), -1, dtype=torch.int32, device="cuda")
     for r in range(rows):
         sel[r, : counts[r]] = torch.randperm(pages, generator=g, device="cuda")[: counts[r]].to(torch.int32)

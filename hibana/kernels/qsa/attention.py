@@ -263,26 +263,12 @@ def _sparse_gqa_merge_kernel(
     denom = 0.0
     for sp in tl.static_range(NUM_SPLITS):
         lse = tl.load(part_lse + sp * spl_s + m * spl_m + h * spl_h)
-        w = tl.where(lse > -1e30, tl.math.exp2(lse - max_lse), 0.0)
-        po = tl.load(part_o + sp * spo_s + m * spo_m + h * spo_h + offs_d * spo_d)
+        valid = lse > -float("inf")
+        w = tl.where(valid, tl.math.exp2(lse - max_lse), 0.0)
+        po = tl.load(part_o + sp * spo_s + m * spo_m + h * spo_h + offs_d * spo_d, mask=valid, other=0.0)
         acc += w * po
         denom += w
     tl.store(out + m * so_m + h * so_h + offs_d * so_d, (acc / tl.maximum(denom, 1e-30)).to(out.dtype.element_ty))
-
-
-_SPLITK_WS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-def _splitk_ws(device: torch.device, heads: int, dim: int, splits: int = 8, max_rows: int = 16):
-    key = (device, heads, dim, splits)
-    ws = _SPLITK_WS.get(key)
-    if ws is None:
-        ws = (
-            torch.empty((splits, max_rows, heads, dim), device=device, dtype=torch.float32),
-            torch.empty((splits, max_rows, heads), device=device, dtype=torch.float32),
-        )
-        _SPLITK_WS[key] = ws
-    return ws
 
 
 def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor, pages: torch.Tensor, counts: torch.Tensor,
@@ -319,7 +305,9 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
     # pages eight ways and merge the partial softmaxes by their log-sum-exp.
     if 1 <= rows <= 16 and pages.shape[-1] >= 256:
         num_splits = 8
-        part_o, part_lse = _splitk_ws(q.device, heads, dim, num_splits, 16)
+        # Per-call scratch keeps eager streams and captured graphs independent.
+        part_o = torch.empty((num_splits, rows, heads, dim), device=q.device, dtype=torch.float32)
+        part_lse = torch.empty((num_splits, rows, heads), device=q.device, dtype=torch.float32)
         _sparse_gqa_splitk_kernel[(num_splits, rows * kv_heads)](
             q, k_pool, v_pool, part_o, part_lse, pages, counts, scale, pages.shape[-1],
             q.stride(0), q.stride(1), q.stride(2),

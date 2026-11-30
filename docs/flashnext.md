@@ -62,7 +62,8 @@ key live in its KV page (`KvPool.page_aux`, so they follow pages through the pre
 SSD tier). A row past the budget scores the visible groups, keeps the top 512 plus its pending tail and
 attends over those pages through the vendored sparse kernel (`kernels/qsa/attention.py`; an NVFP4 KV pool through
 its NVFP4 variant, [operations.md](operations.md#nvfp4-kv)). Below the budget the dense path
-runs unchanged.
+runs unchanged. With FP8 KV and at most 16 query rows, the sparse attention kernel splits the page list eight
+ways when its width is at least 256 entries and merges the partial softmaxes by their log-sum-exp.
 
 Decode and verification replay CUDA graphs at every context length. Inside the budget the dense graphs run with
 graph-safe key maintenance; once any row is past it, a second set of graphs selects on the device
