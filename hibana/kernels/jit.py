@@ -51,7 +51,7 @@ def _remove_unheld_lock(lock: Path) -> int:
         os.close(fd)
 
 
-def load(name, *args, build_directory=None, **kwargs):
+def load(name, sources, *, build_directory=None, **kwargs):
     from torch.utils.cpp_extension import _get_build_directory, load as torch_load
 
     directory = Path(build_directory or _get_build_directory(name, verbose=False))
@@ -74,7 +74,7 @@ def load(name, *args, build_directory=None, **kwargs):
                 print(f"torch extension {name}: waiting for live lock owner", flush=True)
                 waiting = True
             time.sleep(1)
-        return torch_load(name, *args, build_directory=str(directory), **kwargs)
+        return torch_load(name=name, sources=sources, build_directory=str(directory), **kwargs)
 
 
 if __name__ == "__main__":
