@@ -8,12 +8,23 @@ from __future__ import annotations
 
 import torch
 
+from hibana.engine.config import current
 from hibana.kernels import ops
 from hibana.model.attention import Attention
 from hibana.model.flashnext.indexer import FlashNextIndexer
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.norm import GemmaRMSNorm
 from hibana.weights.sharding import REPLICATED, ROW_PARALLEL, ColumnParallel
+
+# HIBANA_MTP_QSA_GUIDE: the last verify's sparse-attention selection at one layer, by (rows, verify steps), for the MTP
+# head's long-context drafts (proposers/mtp.py). The tensors are the indexer's own (graph outputs), not copies.
+QSA_GUIDE: dict[tuple[int, int], tuple] = {}
+
+
+def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
+    cfg = current()
+    if selected is not None and steps and cfg.mtp_qsa_guide and layer_id == cfg.qsa_guide_layer:
+        QSA_GUIDE[int(selected[0].shape[0]), steps] = selected
 
 
 class FlashNextAttention(Attention):
@@ -53,12 +64,14 @@ class FlashNextAttention(Attention):
             if side is None or side.qsa_members is None:
                 return super().forward(x, ctx, x_q)
             selected = self.indexer.replay(x, ctx, token_pages)
+            stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
             if selected is None:  # every row inside the budget: dense attention
                 return super().forward(x, ctx, x_q)
             q, k, v, gate = self._qkv(x, ctx.rope)
             return self._sparse(q, k, v, gate, selected, ctx, token_pages)
         q, k, v, gate = self._qkv(x, ctx.rope)
         selected = self.indexer.run(x, ctx, token_pages)
+        stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
         if selected is None:  # every row sees at most the budget: the dense path is exact
             if ctx.mode == "decode":
                 ctx.kv_pool.write(self.layer_id, token_pages, k, v)

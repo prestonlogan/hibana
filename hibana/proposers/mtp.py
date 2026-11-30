@@ -8,6 +8,7 @@ import torch
 from hibana.target import DEFAULT_TARGET
 
 from hibana.engine.config import current
+from hibana.model.flashnext.attention import QSA_GUIDE
 from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerContext, ProposerRequirements
 from hibana.engine.rejection import DraftColumns, Proposal
 
@@ -18,6 +19,7 @@ class MtpState:
     last_hidden: torch.Tensor | None = None
     pending_token: int | None = None
     pending_hidden: torch.Tensor | None = None
+    qsa_guide_pages: torch.Tensor | None = None
 
 
 def draft_argmax(head, hidden: torch.Tensor) -> torch.Tensor:
@@ -96,6 +98,10 @@ class MtpProposer:
         self.with_confidence = current().trace_confidence
         cfg = current()
         self.sample = cfg.mtp_sample  # read once here: the draft graphs capture the candidates' outputs
+        self.qsa_guide = cfg.mtp_qsa_guide and cfg.spec_policy != "budget"
+        self.qsa_guide_local = cfg.mtp_qsa_guide_local
+        self.qsa_guide_width = cfg.mtp_qsa_guide_width
+        self.qsa_guide_min_context = cfg.mtp_qsa_guide_min_context
         self.sample_width = CANDIDATES
         self._rows = None  # a sampled round's `draft_rows`
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
@@ -207,7 +213,20 @@ class MtpProposer:
         drafts, confs = [], []
         hidden, token = torch.cat(hids), inputs.tokens
         for j in range(1, depth + 1):
-            kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
+            kv = []
+            # HIBANA_MTP_QSA_GUIDE: past the minimum context, the head attends to the target's last selection at one
+            # layer plus the recent window instead of the whole context; drafts only propose, so outputs are unchanged.
+            for f, r in zip(full, requests):
+                attended = f[:r.context_len - 2 + j]
+                state = self._state(r)
+                guide = state.qsa_guide_pages
+                if (self.qsa_guide and guide is not None and not getattr(r, "media", None)
+                        and r.context_len > self.qsa_guide_min_context and attended.shape[0] > self.qsa_guide_local):
+                    recent = attended[-self.qsa_guide_local:]
+                    if guide.dtype != recent.dtype:
+                        guide = guide.to(recent.dtype)
+                    attended = torch.cat([guide, recent])
+                kv.append(attended)
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
             if sampled:
                 token = self._draw(cand, requests, j - 1, laws, supports)
@@ -281,9 +300,30 @@ class MtpProposer:
             self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
             offset += len(tokens)
 
+    def _capture_qsa_guide(self, req, features, row: int, count: int) -> None:
+        """Keep the selection of this request's last accepted verify row for its next drafts (host feedback path)."""
+        if not self.qsa_guide or getattr(req, "media", None) or req.context_len <= self.qsa_guide_min_context:
+            return
+        norm = features.norm
+        if norm is None or norm.ndim < 3:
+            return
+        batch, steps = int(norm.shape[0]), int(norm.shape[1])
+        need = batch * steps
+        candidates = [(rows, entry) for (rows, width), entry in QSA_GUIDE.items()
+                      if width == steps and rows >= need and rows % steps == 0]
+        if not candidates:
+            return
+        rows, entry = min(candidates, key=lambda item: item[0])
+        flat = row * steps + min(count - 1, steps - 1)
+        if flat >= entry[0].shape[0]:
+            return
+        state = self._state(req)
+        state.qsa_guide_pages = entry[0][flat, :self.qsa_guide_width].clone()
+
     def _accepted(self, req, emitted, features, row, inputs):
         state = self._state(req)
         count = len(emitted)
+        self._capture_qsa_guide(req, features, row, count)
         start, end = req.committed_len - count, req.committed_len
         norm = features.norm[row, :count]
         hidden = torch.cat([state.pending_hidden, norm[:count - 1]])
@@ -304,7 +344,8 @@ class MtpProposer:
             b, w, d = self.context.max_batch, self.head.hidden_width, self.context.device
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
                         "rows": torch.zeros((b, self.k + 1, w), dtype=torch.bfloat16, device=d),
-                        "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d)}
+                        "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
+                        "guide": torch.zeros((b, self.qsa_guide_width), dtype=torch.int32, device=d)}
         return self._fb
 
     def accepted_prepare(self, requests):
@@ -343,6 +384,11 @@ class MtpProposer:
         self.head.write_kv(tokens[:b * steps], hidden, positions, write)
         fb["rows"][:b, :steps].copy_(rows)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
+        if self.qsa_guide:
+            entry = QSA_GUIDE.get((b * steps, steps))
+            if entry is not None:
+                guide_rows = torch.arange(b, device=starts.device) * steps + (counts - 1).clamp(min=0)
+                fb["guide"][:b].copy_(entry[0][guide_rows, :self.qsa_guide_width])
 
     def accepted_publish(self, requests, emitted):
         """The host half of `_accepted` after the device feedback pass landed: the pending input."""
@@ -354,6 +400,9 @@ class MtpProposer:
             if not 1 <= count <= self.k + 1 or state.draft_pos != req.committed_len - count:
                 raise ValueError("MTP feedback does not follow the pending input")
             state.last_hidden = last[i]
+            if (self.qsa_guide and not getattr(req, "media", None)
+                    and req.context_len > self.qsa_guide_min_context):
+                state.qsa_guide_pages = fb["guide"][i].clone()
             state.pending_token = None if req.finished else int(tokens[-1])
             state.pending_hidden = None if req.finished else last[i:i + 1]
             state.draft_pos = req.committed_len
