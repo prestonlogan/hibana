@@ -17,7 +17,7 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "fp8_gemv.cu"
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.engine.config import current
     arch = current().cuda_arch

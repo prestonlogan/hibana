@@ -23,7 +23,7 @@ QKV_ROWS = 24  # rows `qkv` takes (from GEMV_ROWS + 1)
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)

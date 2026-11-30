@@ -18,7 +18,7 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "gdn_verify.cu"
 
 @functools.cache
 def module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]

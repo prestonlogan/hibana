@@ -15,7 +15,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-from torch.utils.cpp_extension import load
+from hibana.kernels.jit import load
 
 from hibana.engine.config import current
 
