@@ -10,10 +10,11 @@ from tests.qsa_fixture import TextCtx
 
 
 
-def test_sparse_attention_matches_torch():
+@pytest.mark.parametrize("rows", [1, 3, 16, 40])  # up to 16 rows: the split-K decode path
+def test_sparse_attention_matches_torch(rows):
     from hibana.kernels.qsa import sparse_attention
-    g = torch.Generator(device="cuda").manual_seed(0)
-    pages, heads, kv_heads, dim, rows, width = 3000, 24, 2, 256, 40, 2051
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    pages, heads, kv_heads, dim, width = 3000, 24, 2, 256, 2051
     k_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
     v_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
     q = torch.randn(rows, heads, dim, generator=g, device="cuda").to(torch.bfloat16)
