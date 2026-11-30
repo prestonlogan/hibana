@@ -20,12 +20,13 @@ if TYPE_CHECKING:
 class FeatureRequest:
     final_norm: bool = False
     layers: tuple[int, ...] = ()  # post-block residual stream, before next norm
+    attention_pages_layer: int | None = None  # one distinct layer's verify-time page selection
 
 
 class ForwardResult(TypedDict):
     norm: torch.Tensor  # bf16 [T, H], final Gemma RMSNorm output used by lm_head
     pre_norm: NotRequired[torch.Tensor]
-    features: NotRequired[dict[int, torch.Tensor]]  # requested bf16 [T, H] streams
+    features: NotRequired[dict[int, torch.Tensor]]  # by layer: bf16 activations or int32 attention pages
     input_ids: NotRequired[torch.Tensor]
     positions: NotRequired[torch.Tensor]
     embed: NotRequired[torch.Tensor]

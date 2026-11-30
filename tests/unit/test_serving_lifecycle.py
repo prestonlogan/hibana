@@ -206,6 +206,51 @@ def test_mtp_bonus_and_cached_prefix_never_read_unwritten_draft_kv(monkeypatch):
     assert ex.kv_pool.free_count == 1024
 
 
+def test_mtp_guide_uses_its_requests_last_accepted_row():
+    from hibana.engine.config import current, using
+    from hibana.engine.contracts import StepInputs, VerifiedFeatures
+    from hibana.proposers.draft_head import TargetHead
+    from hibana.proposers.mtp import MtpState
+    from hibana.target import FLASHNEXT
+
+    attended = []
+
+    def forward(tokens, hidden, positions, pages, lengths, kv_pages):
+        attended.extend(p.tolist() for p in kv_pages)
+        return hidden
+
+    def logits(hidden):
+        return torch.ones(len(hidden), 8)
+
+    device = torch.device("cpu")
+    head = SimpleNamespace(target=FLASHNEXT, bytes=0, forward=forward, head_input=lambda value: value,
+                           draft_head=TargetHead(logits))
+    with using(current().replace(mtp_qsa_guide=True, mtp_qsa_guide_width=3, mtp_qsa_guide_local=4)):
+        proposer = MtpProposer(head, ProposerContext(device, 2, 100_000), k=1)
+
+    length = 65_537
+    requests = [
+        SimpleNamespace(context_len=length, pages=torch.arange(start, start + length, dtype=torch.int32),
+                        output_ids=[1], params=SamplingParams(),
+                        proposer_state=MtpState(draft_pos=length - 1, pending_token=1, pending_hidden=torch.ones(1, 1)))
+        for start in (10, 100_000)
+    ]
+    selection = torch.tensor([[[50, 51, 52], [10, 100, 105]],
+                              [[100_010, 100_015, 100_020], [100_030, 100_035, 100_040]]], dtype=torch.int32)
+    features = VerifiedFeatures(layers={43: selection})
+    for row, (req, count) in enumerate(zip(requests, (2, 1))):
+        req.proposer_state.qsa_guide_pages = proposer._capture_qsa_guide(req, features, row, count)
+    selection.fill_(0)
+
+    pages = torch.tensor([[300_000], [300_001]], dtype=torch.int32)
+    inputs = StepInputs(torch.ones(2, dtype=torch.int64), torch.full((2,), length - 1), torch.tensor([1, 2]))
+    proposer.propose(requests, pages, inputs, graphs=False)
+    assert attended == [
+        [11, 100, 105, 65_543, 65_544, 65_545, 300_000],
+        [100_010, 100_015, 100_020, 165_533, 165_534, 165_535, 300_001],
+    ]
+
+
 def test_prefill_checkpoints_align_to_each_forward_not_absolute_positions(monkeypatch):
     """Updated from main (placement): the forward that ends a prompt places one snapshot, its last chunk end, the last
     point of its own 64-token grid before the end (main also placed a 2,048-token grid)."""

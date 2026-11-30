@@ -249,6 +249,9 @@ class FlashNext:
         hyper = torch.cat([x] * self.target.hc_count, dim=-1)
         ctx.capture = capture
         out: dict = {"input_ids": input_ids, "positions": ctx.positions}
+        guide_layer = ctx.feature_request.attention_pages_layer if ctx.mode == "verify" else None
+        if guide_layer is not None and ctx.extras is not None:
+            ctx.extras.qsa_guide_pages = None
         if capture:
             out["embed"] = x
             out["layers"] = []
@@ -264,6 +267,13 @@ class FlashNext:
                 out["features"][layer.index] = fk.stream_mean(hyper, self.target.hc_count, self.target.hidden_size)
             if capture:
                 out["layers"].append((hyper, None))
+        if guide_layer is not None:
+            pages = ctx.extras.qsa_guide_pages if ctx.extras is not None else None
+            if pages is None:
+                # Dense and selecting graphs share their output buffers.
+                width = self.target.indexer_budget + self.target.indexer_compress_ratio - 1
+                pages = input_ids.new_zeros((len(input_ids), width), dtype=torch.int32)
+            out.setdefault("features", {})[guide_layer] = pages
         # `norm` is the stream the head reads: the hyper-connected residual before the global
         # mixer (the MTP head consumes the same stream); `logits()` applies the mixer.
         out["norm"] = hyper
