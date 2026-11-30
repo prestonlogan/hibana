@@ -40,6 +40,25 @@ def test_gate_mean_and_inject(t):
     _close(fk.inject_combine(hyper, block, inj, HC, H), ref.to(torch.bfloat16))
 
 
+@pytest.mark.parametrize("rows", [1, 4, 5, 16])
+def test_cuda_hyper_mix_matches_unquantized_activation_reference(rows):
+    from hibana.kernels.hyper_mix_cuda import hyper_mix_fp8_cuda
+
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, HC * H, device="cuda", dtype=torch.bfloat16, generator=g)
+    w_down = torch.randn(320, HC * H, device="cuda", generator=g).to(torch.float8_e4m3fn)
+    w_up = torch.randn(HC * H, 320, device="cuda", generator=g).to(torch.float8_e4m3fn)
+    s_down = torch.full((), (HC * H) ** -0.5, device="cuda")
+    s_up = torch.full((), 320 ** -0.5, device="cuda")
+
+    down = F.silu((x.float() @ w_down.float().T) * s_down)
+    if rows > 4:
+        down = down.bfloat16().float()
+    up = (down @ w_up.float().T) * s_up
+    expected = (up.sigmoid() * x.float()).reshape(rows, HC, H).mean(dim=1)
+    _close(hyper_mix_fp8_cuda(x, w_down, s_down, w_up, s_up, H), expected)
+
+
 @pytest.mark.parametrize("shape", [(1, 2560), (4, 6144), (3, 640)])
 def test_quant_small_matches_draft_quant(shape):
     from hibana.kernels.draft_fp8 import quant_dynamic

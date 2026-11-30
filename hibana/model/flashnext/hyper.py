@@ -46,7 +46,7 @@ class HyperConnection:
         from hibana.engine.config import current
         from hibana.model.flashnext.linear import TrunkLinear
         self.hc, self.hidden, self.eps, self.fused = hc, hidden, eps, fused
-        self.cuda_mix_rows = min(current().hyper_mix_cuda, 16)  # the CUDA mix's row limit (0: off)
+        self.cuda_mix_rows = current().hyper_mix_cuda
         self.norm = norm.contiguous()  # [hc*hidden]
         # The fused path folds the 1/hc of silu(down(x)/hc) and sigmoid(inject(x)/hc) into the matrices
         # (a power of two: exact in BF16).

@@ -160,6 +160,8 @@ class EngineConfig:
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
+        if not 0 <= self.hyper_mix_cuda <= 16:
+            raise ValueError("HIBANA_HYPER_MIX_CUDA must be between 0 and 16")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):

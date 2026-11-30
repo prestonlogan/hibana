@@ -96,6 +96,9 @@ class FlashNext:
         self.full_target = target
         self._extras = None
         self.precision = precision or current().flashnext_trunk  # bf16 | fp8
+        mix_rows = current().hyper_mix_cuda
+        # Prefixes produced with the CUDA mix use different arithmetic from the FP8 chain.
+        self.arithmetic_identity = {"hyper_mix_cuda": mix_rows} if mix_rows else None
         # The calibrated 3-bit copies (HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT). When the checkpoint carries the
         # routed experts and HIBANA_FLASHNEXT_EXPERTS is not nvfp4, those are the only expert copy: the NVFP4
         # experts are never read. Under tensor parallelism each rank holds half of them, whole (expert parallel).
