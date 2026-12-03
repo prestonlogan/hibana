@@ -47,7 +47,7 @@ def test_unconstrained_chat_still_submits_and_returns_output(stream, controls, t
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([2], True, 'stop'))
-        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kwargs: 'ok')
         template = SimpleNamespace(render=Mock(return_value='prompt'))
         app = create_app(engine, tok, template, {})
@@ -72,7 +72,7 @@ def test_chat_without_max_tokens_may_use_the_rest_of_the_context(body, expected)
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([2], True, 'stop'))
-        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1, 1, 1]), decode=lambda ids, **kwargs: 'ok')
         template = SimpleNamespace(render=Mock(return_value='prompt'))
         app = create_app(engine, tok, template, {'context_length': 4096})
@@ -133,7 +133,7 @@ def test_chat_default_temperature_is_openais(body, expected):
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([2], True, 'stop'))
-        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kwargs: 'ok')
         app = create_app(engine, tok, SimpleNamespace(render=Mock(return_value='prompt')), {})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:

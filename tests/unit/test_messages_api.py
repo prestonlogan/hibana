@@ -51,7 +51,7 @@ def fake_engine(output='', reason='stop', chunk=3, prefix_len=0):
     for i, part in enumerate(parts):
         last = i == len(parts) - 1
         queue.put_nowait((part, last, reason if last else None))
-    ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=prefix_len))
+    ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=prefix_len, finish_reason=reason))
     return SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock(), stats=lambda: {},
                            sched=SimpleNamespace(ex=SimpleNamespace(spec=None)))
 
@@ -436,7 +436,7 @@ def test_count_tokens_matches_the_rendered_prompt():
 def test_client_disconnect_cancels_the_request(stream):
     async def scenario():
         queue = asyncio.Queue()  # the engine never produces output
-        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))
+        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason=""))
         engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock())
         app, _ = fake_app(engine)
         payload = json.dumps(body(stream=stream)).encode()
