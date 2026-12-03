@@ -121,7 +121,7 @@ def _thinking(value) -> bool | None:
     if value is None:
         return None
     kind = value.get("type") if isinstance(value, dict) else None
-    if kind in ("enabled", "adaptive"):  # budget_tokens is accepted, not enforced
+    if kind in ("enabled", "adaptive"):
         return True
     if kind == "disabled":
         return False
