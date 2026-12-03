@@ -80,6 +80,24 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+FALLBACK_GATES = (
+    "mlp_fusion", "mamba2", "flashnext_fused", "qsa/compression", "qsa/query_prep",
+    "qsa/topk_pages", "qsa/score_exact", "qsa/selection", "flashnext/indexer",
+)
+
+
+def _fallback_gates(value: str) -> tuple[str, ...]:
+    if not value.strip():
+        return ()
+    names = tuple(name.strip() for name in value.split(","))
+    if names == ("all",):
+        return FALLBACK_GATES
+    unknown = set(names).difference(FALLBACK_GATES)
+    if unknown:
+        raise ValueError(f"HIBANA_FORCE_FALLBACK: unknown gates {sorted(unknown)!r}; use a comma-separated list or all")
+    return tuple(gate for gate in FALLBACK_GATES if gate in names)
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -149,6 +167,7 @@ class EngineConfig:
     traces_max_mib: int = 32768               # HIBANA_TRACES_MAX_MIB
     trace_confidence: bool = False            # HIBANA_TRACE_CONFIDENCE: the MTP draft's confidence per drafted position in trace rounds (read when the proposer is built)
     # --- diagnostics and benchmark loader
+    force_fallback: tuple[str, ...] = ()     # HIBANA_FORCE_FALLBACK: kernel gates to hold on their generic paths
     debug_sync: bool = False                  # HIBANA_DEBUG_SYNC
     bench_verify_state: str = "snapshots"     # HIBANA_BENCH_VERIFY_STATE
     moe_keep: int = 0                         # HIBANA_MOE_KEEP=k: top experts a token is guaranteed in decode and verify (0, or k >= the top-k: all)
@@ -187,6 +206,7 @@ class EngineConfig:
             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
+            force_fallback=_fallback_gates(e.get("HIBANA_FORCE_FALLBACK", "")),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),

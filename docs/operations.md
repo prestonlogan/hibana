@@ -113,6 +113,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_SMOOTH_STREAMING` | off | With one prefill and an active decode, yield after the first chunk unless another prefill arrives |
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
+| `HIBANA_FORCE_FALLBACK` | unset | Test one or more generic paths with a comma-separated gate list or `all`. Gates are `mlp_fusion`, `mamba2`, `flashnext_fused`, `qsa/compression`, `qsa/query_prep`, `qsa/topk_pages`, `qsa/score_exact`, `qsa/selection`, and `flashnext/indexer`. The launcher resolves this before graph capture. |
 | `HIBANA_CUDA_ARCH` | `12.1a` | The architecture used for first-use CUDA builds. Set `12.0a` for the RTX PRO 6000. |
 | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |
 | `HIBANA_CLAUDE_CONFIG` | `~/.claude-hibana` | Claude Code's configuration directory under `hibana launch claude`, apart from the user's own |

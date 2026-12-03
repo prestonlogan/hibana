@@ -17,7 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from hibana.kernels._compat import supports_sm12x
+from hibana.kernels._compat import force_fallback, supports_sm12x
 
 
 @triton.jit
@@ -142,7 +142,7 @@ kernel (`_assemble_kernel`). `chunk`: rows scored and ranked per
     positions = positions.long()
     if (fused_topk and chunk is None and 2 <= rows <= 9 and (ratio, budget) == (4, 2048)
             and gcap in (65536, 65537, 65538) and table.dtype == torch.int32 and table.is_contiguous()
-            and q.is_cuda and supports_sm12x(device)):
+            and q.is_cuda and supports_sm12x(device) and not force_fallback("qsa/selection")):
         from .score_exact import load_exact_scorer
         scores = score_groups(q, aux, table, base, positions, ratio, gcap, scale, visible_only=True)
         pages = torch.empty((rows, width), dtype=torch.int32, device=device)
@@ -163,8 +163,16 @@ kernel (`_assemble_kernel`). `chunk`: rows scored and ranked per
     else:
         values = torch.empty((rows, 0), dtype=torch.float32, device=device)
         idx = torch.empty((rows, 0), dtype=torch.int64, device=device)
-    pages = torch.empty((rows, width), dtype=torch.int32, device=device)
-    counts = torch.empty((rows,), dtype=torch.int32, device=device)
+    return assemble_pages(values, idx, positions, base, table, ratio, width)
+
+
+def assemble_pages(values, idx, positions, base, table, ratio, width, out=None):
+    """Assemble ranked group indices and the visible tail into physical pages."""
+    rows, top = values.shape
+    if out is None:
+        out = (torch.empty((rows, width), dtype=torch.int32, device=values.device),
+               torch.empty((rows,), dtype=torch.int32, device=values.device))
+    pages, counts = out
     if rows:
         tp = max(1, triton.next_power_of_2(top))
         _assemble_kernel[(rows,)](values, idx, positions, base, table, pages, counts, values.stride(0), pages.stride(0), top, width,

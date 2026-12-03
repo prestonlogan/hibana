@@ -183,3 +183,41 @@ def test_qsa_build_flags_follow_cuda_arch(arch, expected):
 
     with using(EngineConfig(cuda_arch=arch)):
         assert cuda_flags()[-1] == f"-gencode=arch=compute_{expected},code=sm_{expected}"
+
+
+def test_gb10_dispatch_matches_recipe_and_force_fallback_overrides_it(monkeypatch):
+    from hibana.engine.config import EngineConfig, using
+    from hibana.kernels import flashnext_fused, mlp_fusion
+    from hibana.kernels.qsa import score_exact
+
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mlp_fusion, "_kernel", lambda _: object())
+    monkeypatch.setattr("hibana.kernels.qsa.prefill.PrefillKernels", lambda _: object())
+    gate = SimpleNamespace(pairs=mlp_fusion.PAIRS, weight=SimpleNamespace(device=device))
+    q = SimpleNamespace(device=device, is_cuda=True, dtype=torch.bfloat16, ndim=3, shape=(2, 4, 128),
+                        stride=lambda _: 1)
+    aux = SimpleNamespace(dtype=torch.bfloat16, shape=(5, 2, 128), is_contiguous=lambda: True)
+    target = SimpleNamespace(num_attention_heads=24, num_kv_heads=2, head_dim=256)
+    with using(EngineConfig()):
+        assert [mlp_fusion.applies(rows, gate) for rows in (127, 128, 2048)] == [False, True, True]
+        assert [flashnext_fused.inject_splits(rows, 10240, device) for rows in (1, 2, 16, 17, 32, 33)] == [
+            None, (40, 256), (40, 256), (23, 448), (23, 448), None
+        ]
+        assert [score_exact.supported(q, aux, 4, budget) for budget in (2048, 1024)] == [True, False]
+    adapters = []
+    for backend, stable in (("auto", False), ("auto", True), ("original", False)):
+        with using(EngineConfig(qsa_prefill_backend=backend, stable_numerics=stable)):
+            ix = fake_indexer()
+            ix.configure_prefill(target, None)
+            adapters.append(ix._prefill is not None)
+    assert adapters == [True, False, False]
+
+    with using(EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "all", "HIBANA_QSA_PREFILL_BACKEND": "optimized"})):
+        ix = fake_indexer()
+        ix.configure_prefill(target, None)
+        assert ix._prefill is None
+        assert not mlp_fusion.applies(128, gate)
+        assert flashnext_fused.inject_splits(2, 10240, device) is None
+        assert not score_exact.supported(q, aux, 4, 2048)
