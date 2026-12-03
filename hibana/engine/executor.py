@@ -68,7 +68,7 @@ class Executor:
         self.vision_graphs = current().vision_graphs
         self.vision = getattr(model, "vision", None)  # optional: engine/contracts.VisionEncoder
         self.images = Encoder(self.vision, self.device) if self.vision is not None else None
-        self.ledger = Ledger(target=self.target)
+        self.ledger = Ledger(target=self.target, device=self.device)
         self.ledger.record_cuda_allocated("weights")
         from hibana.cache.ssm_format import SsmFormat
         self.ssm_format = SsmFormat.from_config(current())  # recurrent state storage (HIBANA_SSM_STATE)
@@ -82,7 +82,7 @@ class Executor:
             if spec_config is not None:
                 from hibana.cache.spec_budget import budget
                 future, extra_page = budget(spec_config, max_batch, cache_slots=cache_slots, target=self.target)
-            if cfg.ssd:  # the SSD tier pins its staging buffers in the DRAM the pools come from: plan around them
+            if cfg.ssd and self.ledger.hardware.unified_memory:  # SSD staging shares the pool budget on GB10
                 from hibana.cache.ssd import SsdTier
                 future += SsdTier.memory_bound(self.target, cfg.ssd_block_tokens, extra_page, **cfg.ssd_buffers)
             # and what this executor allocates after the pools: workspaces, CUDA graphs, first-use allocations, activations
@@ -132,11 +132,10 @@ class Executor:
                 raise ValueError("a simulated KV format screens a target without the SSD tier (HIBANA_SSD=0)")
             kv_dtype, rounding, num_pages = torch.bfloat16, SIMULATED[cfg.kv_format], num_pages // 2
             kv_token_bytes *= kv_dtype.itemsize
-        from hibana.cache.ledger import check_load_headroom
         # the pools and everything allocated after them must leave the floor: an explicit HIBANA_KV_POOL_TOKENS is held
         # to the same rule as a planned pool
         try:
-            check_load_headroom(num_pages * (kv_token_bytes + extra_page) + num_slots * state_bytes + future)
+            self.ledger.check_pool_headroom(num_pages * (kv_token_bytes + extra_page) + num_slots * state_bytes + future)
         except MemoryError as exc:
             if plan is not None and not planned_pages and num_pages != plan.kv_tokens:
                 raise MemoryError(f"{exc}: HIBANA_KV_POOL_TOKENS={num_pages} leaves less than the plan's headroom; "
@@ -176,8 +175,11 @@ class Executor:
         self.spec = None
         if log:
             after = after_plan_bytes(max_batch)
-            log("  counted after the pools: " + ", ".join(f"{k.replace('_', ' ')} {v / 2**30:.2f}" for k, v in after.items())
-                + f" GiB; floor {self.ledger.floor_bytes / 2**30:.0f} GiB")
+            from hibana.cache.ledger import DEVICE_RESERVE_BYTES, GIB
+            reserve = (f"floor {self.ledger.floor_bytes / GIB:.0f} GiB" if self.ledger.hardware.unified_memory
+                       else f"device reserve {DEVICE_RESERVE_BYTES / GIB:.0f} GiB")
+            log("  counted after the pools: " + ", ".join(f"{k.replace('_', ' ')} {v / GIB:.2f}" for k, v in after.items())
+                + f" GiB; {reserve}")
             log(f"  pools: {num_pages} KV pages ({self.kv_pool.bytes / 2**30:.2f} GiB), {num_slots} state slots ({num_slots * self.state_pool.bytes_per_slot / 2**30:.2f} GiB, {self.ssm_format.describe()} recurrent state)")
         if spec_config is not None:
             self.enable_spec(spec_config.depth, log=log, proposer=spec_config.name, state_strategy=spec_config.state_strategy,
@@ -211,11 +213,10 @@ class Executor:
         if self.graphs is not None or self.spec is not None:
             raise ValueError("enable speculation once, before graph capture")
         from hibana.cache.spec_budget import SpecConfig, budget
-        from hibana.cache.ledger import check_load_headroom
         fixed, per_page = budget(SpecConfig(proposer, k, state_strategy, draft_precision, draft_dir), self.max_batch,
                                  cache_slots=self.state_pool.num_slots, target=self.target)
         after = after_plan_bytes(self.max_batch)
-        check_load_headroom(fixed + per_page * self.kv_pool.num_pages + after["graphs"] + after["first_use"] + after["activations"])
+        self.ledger.check_pool_headroom(fixed + per_page * self.kv_pool.num_pages + after["graphs"] + after["first_use"] + after["activations"])
         context = ProposerContext(self.device, self.max_batch, self.max_context)
         from hibana.proposers.factory import create
         adapter = create(proposer, k, self.model, context, self.kv_pool.num_pages, draft_precision=draft_precision, draft_dir=draft_dir,
@@ -303,9 +304,8 @@ class Executor:
     def can_admit(self, prompt_ids: list[int], reserve_tokens: int = 0) -> bool:
         ledger = getattr(self, "ledger", None)
         if ledger is not None and not all_reduce_min(ledger.above_floor())[0]:
-            # Unified memory: pool IDs being free does not mean DRAM is. Hold
-            # admission (running requests keep decoding and release memory as
-            # they finish) instead of letting the host guard stop the server.
+            # Free pool IDs do not guarantee headroom for the next request. Hold admission while running requests
+            # continue to decode.
             # A collective with more than one rank: the scheduler calls it in lockstep.
             self.floor_holds = getattr(self, "floor_holds", 0) + 1
             return False
@@ -366,7 +366,7 @@ class Executor:
         travels with stored prefixes. The tier runs on every tensor-parallel
         rank or on none; without it, the cache drops evicted prefixes and their
         next requests prefill again."""
-        from hibana.cache.ledger import GIB
+        from hibana.cache.ledger import GIB, check_host_headroom
         from hibana.cache.ssd import SsdTier
         from hibana.cache.ssd_store import SsdStore
         from hibana.engine.config import current
@@ -378,6 +378,11 @@ class Executor:
         proposer = self.spec.proposer if self.spec is not None else None
         extra = proposer.stored_pages() if hasattr(proposer, "stored_pages") else ()
         try:
+            if not self.ledger.hardware.unified_memory:
+                row_bytes = self.kv_pool.row_bytes + sum(t[0].nbytes for _, t in extra)
+                staging = SsdTier.staging_memory_bound(row_bytes, self.state_pool.bytes_per_slot,
+                                                       cfg.ssd_block_tokens, **cfg.ssd_buffers)
+                check_host_headroom(staging, "SSD host staging", floor=self.ledger.floor_bytes)
             store = SsdStore(cfg.ssd_dir, self._cache_identity(), log=log, block=cfg.ssd_block_tokens,
                              writers=cfg.ssd_writers)
             tier = SsdTier(store, self.kv_pool, self.state_pool, self.device, int(cfg.ssd_gib * GIB), trace=cfg.ssd_trace,

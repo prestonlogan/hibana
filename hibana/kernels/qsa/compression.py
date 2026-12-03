@@ -6,11 +6,16 @@ from pathlib import Path
 
 import torch
 
+from hibana.engine.config import current
+from hibana.kernels._compat import supports_sm12x
+
 from .maintenance_plan import CompressionPlan
 
 
-CUDA_FLAGS = ['-std=c++20', '-O3', '-lineinfo', '--fmad=false',
-              '-gencode=arch=compute_121,code=sm_121']
+def cuda_flags() -> list[str]:
+    # These kernels use the non-architecture-specific target on both devices.
+    arch = current().cuda_arch.removesuffix('a').replace('.', '')
+    return ['-std=c++20', '-O3', '-lineinfo', '--fmad=false', f'-gencode=arch=compute_{arch},code=sm_{arch}']
 
 
 @lru_cache(maxsize=None)
@@ -20,11 +25,11 @@ def load_compressor(build_directory=None):
     build = Path(build_directory).resolve() if build_directory is not None else None
     if build is not None:
         build.mkdir(parents=True, exist_ok=True)
-    if torch.cuda.get_device_capability() != (12, 1):
-        raise RuntimeError('QSA key compression is compiled only for SM121')
+    if not supports_sm12x():
+        raise RuntimeError('QSA key compression is compiled only for SM120/SM121')
     module = tvm_ffi.cpp.load('qsa_compress_fp32_rope',
         sources=str(Path(__file__).parent/'csrc/compression.cu'),
-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
+        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
     return Compressor(module)
 
 

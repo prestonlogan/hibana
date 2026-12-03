@@ -25,6 +25,10 @@ import numpy as np
 import torch
 
 
+# Verify-time page selections by (rows, steps), shared with the MTP proposer.
+QSA_GUIDE = {}
+
+
 @dataclass
 class FlashNextSideInputs:
     # PLE: the two tokens before each sequence's new tokens, int64 [B, 2] on the host (None = EOS history), and

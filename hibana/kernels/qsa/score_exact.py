@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The `original` selection's scores and selection with faster kernels and the same result, for eager prefill on SM121.
+"""The `original` selection's scores and selection with faster kernels and the same result, for eager prefill on SM120/SM121.
 
 `csrc/score_exact.cu` computes `selection._score_kernel`'s scores bit for bit (the same FP32 order), 64 query rows
 of one sequence per block sharing each compressed key. Its top-k keeps `topk_pages.cu`'s selection for rows of any
@@ -12,24 +12,26 @@ from pathlib import Path
 
 import torch
 
-from .compression import CUDA_FLAGS
+from hibana.kernels._compat import force_fallback, supports_sm12x
+
+from .compression import cuda_flags
 
 TILE = 64  # query rows per score block
 
 
 @lru_cache(maxsize=None)
 def load_exact_scorer():
-    """Compiled for SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
+    """Compiled for SM120/SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
     import tvm_ffi.cpp
     return tvm_ffi.cpp.load('qsa_score_exact', sources=str(Path(__file__).parent / 'csrc/score_exact.cu'),
-                            extra_cuda_cflags=CUDA_FLAGS)
+                            extra_cuda_cflags=cuda_flags())
 
 
 def supported(q: torch.Tensor, aux: torch.Tensor, ratio: int, budget: int) -> bool:
     return (q.is_cuda and q.dtype == torch.bfloat16 and aux.dtype == torch.bfloat16 and q.ndim == 3
             and q.shape[1:] == (4, 128) and q.stride(2) == 1 and aux.shape[1:] == (2, 128) and aux.is_contiguous()
-            and (ratio, budget) == (4, 2048) and torch.cuda.get_device_capability(q.device) == (12, 1)
-            and not torch.cuda.is_current_stream_capturing())
+            and (ratio, budget) == (4, 2048) and supports_sm12x(q.device)
+            and not force_fallback("qsa/score_exact") and not torch.cuda.is_current_stream_capturing())
 
 
 def _tiles(segments, a: int, b: int) -> list[int]:

@@ -109,7 +109,7 @@ class FlashNext:
             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
         # the experts dominate, and each rank loads its half
         check_load_headroom((target.weight_load_peak_bytes - (_w3_expert_saving(target) if expert_layers else 0)) // tp.size
-                            + (1_100_000_000 if current().vision else 0))
+                            + (1_100_000_000 if current().vision else 0), device=device)
         self.device = torch.device(device)
         cfg = target.load_model_config(snap)
         types = target.layer_types_of(cfg)

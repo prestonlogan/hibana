@@ -76,6 +76,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from hibana.cache.ssm_format import WindowLayout
+from hibana.kernels._compat import force_fallback, supports_sm12x
 from hibana.kernels.ssm_window import (_load_z, _parts, _split_dot, _strides, _tile, materialize, quantize,
                                        window_commit)
 
@@ -1091,7 +1092,7 @@ def prefill(zxbcdt: torch.Tensor, params: Mamba2Params, conv_state: torch.Tensor
     H, P, N, G = params.heads, params.head_dim, params.state, params.groups
     fused = (normalize and out_scale is None and zxbcdt.dtype == torch.bfloat16
              and t >= 2048 and (H, P, N, G, CHUNK) == (128, 64, 128, 8, 128)
-             and torch.cuda.get_device_capability(dev) == (12, 1))
+             and supports_sm12x(dev) and not force_fallback("mamba2"))
     conv = torch.empty((t, c), dtype=torch.bfloat16, device=dev)
     nseq = len(plan.seq_lens)
     if plan.num_checkpoints:  # reads the inputs only; checkpoint slots are not any sequence's own

@@ -23,6 +23,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from hibana.kernels._compat import force_fallback, supports_sm12x
+
 from hibana.model.flashnext.reference import gemma_rms, rope_neox
 
 
@@ -50,7 +52,7 @@ class FlashNextIndexer:
         self.cos_sin = cos_sin
         # Replicated MTP attention is outside the target prefill setting.
         self._prefill_backend = cfg.qsa_prefill_backend if sharded else "original"
-        if self._prefill_backend == "original":
+        if self._prefill_backend == "original" or force_fallback("flashnext/indexer"):
             return
         tp_size = get_tp_info().size
         geometry = (target.num_attention_heads, target.num_kv_heads, target.head_dim)
@@ -62,8 +64,8 @@ class FlashNextIndexer:
             reason = "stable numerics is enabled"
         elif not supported or index_geometry != (4, 128, 4, 2048, 64):
             reason = f"unsupported TP={tp_size} attention/index geometry {geometry}/{index_geometry}"
-        elif not self.qk.is_cuda or torch.cuda.get_device_capability(self.qk.device) != (12, 1):
-            reason = "requires CUDA on SM121"
+        elif not self.qk.is_cuda or not supports_sm12x(self.qk.device):
+            reason = "requires CUDA on SM120/SM121"
         if reason is not None:
             if self._prefill_backend == "optimized":
                 raise ValueError(f"HIBANA_QSA_PREFILL_BACKEND=optimized: {reason}")
@@ -84,10 +86,12 @@ class FlashNextIndexer:
         or None when every row sees at most the budget (dense attention)."""
         if ctx.extras is not None:
             ctx.extras.qsa_optimized_prefill=False
-        optimized=getattr(self,"_prefill",None)
+        fallback = force_fallback("flashnext/indexer")
+        optimized = None if fallback else getattr(self, "_prefill", None)
         if getattr(ctx, "mrope_positions", None) is None and optimized is not None and optimized.eligible(x,ctx,self):
             return optimized.run(self,x,ctx,token_pages)
-        if getattr(ctx, "mrope_positions", None) is None and getattr(self, "_prefill_backend", "original") == "optimized" and ctx.mode == "prefill":
+        if (not fallback and getattr(ctx, "mrope_positions", None) is None
+                and getattr(self, "_prefill_backend", "original") == "optimized" and ctx.mode == "prefill"):
             from hibana.kernels.qsa.prefill import PrefillKernels
             if PrefillKernels.in_scope(x, ctx, self):
                 raise ValueError("HIBANA_QSA_PREFILL_BACKEND=optimized: unsupported sparse eager prefill; "
@@ -103,7 +107,7 @@ class FlashNextIndexer:
             return None
         # scores and top-k in chunks of 256 rows (a bounded score buffer); the queries' norm and rotation, and the
         # selection after the top-k, for every row at once (row by row the same bits)
-        # (eager prefill on SM121: the same selection from faster kernels, `kernels/qsa/score_exact.py`)
+        # (eager prefill on SM120/SM121: the same selection from faster kernels, `kernels/qsa/score_exact.py`)
         segments = [n for _, n, _ in ctx.extras.qsa_seqs] if getattr(ctx, "mode", None) == "prefill" else None
         return self.select(qk, ctx.positions, aux, plan["table"], plan["base"], plan["gcap"], chunk=256, segments=segments,
                            mrope_positions=getattr(ctx, "mrope_positions", None))
@@ -113,7 +117,7 @@ class FlashNextIndexer:
                mrope_positions: torch.Tensor | None = None, rope_pos: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Selection for rows at `positions` from their index projections `qk`; `base` is each
         row's offset in the flat page `table`, `gcap` the groups the widest row may see. `segments`: each sequence's
-        row count, in row order, when eager rows may take the SM121 kernels of the same selection (`score_exact.py`).
+        row count, in row order, when eager rows may take the SM120/SM121 kernels of the same selection (`score_exact.py`).
         `rope_pos` (graph rows of an image): the rotation of each query; the mask always reads `positions`."""
         from hibana.kernels.qsa.selection import select_pages
         t, h, d = qk.shape[0], self.heads, self.dim

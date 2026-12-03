@@ -15,6 +15,11 @@ unified memory, NVIDIA driver 580 or newer, the CUDA 13 toolkit in `/usr/local/c
 and Hibana compile their GB10 kernels on first use) and [uv](https://docs.astral.sh/uv/). `--detach` also needs a
 user systemd session (`loginctl enable-linger` keeps it after logout).
 
+The discrete GPU port targets one NVIDIA RTX PRO 6000 Blackwell (SM 12.0) with at least 90 GiB of reported device
+memory. It has CPU validation only. Use driver 580 or newer and the CUDA 13 toolkit, and set `HIBANA_CUDA_ARCH=12.0a`
+when serving. The device has a separate budget for model weights, runtime allocations and the KV and state pools.
+See [memory planning](memory_plan.md#discrete-gpu) for the host and device reserves.
+
 Four targets, one per process, chosen by name: `27b` (`RadixArk/Qwen3.8-27B-NVFP4` at `319f741`, with the DFlash2
 drafter `incoai/Qwen3.8-27B-DFlash2` at `dedf8df`), `flashnext` (`RadixArk/Qwen3.8-Flash-Next-NVFP4` at
 `7b71922`, its own MTP head, or the DFlash2 drafter `incoai/Qwen3.8-Flash-Next-DFlash2` at `a22a174` on one Spark),
@@ -37,11 +42,11 @@ cache from FlashInfer's, constrained to the tested versions in `constraints/`. `
 the lock, so after `git pull` the next `uv run hibana serve` uses the new code and packages (a running server keeps
 the code it started with).
 
-`hibana serve` resolves the settings (below), checks the host (one GB10, driver, 24 GiB available above the host floor), downloads
+`hibana serve` resolves the settings (below), checks the hardware and host memory (on GB10, 24 GiB available above the host floor), downloads
 missing snapshots, keeps the 3-bit checkpoint on its pinned revision, prints what it will serve, and runs the server
 in its own process with the memory guard as a thread: when `MemAvailable` stays under half the host floor for six seconds it
-stops the server (SIGTERM, then SIGKILL after 15 s), before unified memory pages the weights. The scheduler already holds
-new admissions under that threshold. `--detach` runs the same command as the user systemd service `hibana-qwen38` or
+stops the server (SIGTERM, then SIGKILL after 15 s). On GB10, this prevents unified memory from paging weights.
+The scheduler holds new GB10 admissions under that threshold. On a discrete GPU, admission uses free device memory. `--detach` runs the same command as the user systemd service `hibana-qwen38` or
 `hibana-flashnext`, logging to `$HIBANA_RESULTS/logs/<service>.log` (the previous run's is `.log.1`); `hibana stop`
 sends it SIGTERM, so it drains and, with the SSD tier on, stores its cached prefixes. Automatic KV capacity depends
 on available memory.
@@ -108,7 +113,8 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_SMOOTH_STREAMING` | off | With one prefill and an active decode, yield after the first chunk unless another prefill arrives |
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
-| `HIBANA_CUDA_ARCH` | `12.1a` | The architecture the CUDA kernels built on first use target |
+| `HIBANA_FORCE_FALLBACK` | unset | Test one or more generic paths with a comma-separated gate list or `all`. Gates are `mlp_fusion`, `mamba2`, `flashnext_fused`, `qsa/compression`, `qsa/query_prep`, `qsa/topk_pages`, `qsa/score_exact`, `qsa/selection`, and `flashnext/indexer`. The launcher resolves this before graph capture. |
+| `HIBANA_CUDA_ARCH` | `12.1a` | The architecture used for first-use CUDA builds. Set `12.0a` for the RTX PRO 6000. |
 | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |
 | `HIBANA_CLAUDE_CONFIG` | `~/.claude-hibana` | Claude Code's configuration directory under `hibana launch claude`, apart from the user's own |
 | `HIBANA_EVALS` | unset (the `eval` group) | A sharar-eval checkout for `tools/evaluate.py`, `tools/h2h_pr.py` and `tools/lossy_gate.py` (`--evals`) |
@@ -209,7 +215,7 @@ the config file wins. `/get_server_info` reports the profile under `config`.
 | Device-resident acceptance (`HIBANA_DEVICE_ACCEPT`) | off | Flash-Next and Nemotron | as fast |
 | NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron serves FP8 only); two Sparks FP8 | as fast |
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Bolt: keep 6, budget 20:64 | as fast |
-| Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121, one or two Sparks, through 32K) | as fast |
+| Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM120 or SM121, through 32K) | as fast |
 | Requests decoded together (`HIBANA_MAX_BATCH`) | 4 | 4 | 27B 16; Flash-Next 128 (64 with NVFP4 experts) |
 | Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; Bolt: int8; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; Bolt int8 |
 
@@ -253,11 +259,11 @@ Four of the knobs take more than the table shows:
   delays a long prompt's first token, so `fast` keeps FP32. Nemotron's Mamba-2 state also takes `fp16_sr` (stochastic
   rounding keyed on token position and layer): half of FP32's state traffic, and in `fast` with expert sharing; its
   `int8` and `int4` (65 and 53 MiB a slot against FP16's 82) are ungated.
-- **`HIBANA_QSA_PREFILL_BACKEND=original|auto|optimized`** (Flash-Next): `auto` runs the optimized SM121 sparse
+- **`HIBANA_QSA_PREFILL_BACKEND=original|auto|optimized`** (Flash-Next): `auto` runs the optimized SM120/SM121 sparse
   eager prefill through 32K where eligible and the original elsewhere; `optimized` requires it. Its score
   arithmetic and tie order differ, so `exact` keeps `original`; it makes 8K and 32K prefill 3-4% faster with
   RULER v2 at 32K unchanged. `HIBANA_STABLE_NUMERICS=1` makes `auto` use the original. The original's eager
-  prefill selection runs SM121 kernels with the same pages (`exact`, and `fast` past 32K: 128K prefill -11%,
+  prefill selection runs SM120/SM121 kernels with the same pages (on GB10, `exact` and `fast` past 32K: 128K prefill -11%,
   [flashnext.md](flashnext.md#sparse-attention-past-2048-tokens)).
 
 A new lossy option enters `fast` (and so `throughput`) only through the lossy-change gate
@@ -319,12 +325,14 @@ restores; `hibana cache` prints the GPU cache and the SSD tier, or with nothing 
 Measure it on a real NVMe: a filesystem on a loop device without direct I/O caps reads near 1 GB/s and serves
 fresh data from the host page cache. How it works: [cache design](cache_design.md).
 
-While host `MemAvailable` is under half the host floor the scheduler holds new
+On GB10, while host `MemAvailable` is under half the host floor, the scheduler holds new
 admissions (`floor_holds` in `/get_server_info`) so running requests can
 finish and release memory before the memory guard has to act.
 
 **Host floor.** The MemAvailable Hibana leaves for the OS and other programs (a client, an agent, the page cache):
-6 GiB, `HIBANA_HOST_FLOOR_GIB` to change it. The pools get everything else, once Hibana's own allocations after them
+6 GiB, `HIBANA_HOST_FLOOR_GIB` to change it. On a discrete GPU the host floor protects host staging and pinned
+SSD buffers. The device pool plan leaves its own 1 GiB device reserve. On GB10 the pools get everything else, once
+Hibana's own allocations after them
 are counted: the drafter, the SSD tier's staging, FlashInfer's workspaces, the CUDA graphs, the GPU memory the first
 prefill takes outside PyTorch, and the activation blocks PyTorch keeps cached (the server log's "counted after the
 pools" line; `/get_server_info`'s `after_plan_gib`). Admission holds, and the memory guard stops the server, only under

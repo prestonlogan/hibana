@@ -20,6 +20,8 @@ from dataclasses import dataclass
 import torch
 
 def _pinned_tolist(t: torch.Tensor) -> list:
+    if not t.is_cuda:
+        return t.tolist()
     key = (t.dtype, tuple(t.shape))
     buf = _PINNED_DTOH_CACHE.get(key)
     if buf is None:

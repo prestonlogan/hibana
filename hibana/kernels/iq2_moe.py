@@ -15,6 +15,8 @@ from pathlib import Path
 
 import torch
 
+from hibana.kernels._compat import supports_sm12x
+
 from hibana.kernels import ggml
 from hibana.weights.ggml import FORMATS, _validate
 
@@ -160,7 +162,7 @@ def moe(experts: Iq2Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.
     m, h = x.shape
     if x.device.type != "cuda" or h != experts.hidden:
         raise ValueError("IQ2 MoE requires CUDA input with the expert hidden width")
-    if torch.cuda.get_device_capability(x.device) not in ((12, 0), (12, 1)):
+    if not supports_sm12x(x.device):
         raise ValueError("IQ2 MoE requires SM120/SM121")
     _check_tensor(x, x.device, torch.bfloat16, (m, h), "input", 16)
     if ids.ndim != 2 or ids.shape[0] != m or ids.dtype not in (torch.int32, torch.int64) or not 1 <= ids.shape[1] <= 16:

@@ -8,9 +8,9 @@ import torch
 from hibana.target import DEFAULT_TARGET
 
 from hibana.engine.config import current
-from hibana.model.flashnext.attention import QSA_GUIDE
 from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerContext, ProposerRequirements
 from hibana.engine.rejection import DraftColumns, Proposal
+from hibana.model.flashnext.extras import QSA_GUIDE
 
 
 @dataclass

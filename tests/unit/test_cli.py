@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -274,3 +275,24 @@ def test_rank0_gets_the_resolved_settings_not_the_callers(monkeypatch):
     tp.Pair("peer-host", {"HIBANA_SPEC": "4", "HIBANA_TARGET": "qwen38"}, "hibana", ["engine"]).start()
     (_, rank1_env), (_, rank0_env) = started
     assert "HIBANA_TRACES" not in rank0_env and rank0_env["HIBANA_SPEC"] == "4" and rank0_env["HOME_MARKER"] == "kept"
+
+
+@pytest.mark.parametrize("machine, row, host_kib, result", [
+    ("aarch64", "NVIDIA GB10, 12.1, 580.99, [N/A]", 120_000_000, "GB10"),
+    ("x86_64", "NVIDIA RTX PRO 6000 Blackwell, 12.0, 580.99, 97894", 32 * 2**20, "RTX PRO 6000"),
+    ("x86_64", "NVIDIA GeForce RTX 5090, 12.0, 580.99, 32000", 128 * 2**20, None),
+])
+def test_launch_preflight_uses_the_selected_hardware_budget(monkeypatch, machine, row, host_kib, result):
+    monkeypatch.setattr(preflight.platform, "machine", lambda: machine)
+    monkeypatch.setattr(preflight.shutil, "which", lambda name: name)
+    monkeypatch.setattr(preflight.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=row))
+    monkeypatch.setattr(preflight, "meminfo", lambda: {"MemTotal": host_kib, "MemAvailable": host_kib})
+    monkeypatch.setattr(preflight, "Path", lambda path: SimpleNamespace(is_file=lambda: True))
+    if result is None:
+        with pytest.raises(preflight.PreflightError, match="unsupported GPU"):
+            preflight.check_host(6 * 2**20)
+    else:
+        report = preflight.check_host(6 * 2**20)
+        assert result in report["gpu"]
+        if machine == "x86_64":
+            assert "95.6 GiB device; host 32 GiB" in report["memory"]

@@ -1,6 +1,6 @@
 """Stand-ins for the SGLang helpers the vendored kernels call.
 
-Hibana targets one CUDA device, so every platform probe collapses to a constant.
+Capability checks for the CUDA paths shared by supported Blackwell devices.
 """
 
 from __future__ import annotations
@@ -9,6 +9,15 @@ import contextlib
 from functools import lru_cache
 
 import torch
+
+
+def supports_sm12x(device=None) -> bool:
+    return torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+
+
+def force_fallback(gate: str) -> bool:
+    from hibana.engine.config import current
+    return gate in current().force_fallback
 
 
 @lru_cache(maxsize=1)
