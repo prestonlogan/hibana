@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hibana.engine.config import current
+
 
 @triton.jit
 def _sigmoid(x):
@@ -52,8 +54,7 @@ def grouped_gemma_rms(x: torch.Tensor, weight: torch.Tensor, eps: float, group: 
 def quant_fp8_parts(x: torch.Tensor, parts: torch.Tensor):
     """Per-tensor dynamic FP8 of a contiguous x whose block maxima of |x| its producer already wrote: the bits of
     `quant_fp8_small` / `draft_fp8.quant_dynamic` from one parallel launch. -> (fp8 like x, scale [1, 1])."""
-    from hibana.engine.config import current
-from hibana.kernels.draft_fp8 import _pack
+    from hibana.kernels.draft_fp8 import _pack
     n = x.numel()
     out = torch.empty(x.shape, device=x.device, dtype=torch.float8_e4m3fn)
     scale = torch.empty((1, 1), device=x.device, dtype=torch.float32)
