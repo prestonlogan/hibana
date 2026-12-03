@@ -65,7 +65,7 @@ def test_jit_cache_includes_shared_codec_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_CODEC", header)
     monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "12.1a")
     loaded, cache = [], {}
-    monkeypatch.setattr(cpp_extension, "load", lambda *, name, **kwargs: cache.setdefault(name, object()))
+    monkeypatch.setattr(cpp_extension, "load", lambda name, **kwargs: cache.setdefault(name, object()))
     try:
         for code in (b"original", b"modified", b"original"):
             header.write_bytes(code); os.utime(header, (1000, 1000))

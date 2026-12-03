@@ -18,7 +18,7 @@ def test_completion_reports_exact_ids_and_usage(stream, report_ids, report_usage
         queue = asyncio.Queue()
         queue.put_nowait(([5], False, None))
         queue.put_nowait(([6, 7], True, 'length'))
-        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=2))
+        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=2, finish_reason="length"))
         engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(), decode=lambda ids, **kw: ''.join(map(str, ids)))
         app = create_app(engine, tok, SimpleNamespace(), {})
@@ -66,7 +66,7 @@ def test_chat_usage_reports_cached_prompt_tokens(stream):
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([5, 6], True, 'stop'))
-        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=2))
+        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=2, finish_reason="stop"))
         engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[10, 11, 12]), decode=lambda ids, **kw: 'ok')
         template = SimpleNamespace(render=Mock(return_value='prompt'))
@@ -93,7 +93,7 @@ def test_streamed_chat_keeps_text_before_a_call_in_the_same_update():
         queue = asyncio.Queue()
         queue.put_nowait(([ord(c) for c in 'I'], False, None))
         queue.put_nowait(([ord(c) for c in text], True, 'stop'))  # several tokens in one speculative round
-        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))
+        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))
         engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kw: ''.join(map(chr, ids)))
         app = create_app(engine, tok, SimpleNamespace(render=Mock(return_value='prompt')), {})

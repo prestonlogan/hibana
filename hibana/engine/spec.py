@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from hibana.engine import think_close
 from hibana.engine.think_guard import (
-    _CLOSE_ID as _TG_CLOSE_ID,
     apply_think_guard as _apply_think_guard,
     think_close_bias as _think_close_bias,
 )
@@ -20,6 +19,8 @@ from dataclasses import dataclass
 import torch
 
 def _pinned_tolist(t: torch.Tensor) -> list:
+    if not t.is_cuda:
+        return t.tolist()
     key = (t.dtype, tuple(t.shape))
     buf = _PINNED_DTOH_CACHE.get(key)
     if buf is None:
@@ -99,6 +100,7 @@ class SpecDecoder:
         from hibana.engine.config import current
         from hibana.engine.depth import parse_depths
         from hibana.engine.graphs import capture_sizes
+        self.think_close_id = current().think_close_id
         policy = parse_depths(current().spec_depths, capture_sizes(executor.max_batch), self.k)
         if policy is not None:  # depth per batch bucket: verify graphs only where a bucket uses the depth
             self.depth_policy = policy
@@ -679,7 +681,7 @@ class SpecDecoder:
                     for _i, _req in enumerate(reqs):
                         _tb = _think_close_bias(_req)
                         if _tb > 0.0:
-                            z[_i, :, _TG_CLOSE_ID].add_(_tb)
+                            z[_i, :, self.think_close_id].add_(_tb)
             if (proposal.probabilities is None) == (proposal.support is None):  # point masses, or a sparse law on its support
                 batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities, proposal.support,
                                        rng=[[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))])

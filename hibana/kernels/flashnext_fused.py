@@ -10,10 +10,11 @@ capture-safe (static shapes, no host syncs).
 
 from __future__ import annotations
 
-import os
 import torch
 import triton
 import triton.language as tl
+
+from hibana.engine.config import current
 
 
 @triton.jit
@@ -523,9 +524,8 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     is the dummy padded graph rows use); without `slots` every row is. Weights: the fp32 softmax over E at the chosen
     experts, renormalized over them. No atomics or host sync: graph-capturable."""
     r, e = logits.shape
-    cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES)
-    parseval = os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
-    beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0")
+    cfg = current()
+    cands, parseval, beta = cfg.route_candidates, cfg.route_parseval, cfg.route_beta
     block, cp = triton.next_power_of_2(e), triton.next_power_of_2(cands)
     nw = block // 32
     dev = logits.device

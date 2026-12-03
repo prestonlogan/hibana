@@ -22,69 +22,12 @@ Adds on top of THINK_GUARD v3:
 from __future__ import annotations
 
 import collections
-import os
 import sys
 
-_ENABLED = os.environ.get("HIBANA_THINK_GUARD", "0") == "1"
-_OPEN_ID = int(os.environ.get("HIBANA_THINK_OPEN_ID", "248068"))
-_CLOSE_ID = int(os.environ.get("HIBANA_THINK_CLOSE_ID", "248069"))
-_EOS_ID = int(os.environ.get("HIBANA_THINK_EOS_ID", "248046"))
-_TOOL_OPEN_ID = int(os.environ.get("HIBANA_TOOL_OPEN_ID", "248058"))
-_TOOL_CLOSE_ID = int(os.environ.get("HIBANA_TOOL_CLOSE_ID", "248059"))
-_FENCE_IDS = frozenset(
-    int(x)
-    for x in os.environ.get("HIBANA_CODE_FENCE_IDS", "71093,52451").split(",")
-    if x.strip()
-)
-_BOUNDARY_IDS = frozenset((198, 271, 13))  # '\n', '\n\n', '.'
-_NL2_ID = 271  # '\n\n'
+from hibana.engine.config import current
 
-_BUDGET_FRAC = float(os.environ.get("HIBANA_THINK_BUDGET_FRAC", "0.75"))
-_ABS_MAX_THINK = int(os.environ.get("HIBANA_THINK_MAX_TOKENS", "24576"))
-_BUDGET_GRACE = int(os.environ.get("HIBANA_THINK_BUDGET_GRACE", "48"))
-_LOG = os.environ.get("HIBANA_THINK_GUARD_LOG", "1") != "0"
-
-# Progressive soft-landing </think> bias parameters (Issue 2 + Issue 3 fix; 0.0 = off)
-# Two-stage smooth ramp:
-#   [0 .. t_start]:         0.0 (100% bit-exact, zero KL delta, normal tasks untouched)
-#   [t_start .. t_mid]:     0.0 -> _SOFT_BIAS_MAX (gentle paragraph-boundary nudge)
-#   [t_mid .. t_firm]:      _SOFT_BIAS_MAX -> _SOFT_FIRM_BIAS (ensures clean natural close before budget cap)
-_SOFT_BIAS_MAX = float(os.environ.get("HIBANA_THINK_SOFT_BIAS", "0.0") or "0.0")
-_SOFT_FIRM_BIAS = float(os.environ.get("HIBANA_THINK_SOFT_FIRM_BIAS", "16.0") or "16.0")
-_SOFT_START_ABS = int(os.environ.get("HIBANA_THINK_SOFT_START", "3584") or "3584")
-_SOFT_END_ABS = int(os.environ.get("HIBANA_THINK_SOFT_END", "8192") or "8192")
-_SOFT_FIRM_ABS = int(os.environ.get("HIBANA_THINK_SOFT_FIRM_END", "12288") or "12288")
-_SOFT_START_FRAC = float(os.environ.get("HIBANA_THINK_SOFT_START_FRAC", "0.25") or "0.25")
-_SOFT_END_FRAC = float(os.environ.get("HIBANA_THINK_SOFT_END_FRAC", "0.50") or "0.50")
-_SOFT_FIRM_FRAC = float(os.environ.get("HIBANA_THINK_SOFT_FIRM_FRAC", "0.68") or "0.68")
-
-# Prose & thinking n-gram parameters
-_LONG_N = int(os.environ.get("HIBANA_TG_LONG_N", "24"))
-_LONG_WIN = int(os.environ.get("HIBANA_TG_LONG_WIN", "4096"))
-_LONG_THINK_K = int(os.environ.get("HIBANA_TG_LONG_THINK_K", "4"))
-_LONG_THINK_HARD_K = int(os.environ.get("HIBANA_TG_LONG_THINK_HARD_K", "6"))
-_LONG_THINK_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_THINK_NOV_MAX", "0.58"))
-_LONG_VIS_N = int(os.environ.get("HIBANA_TG_LONG_VIS_N", os.environ.get("HIBANA_TG_LONG_N", "64")))
-_LONG_VIS_K = int(os.environ.get("HIBANA_TG_LONG_VIS_K", "8"))
-_LONG_VIS_HARD_K = int(os.environ.get("HIBANA_TG_LONG_VIS_HARD_K", "12"))
-_LONG_VIS_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_VIS_NOV_MAX", "0.30"))
-
-_SHORT_N = int(os.environ.get("HIBANA_TG_SHORT_N", "10"))
-_SHORT_WIN = int(os.environ.get("HIBANA_TG_SHORT_WIN", "512"))
-_SHORT_VIS_WIN = int(os.environ.get("HIBANA_TG_SHORT_VIS_WIN", os.environ.get("HIBANA_TG_SHORT_WIN", "256")))
-_SHORT_THINK_K = int(os.environ.get("HIBANA_TG_SHORT_THINK_K", "8"))
-_SHORT_VIS_K = int(os.environ.get("HIBANA_TG_SHORT_VIS_K", "7"))
-_SHORT_NOVELTY_MAX = float(os.environ.get("HIBANA_TG_NOVELTY_MAX", "0.45"))
-_SHORT_HARD_K = int(os.environ.get("HIBANA_TG_SHORT_HARD_K", "12"))
-_SHORT_HARD_NOV_MAX = float(os.environ.get("HIBANA_TG_SHORT_HARD_NOV_MAX", "0.65"))
-
-# Strict code / tool-call degenerate-loop parameters
-_CODE_LONG_N = int(os.environ.get("HIBANA_TG_CODE_LONG_N", "64"))
-_CODE_LONG_WIN = int(os.environ.get("HIBANA_TG_CODE_LONG_WIN", "2048"))
-_CODE_LONG_K = int(os.environ.get("HIBANA_TG_CODE_LONG_K", "6"))
-_CODE_NOVELTY_MAX = float(os.environ.get("HIBANA_TG_CODE_NOVELTY_MAX", "0.25"))
-_CODE_PERIODIC_REPS = int(os.environ.get("HIBANA_TG_CODE_PERIODIC_REPS", "12"))
-_CODE_PERIODIC_P1_REPS = int(os.environ.get("HIBANA_TG_CODE_PERIODIC_P1_REPS", "64"))
+_BOUNDARY_IDS = frozenset((198, 271, 13))
+_NL2_ID = 271
 
 
 class _PhaseWindow:
@@ -138,16 +81,17 @@ class _PhaseWindow:
         if mode == "code":
             return self._push_and_check_code(tokens)
 
+        cfg = current()
         is_think = mode == "think"
         # Distinct URLs can repeat a long stem. Count a longer visible pattern
         # and require short-pattern repeats to be closer together.
-        long_n = _LONG_N if is_think else _LONG_VIS_N
-        short_win = _SHORT_WIN if is_think else _SHORT_VIS_WIN
-        long_k = _LONG_THINK_K if is_think else _LONG_VIS_K
-        long_hard_k = _LONG_THINK_HARD_K if is_think else _LONG_VIS_HARD_K
-        long_nov_max = _LONG_THINK_NOV_MAX if is_think else _LONG_VIS_NOV_MAX
-        short_k = _SHORT_THINK_K if is_think else _SHORT_VIS_K
-        short_hard_k = (_SHORT_HARD_K + 4) if is_think else _SHORT_HARD_K
+        long_n = cfg.tg_long_n if is_think else cfg.tg_long_vis_n
+        short_win = cfg.tg_short_win if is_think else cfg.tg_short_vis_win
+        long_k = cfg.tg_long_think_k if is_think else cfg.tg_long_vis_k
+        long_hard_k = cfg.tg_long_think_hard_k if is_think else cfg.tg_long_vis_hard_k
+        long_nov_max = cfg.tg_long_think_nov_max if is_think else cfg.tg_long_vis_nov_max
+        short_k = cfg.tg_short_think_k if is_think else cfg.tg_short_vis_k
+        short_hard_k = (cfg.tg_short_hard_k + 4) if is_think else cfg.tg_short_hard_k
         triggered: str | None = None
 
         for tok in tokens:
@@ -162,7 +106,7 @@ class _PhaseWindow:
                 if dq is None:
                     dq = collections.deque()
                     self.long_occ[gram] = dq
-                cutoff = t - _LONG_WIN
+                cutoff = t - cfg.tg_long_win
                 while dq and dq[0] < cutoff:
                     dq.popleft()
                 if not dq or t - dq[-1] >= long_n:
@@ -174,8 +118,8 @@ class _PhaseWindow:
                         elif cnt >= long_k and self._novelty_ratio() < long_nov_max:
                             triggered = f"long_lownov_n{long_n}_k{cnt}"
 
-            if blen >= _SHORT_N:
-                gram = tuple(self.buf[-_SHORT_N:])
+            if blen >= cfg.tg_short_n:
+                gram = tuple(self.buf[-cfg.tg_short_n:])
                 dq = self.short_occ.get(gram)
                 if dq is None:
                     dq = collections.deque()
@@ -183,18 +127,18 @@ class _PhaseWindow:
                 cutoff = t - short_win
                 while dq and dq[0] < cutoff:
                     dq.popleft()
-                if not dq or t - dq[-1] >= _SHORT_N:
+                if not dq or t - dq[-1] >= cfg.tg_short_n:
                     dq.append(t)
                     cnt = len(dq)
                     if triggered is None:
-                        if cnt >= short_hard_k and self._novelty_ratio() < _SHORT_HARD_NOV_MAX:
-                            triggered = f"short_hard_n{_SHORT_N}_k{cnt}"
-                        elif cnt >= short_k and self._novelty_ratio() < _SHORT_NOVELTY_MAX:
-                            triggered = f"short_lownov_n{_SHORT_N}_k{cnt}"
+                        if cnt >= short_hard_k and self._novelty_ratio() < cfg.tg_short_hard_nov_max:
+                            triggered = f"short_hard_n{cfg.tg_short_n}_k{cnt}"
+                        elif cnt >= short_k and self._novelty_ratio() < cfg.tg_novelty_max:
+                            triggered = f"short_lownov_n{cfg.tg_short_n}_k{cnt}"
 
-        if len(self.buf) > _LONG_WIN + 512:
-            self.buf = self.buf[-_LONG_WIN:]
-            lcut = self.pos - _LONG_WIN
+        if len(self.buf) > cfg.tg_long_win + 512:
+            self.buf = self.buf[-cfg.tg_long_win:]
+            lcut = self.pos - cfg.tg_long_win
             scut = self.pos - short_win
             self.long_occ = {k: v for k, v in self.long_occ.items() if v and v[-1] >= lcut}
             self.short_occ = {k: v for k, v in self.short_occ.items() if v and v[-1] >= scut}
@@ -207,35 +151,36 @@ class _PhaseWindow:
         return triggered
 
     def _push_and_check_code(self, tokens: list[int]) -> str | None:
+        cfg = current()
         triggered: str | None = None
         for tok in tokens:
             self.buf.append(tok)
             t = self.pos
             self.pos += 1
-            if len(self.buf) >= _CODE_LONG_N:
-                gram = tuple(self.buf[-_CODE_LONG_N:])
+            if len(self.buf) >= cfg.tg_code_long_n:
+                gram = tuple(self.buf[-cfg.tg_code_long_n:])
                 dq = self.code_occ.get(gram)
                 if dq is None:
                     dq = collections.deque()
                     self.code_occ[gram] = dq
-                cutoff = t - _CODE_LONG_WIN
+                cutoff = t - cfg.tg_code_long_win
                 while dq and dq[0] < cutoff:
                     dq.popleft()
-                if not dq or t - dq[-1] >= _CODE_LONG_N:
+                if not dq or t - dq[-1] >= cfg.tg_code_long_n:
                     dq.append(t)
                     cnt = len(dq)
-                    if cnt >= _CODE_LONG_K and triggered is None and self._novelty_ratio(256) < _CODE_NOVELTY_MAX:
-                        triggered = f"code_long_n{_CODE_LONG_N}_k{cnt}"
+                    if cnt >= cfg.tg_code_long_k and triggered is None and self._novelty_ratio(256) < cfg.tg_code_novelty_max:
+                        triggered = f"code_long_n{cfg.tg_code_long_n}_k{cnt}"
 
-        if len(self.buf) > _CODE_LONG_WIN + 512:
-            self.buf = self.buf[-_CODE_LONG_WIN:]
-            ccut = self.pos - _CODE_LONG_WIN
+        if len(self.buf) > cfg.tg_code_long_win + 512:
+            self.buf = self.buf[-cfg.tg_code_long_win:]
+            ccut = self.pos - cfg.tg_code_long_win
             self.code_occ = {k: v for k, v in self.code_occ.items() if v and v[-1] >= ccut}
 
         if triggered is None and self.pos >= 128:
             p = self._tail_periodic(
-                min_reps=_CODE_PERIODIC_REPS,
-                min_p1_reps=_CODE_PERIODIC_P1_REPS,
+                min_reps=cfg.tg_code_periodic_reps,
+                min_p1_reps=cfg.tg_code_periodic_p1_reps,
                 min_span_tokens=128,
             )
             if p:
@@ -269,26 +214,28 @@ class _GuardState:
 
 
 def _detect_starts_in_think(r, emitted: list[int]) -> bool:
+    cfg = current()
     prompt_ids = getattr(r, "prompt_ids", None) or ()
     tail_p = prompt_ids[-32:] if prompt_ids else ()
-    if _OPEN_ID in tail_p:
+    if cfg.think_open_id in tail_p:
         last_open = -1
         last_close = -1
         for i, tid in enumerate(tail_p):
-            if tid == _OPEN_ID:
+            if tid == cfg.think_open_id:
                 last_open = i
-            elif tid == _CLOSE_ID:
+            elif tid == cfg.think_close_id:
                 last_close = i
         if last_open > last_close:
             return True
     out_head = getattr(r, "output_ids", ())[:16]
-    if _OPEN_ID in out_head or _OPEN_ID in emitted:
+    if cfg.think_open_id in out_head or cfg.think_open_id in emitted:
         return True
     return False
 
 
 def _log(r, msg: str) -> None:
-    if _LOG:
+    cfg = current()
+    if cfg.think_guard_log:
         rid = getattr(r, "request_id", "?")
         print(f"think_guard: req={rid} {msg}", file=sys.stderr, flush=True)
 
@@ -301,7 +248,8 @@ def _latch_exact(r) -> None:
 
 def think_close_bias(r) -> float:
     """Return the progressive </think> logit bias for request r (0.0 when inactive or below start threshold)."""
-    if _SOFT_BIAS_MAX <= 0.0:
+    cfg = current()
+    if cfg.think_soft_bias <= 0.0:
         return 0.0
     params = getattr(r, "params", None)
     if params is None or getattr(params, "ignore_eos", False):
@@ -310,7 +258,7 @@ def think_close_bias(r) -> float:
     if st is None:
         # Works even when HIBANA_THINK_GUARD=0 by inspecting prompt/output_ids directly
         out_ids = getattr(r, "output_ids", ())
-        if _CLOSE_ID in out_ids:
+        if cfg.think_close_id in out_ids:
             return 0.0
         if not _detect_starts_in_think(r, []):
             return 0.0
@@ -322,13 +270,13 @@ def think_close_bias(r) -> float:
 
     max_tok = getattr(params, "max_new_tokens", 0) or 0
     if max_tok >= 256:
-        t_start = min(_SOFT_START_ABS, int(_SOFT_START_FRAC * max_tok))
-        t_mid = min(_SOFT_END_ABS, int(_SOFT_END_FRAC * max_tok))
-        t_firm = min(_SOFT_FIRM_ABS, int(_SOFT_FIRM_FRAC * max_tok))
+        t_start = min(cfg.think_soft_start, int(cfg.think_soft_start_frac * max_tok))
+        t_mid = min(cfg.think_soft_end, int(cfg.think_soft_end_frac * max_tok))
+        t_firm = min(cfg.think_soft_firm_end, int(cfg.think_soft_firm_frac * max_tok))
     else:
-        t_start = _SOFT_START_ABS
-        t_mid = _SOFT_END_ABS
-        t_firm = _SOFT_FIRM_ABS
+        t_start = cfg.think_soft_start
+        t_mid = cfg.think_soft_end
+        t_firm = cfg.think_soft_firm_end
     if t_mid <= t_start:
         t_mid = t_start + 512
     if t_firm <= t_mid:
@@ -337,13 +285,14 @@ def think_close_bias(r) -> float:
         return 0.0
     if think_toks <= t_mid:
         frac = (think_toks - t_start) / float(t_mid - t_start)
-        return frac * _SOFT_BIAS_MAX
-    firm = max(_SOFT_BIAS_MAX, _SOFT_FIRM_BIAS)
+        return frac * cfg.think_soft_bias
+    firm = max(cfg.think_soft_bias, cfg.think_soft_firm_bias)
     frac2 = min(1.0, (think_toks - t_mid) / float(t_firm - t_mid))
-    return _SOFT_BIAS_MAX + frac2 * (firm - _SOFT_BIAS_MAX)
+    return cfg.think_soft_bias + frac2 * (firm - cfg.think_soft_bias)
 
 
 def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None, str]:
+    cfg = current()
     seg: list[int] = []
 
     def _cur_ctx() -> tuple[str, str]:
@@ -352,7 +301,7 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
         return "prose", "prose"
 
     for tok in tokens:
-        if tok in _FENCE_IDS:
+        if tok in cfg.code_fence_ids:
             if seg:
                 mode, ctx = _cur_ctx()
                 rep = st.win.push_and_check(seg, mode=mode)
@@ -375,24 +324,26 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
 
 
 def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
+    cfg = current()
     for tok in tokens:
-        if tok == _TOOL_OPEN_ID:
+        if tok == cfg.tool_open_id:
             st.in_tool_call = True
             st.in_code_fence = False
             st.win = _PhaseWindow()
-        elif tok == _TOOL_CLOSE_ID:
+        elif tok == cfg.tool_close_id:
             st.in_tool_call = False
             st.win = _PhaseWindow()
         if st.phase == "think":
             st.think_tokens += 1
-            if tok == _CLOSE_ID and not st.in_tool_call:
+            if tok == cfg.think_close_id and not st.in_tool_call:
                 st.phase = "visible"
         else:
             st.vis_tokens += 1
 
 
 def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
-    enabled = _ENABLED if enabled_override is None else enabled_override
+    cfg = current()
+    enabled = cfg.think_guard if enabled_override is None else enabled_override
     if not enabled or not emitted:
         return emitted
 
@@ -402,13 +353,13 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
         r._tg_v2 = st
         # Prefill can emit the first token before the speculative guard runs.
         initial = getattr(r, "output_ids", ()) or ()
-        if _TOOL_OPEN_ID in initial:
+        if cfg.tool_open_id in initial:
             _track_tool_round(st, initial)
 
     if st.stopped:
         return emitted
 
-    if st.in_tool_call or _TOOL_OPEN_ID in emitted:
+    if st.in_tool_call or cfg.tool_open_id in emitted:
         _track_tool_round(st, emitted)
         return emitted
 
@@ -418,8 +369,8 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
     ignore_eos = bool(getattr(params, "ignore_eos", False)) if params is not None else False
     out_len = len(getattr(r, "output_ids", ())) + len(emitted)
 
-    if st.phase == "think" and _CLOSE_ID in emitted:
-        idx = emitted.index(_CLOSE_ID)
+    if st.phase == "think" and cfg.think_close_id in emitted:
+        idx = emitted.index(cfg.think_close_id)
         st.think_tokens += idx + 1
         st.phase = "visible"
         st.in_tool_call = False
@@ -442,7 +393,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
             and (max_tok == 0 or (max_tok - out_len) >= 64)
         ):
             out = list(emitted)
-            out[-1] = _CLOSE_ID
+            out[-1] = cfg.think_close_id
             st.phase = "visible"
             st.forced_close = True
             st.in_tool_call = False
@@ -452,16 +403,16 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
             _log(r, f"type=premature_eos rescued premature EOS inside <think> at out_len={out_len}")
             return out
 
-        # 2. Thinking budget cap (last line of defense, waits up to _BUDGET_GRACE tokens for newline/sentence end)
+        # 2. Thinking budget cap (last line of defense, waits up to cfg.think_budget_grace tokens for newline/sentence end)
         budget_hit = False
-        budget = _ABS_MAX_THINK
+        budget = cfg.think_max_tokens
         if max_tok >= 64:
-            budget = min(max(32, int(_BUDGET_FRAC * max_tok)), _ABS_MAX_THINK)
+            budget = min(max(32, int(cfg.think_budget_frac * max_tok)), cfg.think_max_tokens)
             if out_len >= budget:
-                if (emitted[-1] in _BOUNDARY_IDS) or (out_len >= budget + _BUDGET_GRACE) or (max_tok - out_len <= 64):
+                if (emitted[-1] in _BOUNDARY_IDS) or (out_len >= budget + cfg.think_budget_grace) or (max_tok - out_len <= 64):
                     budget_hit = True
-        elif st.think_tokens >= _ABS_MAX_THINK:
-            if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= _ABS_MAX_THINK + _BUDGET_GRACE):
+        elif st.think_tokens >= cfg.think_max_tokens:
+            if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= cfg.think_max_tokens + cfg.think_budget_grace):
                 budget_hit = True
 
         # 3. Multi-scale repetition check inside <think>
@@ -470,7 +421,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
         if budget_hit or rep_reason is not None:
             out = list(emitted)
             if emitted[-1] not in stops or not st.forced_close:
-                out[-1] = _CLOSE_ID
+                out[-1] = cfg.think_close_id
                 st.phase = "visible"
                 st.forced_close = True
                 st.in_tool_call = False
@@ -505,7 +456,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
     rep_reason, ctx = _push_visible_tokens(st, emitted)
     if rep_reason is not None:
         if not ignore_eos:
-            eos_id = int(stops[0]) if stops else _EOS_ID
+            eos_id = int(stops[0]) if stops else cfg.think_eos_id
             out = list(emitted)
             out[-1] = eos_id
             st.stopped = True

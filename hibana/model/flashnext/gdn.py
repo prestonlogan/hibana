@@ -4,7 +4,6 @@ and a sigmoid output gate (`output_gate_type`)."""
 
 from __future__ import annotations
 
-import os
 import torch
 
 _GDN_Z_STREAM = None
@@ -16,6 +15,7 @@ def _get_gdn_z_stream(device: torch.device) -> torch.cuda.Stream:
         _GDN_Z_STREAM = torch.cuda.Stream(device=device)
     return _GDN_Z_STREAM
 
+from hibana.engine.config import current
 from hibana.kernels.fla.layernorm_gated import rms_norm_gated
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.gdn import GatedDeltaNet
@@ -26,6 +26,7 @@ class FlashNextGdn(GatedDeltaNet):
     cuda_verify = False  # the vendored Triton verify recurrence and replay
 
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, target, precision: str):  # noqa: D107
+        self.conv_overlap = current().gdn_conv_overlap
         self.layer_id = layer_id
         self.device = device
         self.eps = target.rms_norm_eps
@@ -77,7 +78,7 @@ class FlashNextGdn(GatedDeltaNet):
 
     def verify(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
         rows = x.reshape(-1, x.shape[-1]).shape[0]
-        if not (x.is_cuda and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows) and os.environ.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0"):
+        if not (x.is_cuda and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows) and self.conv_overlap):
             return super().verify(x, ctx, x_q)
         from hibana.kernels import w3
         from hibana.kernels.verify_conv import verify_convolve

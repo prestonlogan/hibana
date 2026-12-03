@@ -47,7 +47,7 @@ def test_unconstrained_chat_still_submits_and_returns_output(stream, controls, t
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([2], True, 'stop'))
-        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kwargs: 'ok')
         template = SimpleNamespace(render=Mock(return_value='prompt'))
         app = create_app(engine, tok, template, {})
@@ -72,7 +72,7 @@ def test_chat_without_max_tokens_may_use_the_rest_of_the_context(body, expected)
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([2], True, 'stop'))
-        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1, 1, 1]), decode=lambda ids, **kwargs: 'ok')
         template = SimpleNamespace(render=Mock(return_value='prompt'))
         app = create_app(engine, tok, template, {'context_length': 4096})
@@ -123,6 +123,14 @@ def test_forced_tool_choice_and_json_format_cannot_combine_and_bad_schemas_are_r
     engine.submit.assert_not_awaited()
 
 
+def test_chat_uses_installed_sampling_defaults():
+    from hibana.engine.config import EngineConfig, using
+
+    with using(EngineConfig.from_env({"HIBANA_DEFAULT_TEMPERATURE": "0", "HIBANA_DEFAULT_TOP_P": "0.7"})):
+        _check_chat_temperature({}, (0.0, True), expected_top_p=0.7)
+        _check_chat_temperature({"temperature": 0.4}, (0.4, False), expected_top_p=0.7)
+
+
 @pytest.mark.parametrize('body, expected', [
     ({}, (1.0, False)),                                    # no sampling fields (OpenCode): OpenAI's temperature 1
     ({'temperature': 0}, (0.0, True)),                     # an explicit 0 stays greedy
@@ -130,10 +138,14 @@ def test_forced_tool_choice_and_json_format_cannot_combine_and_bad_schemas_are_r
     ({'sampling_params': {'temperature': 0}}, (0.0, True)),
 ])
 def test_chat_default_temperature_is_openais(body, expected):
+    _check_chat_temperature(body, expected)
+
+
+def _check_chat_temperature(body, expected, expected_top_p=0.95):
     async def scenario():
         queue = asyncio.Queue()
         queue.put_nowait(([2], True, 'stop'))
-        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason="stop"))), cancel=Mock())
         tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kwargs: 'ok')
         app = create_app(engine, tok, SimpleNamespace(render=Mock(return_value='prompt')), {})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
@@ -141,7 +153,7 @@ def test_chat_default_temperature_is_openais(body, expected):
         assert response.status_code == 200
         params = engine.submit.await_args.args[1]
         assert (params.temperature, params.greedy) == expected
-        assert (params.top_p, params.top_k) == (0.95, 20)
+        assert (params.top_p, params.top_k) == (expected_top_p, 20)
     asyncio.run(scenario())
 
 

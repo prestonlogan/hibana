@@ -15,7 +15,7 @@ def test_kernel_cache_tracks_source_content_across_image_rollbacks(tmp_path, mon
     monkeypatch.setattr(w3, '_SRC', source)
     monkeypatch.setenv('TORCH_CUDA_ARCH_LIST', '12.1a')
     modules = {}
-    monkeypatch.setattr(cpp_extension, 'load', lambda *, name, **kwargs: modules.setdefault(name, object()))
+    monkeypatch.setattr(cpp_extension, 'load', lambda name, **kwargs: modules.setdefault(name, object()))
     loaded = []
     try:
         for content in (b'original', b'modified', b'original'):

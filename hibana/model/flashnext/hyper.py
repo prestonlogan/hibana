@@ -19,6 +19,8 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
+from hibana.engine.config import current
+
 
 class WideNorm(NamedTuple):
     """A site's normalized streams as `hyper_prefill.combine_norm` leaves them: E4M3 with row scales, 1/rms per stream
@@ -44,6 +46,7 @@ class HyperConnection:
     def __init__(self, norm: torch.Tensor, down: torch.Tensor, up: torch.Tensor, inject: torch.Tensor | None, hc: int, hidden: int, eps: float,
                  precision: str = "bf16", fused: bool = True):
         from hibana.model.flashnext.linear import TrunkLinear
+        self.cuda_mix_rows = current().hyper_mix_cuda
         self.hc, self.hidden, self.eps, self.fused = hc, hidden, eps, fused
         self.norm = norm.contiguous()  # [hc*hidden]
         # The fused path folds the 1/hc of silu(down(x)/hc) and sigmoid(inject(x)/hc) into the matrices
@@ -84,13 +87,11 @@ class HyperConnection:
             mixed = hyper_prefill.mix(normed.nq, normed.xs, normed.rstd, hyper, self.down, self.up, self.norm, self.hidden)
             return mixed, (hyper, normed)
         if self.fused:
-            import os as _hm_os
             from hibana.kernels import flashnext_fused as fk
             normed, parts = normed if normed is not None else fk.grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden, amax=True)
-            _hm_max = int(_hm_os.environ.get("HIBANA_HYPER_MIX_CUDA", "0"))
             if (
-                _hm_max > 0
-                and 1 <= normed.shape[0] <= _hm_max
+                self.cuda_mix_rows > 0
+                and 1 <= normed.shape[0] <= self.cuda_mix_rows
                 and self.hc == 4
                 and self.down.out_features == 320
                 and self.down.scale is not None

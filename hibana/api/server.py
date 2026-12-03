@@ -15,7 +15,6 @@ import contextlib
 import dataclasses
 import datetime
 import json
-import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -26,6 +25,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from jinja2 import TemplateError
 
 from hibana import target as targets
+from hibana.engine.config import current
 from hibana.cache.ledger import after_plan_bytes
 from hibana.distributed import get_tp_info
 from hibana.api import media
@@ -35,7 +35,7 @@ from hibana.api.chat_template import ChatTemplate
 from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
-from hibana.api.validation import _configured_sampling_defaults, _output_spec, _sampling_from, _stops, _template_kwargs
+from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
 from hibana.engine import think_close
 from hibana.engine.grammar import Grammars
@@ -61,12 +61,7 @@ def _memory_gib() -> dict:
             "rss": gib(rss)}
 
 
-_LOG_FALSE = {"0", "false", "no", "off", ""}
 _LOG_QUIET = {"/health", "/ready", "/metrics"}  # the healthcheck and scrapers must not bury real traffic
-
-
-def _log_requests_enabled() -> bool:
-    return os.environ.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in _LOG_FALSE
 
 
 class RequestLogMiddleware:
@@ -76,9 +71,9 @@ class RequestLogMiddleware:
     method, path, status and wall time. HIBANA_LOG_REQUESTS=0 turns it off, HIBANA_LOG_IGNORE adds paths to skip.
     """
 
-    def __init__(self, app, ignore: str = ""):
+    def __init__(self, app, ignore: str = "", enabled: bool | None = None):
         self.app = app
-        self.enabled = _log_requests_enabled()
+        self.enabled = current().log_requests if enabled is None else enabled
         self.quiet = _LOG_QUIET | {p.strip() for p in ignore.split(",") if p.strip()}
 
     async def __call__(self, scope, receive, send):
@@ -120,13 +115,13 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     input, else None."""
     MODEL_ID = describe.get("model_path", targets.DEFAULT_TARGET.model_id)  # the served checkpoint id, reported as the model name
     markers = media.Markers(tok, vision) if vision is not None else None
-    sampling_defaults = _configured_sampling_defaults()
+    cfg = current()
 
     def _sample(body: dict, max_default: int = 512, *, chat: bool = False):
         # Both chat APIs use the checkpoint defaults. Raw completion routes historically default to greedy.
         return _sampling_from(body, max_default=max_default,
-                              default_temperature=sampling_defaults.get("temperature", 1.0 if chat else 0.0),
-                              default_top_p=sampling_defaults.get("top_p", 0.95))
+                              default_temperature=cfg.default_temperature if cfg.default_temperature is not None else (1.0 if chat else 0.0),
+                              default_top_p=cfg.default_top_p if cfg.default_top_p is not None else 0.95)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -138,7 +133,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         await asyncio.to_thread(engine.thread.join, 6)
 
     app = FastAPI(title="hibana", lifespan=lifespan)
-    app.add_middleware(RequestLogMiddleware, ignore=os.environ.get("HIBANA_LOG_IGNORE", ""))
+    app.add_middleware(RequestLogMiddleware, ignore=cfg.log_ignore, enabled=cfg.log_requests)
     started = time.time()
     # Messages API requests this server declines or reduces, to see what harnesses send.
     messages_stats = {"server_tools_ignored": 0}
@@ -865,9 +860,10 @@ def _tool_arguments_as_objects(messages: list[dict]) -> list[dict]:
 
 def _think_marks(tok, ids: list[int]) -> tuple[int, ...]:
     """Char offsets into these ids' decoded text where each real </think> token starts."""
+    close_id = current().think_close_id
     marks = []
     for i, t in enumerate(ids):
-        if t == think_close.CLOSE_ID:
+        if t == close_id:
             marks.append(len(tok.decode(ids[:i], skip_special_tokens=True)))
     return tuple(marks)
 

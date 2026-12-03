@@ -80,6 +80,21 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+def _sampling_default(env: Mapping[str, str], field: str) -> float | None:
+    name = f"HIBANA_DEFAULT_{field.upper()}"
+    raw = env.get(name)
+    if raw in (None, ""):
+        return None
+    from hibana.engine.sampler import SamplingParams
+
+    try:
+        value = float(raw)
+        SamplingParams(**{field: value}).validate()
+    except ValueError:
+        raise ValueError(f"Invalid {name}") from None
+    return value
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -155,6 +170,69 @@ class EngineConfig:
     moe_budget: int = 0                       # HIBANA_MOE_BUDGET=[P:]B: distinct experts a decode or verify forward reads, min(B, P x requests); 0: off (moe.py route_budget)
     moe_budget_per_request: int = 0           # the P of HIBANA_MOE_BUDGET=P:B
 
+    # --- Recipe model, warmup and logging settings
+    vision_max_pixels: int = 2048 * 2048  # HIBANA_VISION_MAX_PIXELS
+    warmup_prefill_tokens: int = 4096  # HIBANA_WARMUP_PREFILL_TOKENS
+    log_requests: bool = True  # HIBANA_LOG_REQUESTS
+    log_ignore: str = ""  # HIBANA_LOG_IGNORE
+    default_temperature: float | None = None  # HIBANA_DEFAULT_TEMPERATURE: override HTTP sampling default
+    default_top_p: float | None = None  # HIBANA_DEFAULT_TOP_P: override HTTP nucleus sampling default
+    qsa_qkv_overlap: bool = True  # HIBANA_QSA_QKV_OVERLAP
+    gdn_conv_overlap: bool = True  # HIBANA_GDN_CONV_OVERLAP
+    moe_overlap: bool = True  # HIBANA_MOE_OVERLAP
+    hyper_mix_cuda: int = 0  # HIBANA_HYPER_MIX_CUDA
+    w3_skip_regex: str = ""  # HIBANA_W3_SKIP_REGEX
+    mtp_weights: str = ""  # HIBANA_MTP_WEIGHTS
+    mtp_w3_experts: bool = False  # HIBANA_MTP_W3_EXPERTS
+    mtp_w3_experts_path: str = ""  # HIBANA_MTP_W3_EXPERTS_PATH
+    results_dir: str = "/data"  # HIBANA_RESULTS
+    route_candidates: int = 20  # HIBANA_ROUTE_CANDIDATES
+    route_parseval: bool = False  # HIBANA_ROUTE_PARSEVAL
+    route_beta: float = 0.0  # HIBANA_ROUTE_BETA
+    # --- Reasoning budget, token IDs and repetition thresholds
+    think_guard: bool = False  # HIBANA_THINK_GUARD
+    think_open_id: int = 248068  # HIBANA_THINK_OPEN_ID
+    think_close_id: int = 248069  # HIBANA_THINK_CLOSE_ID
+    think_eos_id: int = 248046  # HIBANA_THINK_EOS_ID
+    tool_open_id: int = 248058  # HIBANA_TOOL_OPEN_ID
+    tool_close_id: int = 248059  # HIBANA_TOOL_CLOSE_ID
+    code_fence_ids: tuple[int, ...] = (71093, 52451)  # HIBANA_CODE_FENCE_IDS
+    think_budget_frac: float = 0.75  # HIBANA_THINK_BUDGET_FRAC
+    think_max_tokens: int = 24576  # HIBANA_THINK_MAX_TOKENS
+    think_budget_grace: int = 48  # HIBANA_THINK_BUDGET_GRACE
+    think_guard_log: bool = True  # HIBANA_THINK_GUARD_LOG
+    think_soft_bias: float = 0.0  # HIBANA_THINK_SOFT_BIAS
+    think_soft_firm_bias: float = 16.0  # HIBANA_THINK_SOFT_FIRM_BIAS
+    think_soft_start: int = 3584  # HIBANA_THINK_SOFT_START
+    think_soft_end: int = 8192  # HIBANA_THINK_SOFT_END
+    think_soft_firm_end: int = 12288  # HIBANA_THINK_SOFT_FIRM_END
+    think_soft_start_frac: float = 0.25  # HIBANA_THINK_SOFT_START_FRAC
+    think_soft_end_frac: float = 0.50  # HIBANA_THINK_SOFT_END_FRAC
+    think_soft_firm_frac: float = 0.68  # HIBANA_THINK_SOFT_FIRM_FRAC
+    tg_long_n: int = 24  # HIBANA_TG_LONG_N
+    tg_long_win: int = 4096  # HIBANA_TG_LONG_WIN
+    tg_long_think_k: int = 4  # HIBANA_TG_LONG_THINK_K
+    tg_long_think_hard_k: int = 6  # HIBANA_TG_LONG_THINK_HARD_K
+    tg_long_think_nov_max: float = 0.58  # HIBANA_TG_LONG_THINK_NOV_MAX
+    tg_long_vis_n: int = 64  # HIBANA_TG_LONG_VIS_N
+    tg_long_vis_k: int = 8  # HIBANA_TG_LONG_VIS_K
+    tg_long_vis_hard_k: int = 12  # HIBANA_TG_LONG_VIS_HARD_K
+    tg_long_vis_nov_max: float = 0.30  # HIBANA_TG_LONG_VIS_NOV_MAX
+    tg_short_n: int = 10  # HIBANA_TG_SHORT_N
+    tg_short_win: int = 512  # HIBANA_TG_SHORT_WIN
+    tg_short_vis_win: int = 256  # HIBANA_TG_SHORT_VIS_WIN
+    tg_short_think_k: int = 8  # HIBANA_TG_SHORT_THINK_K
+    tg_short_vis_k: int = 7  # HIBANA_TG_SHORT_VIS_K
+    tg_novelty_max: float = 0.45  # HIBANA_TG_NOVELTY_MAX
+    tg_short_hard_k: int = 12  # HIBANA_TG_SHORT_HARD_K
+    tg_short_hard_nov_max: float = 0.65  # HIBANA_TG_SHORT_HARD_NOV_MAX
+    tg_code_long_n: int = 64  # HIBANA_TG_CODE_LONG_N
+    tg_code_long_win: int = 2048  # HIBANA_TG_CODE_LONG_WIN
+    tg_code_long_k: int = 6  # HIBANA_TG_CODE_LONG_K
+    tg_code_novelty_max: float = 0.25  # HIBANA_TG_CODE_NOVELTY_MAX
+    tg_code_periodic_reps: int = 12  # HIBANA_TG_CODE_PERIODIC_REPS
+    tg_code_periodic_p1_reps: int = 64  # HIBANA_TG_CODE_PERIODIC_P1_REPS
+
     def __post_init__(self) -> None:
         if self.bolt_experts not in ("bf16", "fp8", "b12x"):
             raise ValueError(f"HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x; got {self.bolt_experts!r}")
@@ -179,6 +257,7 @@ class EngineConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> EngineConfig:
         e = os.environ if env is None else env
         budget = _budget(e)  # (per request, cap)
+        fence_ids = e.get("HIBANA_CODE_FENCE_IDS", "71093,52451")
         return cls(
             profile=_str(e, "HIBANA_PROFILE", "fast"),
             target=_str(e, "HIBANA_TARGET"),
@@ -245,6 +324,66 @@ class EngineConfig:
             moe_keep=_int(e, "HIBANA_MOE_KEEP", 0),
             moe_budget=budget[1],
             moe_budget_per_request=budget[0],
+            vision_max_pixels=int(e.get("HIBANA_VISION_MAX_PIXELS", 2048 * 2048)),
+            warmup_prefill_tokens=int(e.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0"),
+            log_requests=e.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in {"0", "false", "no", "off", ""},
+            log_ignore=e.get("HIBANA_LOG_IGNORE", ""),
+            default_temperature=_sampling_default(e, "temperature"),
+            default_top_p=_sampling_default(e, "top_p"),
+            qsa_qkv_overlap=e.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0",
+            gdn_conv_overlap=e.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0",
+            moe_overlap=e.get("HIBANA_MOE_OVERLAP", "1") != "0",
+            hyper_mix_cuda=int(e.get("HIBANA_HYPER_MIX_CUDA", "0")),
+            w3_skip_regex=e.get("HIBANA_W3_SKIP_REGEX", "").strip(),
+            mtp_weights=e.get("HIBANA_MTP_WEIGHTS", "").strip(),
+            mtp_w3_experts=e.get("HIBANA_MTP_W3_EXPERTS", "0") == "1",
+            mtp_w3_experts_path=e.get("HIBANA_MTP_W3_EXPERTS_PATH", "").strip(),
+            results_dir=e.get("HIBANA_RESULTS", "/data"),
+            route_candidates=int(e.get("HIBANA_ROUTE_CANDIDATES") or "20"),
+            route_parseval=e.get("HIBANA_ROUTE_PARSEVAL", "0") == "1",
+            route_beta=float(e.get("HIBANA_ROUTE_BETA") or "0.0"),
+            think_guard=e.get("HIBANA_THINK_GUARD", "0") == "1",
+            think_open_id=int(e.get("HIBANA_THINK_OPEN_ID", "248068")),
+            think_close_id=int(e.get("HIBANA_THINK_CLOSE_ID", "248069")),
+            think_eos_id=int(e.get("HIBANA_THINK_EOS_ID", "248046")),
+            tool_open_id=int(e.get("HIBANA_TOOL_OPEN_ID", "248058")),
+            tool_close_id=int(e.get("HIBANA_TOOL_CLOSE_ID", "248059")),
+            code_fence_ids=tuple(dict.fromkeys(int(x) for x in fence_ids.split(",") if x.strip())),
+            think_budget_frac=float(e.get("HIBANA_THINK_BUDGET_FRAC", "0.75")),
+            think_max_tokens=int(e.get("HIBANA_THINK_MAX_TOKENS", "24576")),
+            think_budget_grace=int(e.get("HIBANA_THINK_BUDGET_GRACE", "48")),
+            think_guard_log=e.get("HIBANA_THINK_GUARD_LOG", "1") != "0",
+            think_soft_bias=float(e.get("HIBANA_THINK_SOFT_BIAS", "0.0") or "0.0"),
+            think_soft_firm_bias=float(e.get("HIBANA_THINK_SOFT_FIRM_BIAS", "16.0") or "16.0"),
+            think_soft_start=int(e.get("HIBANA_THINK_SOFT_START", "3584") or "3584"),
+            think_soft_end=int(e.get("HIBANA_THINK_SOFT_END", "8192") or "8192"),
+            think_soft_firm_end=int(e.get("HIBANA_THINK_SOFT_FIRM_END", "12288") or "12288"),
+            think_soft_start_frac=float(e.get("HIBANA_THINK_SOFT_START_FRAC", "0.25") or "0.25"),
+            think_soft_end_frac=float(e.get("HIBANA_THINK_SOFT_END_FRAC", "0.50") or "0.50"),
+            think_soft_firm_frac=float(e.get("HIBANA_THINK_SOFT_FIRM_FRAC", "0.68") or "0.68"),
+            tg_long_n=int(e.get("HIBANA_TG_LONG_N", "24")),
+            tg_long_win=int(e.get("HIBANA_TG_LONG_WIN", "4096")),
+            tg_long_think_k=int(e.get("HIBANA_TG_LONG_THINK_K", "4")),
+            tg_long_think_hard_k=int(e.get("HIBANA_TG_LONG_THINK_HARD_K", "6")),
+            tg_long_think_nov_max=float(e.get("HIBANA_TG_LONG_THINK_NOV_MAX", "0.58")),
+            tg_long_vis_n=int(e.get("HIBANA_TG_LONG_VIS_N", e.get("HIBANA_TG_LONG_N", "64"))),
+            tg_long_vis_k=int(e.get("HIBANA_TG_LONG_VIS_K", "8")),
+            tg_long_vis_hard_k=int(e.get("HIBANA_TG_LONG_VIS_HARD_K", "12")),
+            tg_long_vis_nov_max=float(e.get("HIBANA_TG_LONG_VIS_NOV_MAX", "0.30")),
+            tg_short_n=int(e.get("HIBANA_TG_SHORT_N", "10")),
+            tg_short_win=int(e.get("HIBANA_TG_SHORT_WIN", "512")),
+            tg_short_vis_win=int(e.get("HIBANA_TG_SHORT_VIS_WIN", e.get("HIBANA_TG_SHORT_WIN", "256"))),
+            tg_short_think_k=int(e.get("HIBANA_TG_SHORT_THINK_K", "8")),
+            tg_short_vis_k=int(e.get("HIBANA_TG_SHORT_VIS_K", "7")),
+            tg_novelty_max=float(e.get("HIBANA_TG_NOVELTY_MAX", "0.45")),
+            tg_short_hard_k=int(e.get("HIBANA_TG_SHORT_HARD_K", "12")),
+            tg_short_hard_nov_max=float(e.get("HIBANA_TG_SHORT_HARD_NOV_MAX", "0.65")),
+            tg_code_long_n=int(e.get("HIBANA_TG_CODE_LONG_N", "64")),
+            tg_code_long_win=int(e.get("HIBANA_TG_CODE_LONG_WIN", "2048")),
+            tg_code_long_k=int(e.get("HIBANA_TG_CODE_LONG_K", "6")),
+            tg_code_novelty_max=float(e.get("HIBANA_TG_CODE_NOVELTY_MAX", "0.25")),
+            tg_code_periodic_reps=int(e.get("HIBANA_TG_CODE_PERIODIC_REPS", "12")),
+            tg_code_periodic_p1_reps=int(e.get("HIBANA_TG_CODE_PERIODIC_P1_REPS", "64")),
         )
 
     def replace(self, **changes) -> EngineConfig:

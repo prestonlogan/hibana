@@ -11,6 +11,7 @@ import pytest
 
 from hibana.api import messages as messages_api
 from hibana.api.server import create_app
+from hibana.engine.config import EngineConfig
 from hibana.engine.loop import EngineUnavailable
 from hibana.engine.scheduler import QueueFull
 
@@ -19,18 +20,24 @@ TOOLS = [{'name': 'get_weather', 'description': 'Weather for a city',
 CALL = '<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>'
 
 
-# One ID per character, except that tags are single tokens as in the real vocabulary.
-TAGS = ['<tool_call>', '</tool_call>', '<think>', '</think>']
-TAG_SPLIT = re.compile('(' + '|'.join(map(re.escape, TAGS)) + ')')
+# One ID per character, with distinct IDs for the special tags.
+TAGS = {0x110000: '<tool_call>', 0x110001: '</tool_call>', 0x110002: '<think>', EngineConfig().think_close_id: '</think>'}
+TAG_IDS = {tag: token_id for token_id, tag in TAGS.items()}
+TAG_SPLIT = re.compile('(' + '|'.join(map(re.escape, TAG_IDS)) + ')')
 
 
 def encode(text):
-    return [0x110000 + TAGS.index(piece) if piece in TAGS else ord(c)
-            for piece in TAG_SPLIT.split(text) for c in ([piece] if piece in TAGS else piece)]
+    ids = []
+    for piece in TAG_SPLIT.split(text):
+        if piece in TAG_IDS:
+            ids.append(TAG_IDS[piece])
+        else:
+            ids.extend(map(ord, piece))
+    return ids
 
 
 def decode(ids, **kwargs):
-    return ''.join(TAGS[i - 0x110000] if i >= 0x110000 else chr(i) for i in ids)
+    return ''.join(TAGS[i] if i in TAGS else chr(i) for i in ids)
 
 
 def render(messages, enable_thinking=False, tools=None, **kwargs):
@@ -44,7 +51,7 @@ def fake_engine(output='', reason='stop', chunk=3, prefix_len=0):
     for i, part in enumerate(parts):
         last = i == len(parts) - 1
         queue.put_nowait((part, last, reason if last else None))
-    ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=prefix_len))
+    ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=prefix_len, finish_reason=reason))
     return SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock(), stats=lambda: {},
                            sched=SimpleNamespace(ex=SimpleNamespace(spec=None)))
 
@@ -429,7 +436,7 @@ def test_count_tokens_matches_the_rendered_prompt():
 def test_client_disconnect_cancels_the_request(stream):
     async def scenario():
         queue = asyncio.Queue()  # the engine never produces output
-        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))
+        ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0, finish_reason=""))
         engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock())
         app, _ = fake_app(engine)
         payload = json.dumps(body(stream=stream)).encode()
