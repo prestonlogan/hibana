@@ -1,0 +1,1975 @@
+diff --git a/docs/memory_plan.md b/docs/memory_plan.md
+index 82742c5..cd9b320 100644
+--- a/docs/memory_plan.md
++++ b/docs/memory_plan.md
+@@ -40,6 +40,16 @@ KV pool and the state pool, from what is available, so that everything it alloca
+ - **Retired**: the prefill reserve (a flat 8 GiB) and the plan margin (a flat 4 GiB, or half of what was left): both
+   stood in for the post-plan allocations, now counted. Also the 2^20-token KV cap and the hard-coded 16 GiB floor.
+
++## Discrete GPU
++
++On the RTX PRO 6000, the allocator gets free VRAM from `torch.cuda.mem_get_info()`. Weight load headroom, cache
++pool capacity and admission use free device memory. The planner leaves a 1 GiB device reserve and subtracts the later
++GPU allocations and planning slack. The GB10 pool cost multiplier applies only to unified memory.
++
++`HIBANA_HOST_FLOOR_GIB` still protects host RAM during model loading and serving. The SSD tier budgets its pinned
++staging against host `MemAvailable` when it starts. If the host staging cannot fit, the SSD tier stays disabled.
++The host guard still watches `MemAvailable`. A device pool that cannot fit reports the required free device memory.
++
+ ## Measured
+
+ One Spark (spark-ec65, 117 GiB available), Flash-Next, default `--throughput` (max batch 128, INT8 state, SSD tier
+diff --git a/docs/operations.md b/docs/operations.md
+index ed9a2e3..fb77fa5 100644
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -15,6 +15,11 @@ unified memory, NVIDIA driver 580 or newer, the CUDA 13 toolkit in `/usr/local/c
+ and Hibana compile their GB10 kernels on first use) and [uv](https://docs.astral.sh/uv/). `--detach` also needs a
+ user systemd session (`loginctl enable-linger` keeps it after logout).
+
++The discrete GPU port targets one NVIDIA RTX PRO 6000 Blackwell (SM 12.0) with at least 90 GiB of reported device
++memory. It has CPU validation only. Use driver 580 or newer and the CUDA 13 toolkit, and set `HIBANA_CUDA_ARCH=12.0a`
++when serving. The device has a separate budget for model weights, runtime allocations and the KV and state pools.
++See [memory planning](memory_plan.md#discrete-gpu) for the host and device reserves.
++
+ Four targets, one per process, chosen by name: `27b` (`RadixArk/Qwen3.8-27B-NVFP4` at `319f741`, with the DFlash2
+ drafter `incoai/Qwen3.8-27B-DFlash2` at `dedf8df`), `flashnext` (`RadixArk/Qwen3.8-Flash-Next-NVFP4` at
+ `7b71922`, its own MTP head, or the DFlash2 drafter `incoai/Qwen3.8-Flash-Next-DFlash2` at `a22a174` on one Spark),
+@@ -37,11 +42,11 @@ cache from FlashInfer's, constrained to the tested versions in `constraints/`. `
+ the lock, so after `git pull` the next `uv run hibana serve` uses the new code and packages (a running server keeps
+ the code it started with).
+
+-`hibana serve` resolves the settings (below), checks the host (one GB10, driver, 24 GiB available above the host floor), downloads
++`hibana serve` resolves the settings (below), checks the hardware and host memory (on GB10, 24 GiB available above the host floor), downloads
+ missing snapshots, keeps the 3-bit checkpoint on its pinned revision, prints what it will serve, and runs the server
+ in its own process with the memory guard as a thread: when `MemAvailable` stays under half the host floor for six seconds it
+-stops the server (SIGTERM, then SIGKILL after 15 s), before unified memory pages the weights. The scheduler already holds
+-new admissions under that threshold. `--detach` runs the same command as the user systemd service `hibana-qwen38` or
++stops the server (SIGTERM, then SIGKILL after 15 s). On GB10, this prevents unified memory from paging weights.
++The scheduler holds new GB10 admissions under that threshold. On a discrete GPU, admission uses free device memory. `--detach` runs the same command as the user systemd service `hibana-qwen38` or
+ `hibana-flashnext`, logging to `$HIBANA_RESULTS/logs/<service>.log` (the previous run's is `.log.1`); `hibana stop`
+ sends it SIGTERM, so it drains and, with the SSD tier on, stores its cached prefixes. Automatic KV capacity depends
+ on available memory.
+@@ -120,7 +125,8 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
+ | `HIBANA_MTP_WEIGHTS`, `HIBANA_MTP_W3_EXPERTS`, `HIBANA_MTP_W3_EXPERTS_PATH` | empty, off, empty | Flash-Next MTP head weight override, opt-in W3 experts, and optional packed expert directory |
+ | `HIBANA_ROUTE_CANDIDATES`, `HIBANA_ROUTE_PARSEVAL`, `HIBANA_ROUTE_BETA` | 20, off, 0 | Flash-Next budgeted expert routing candidates and experimental scoring controls |
+ | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
+-| `HIBANA_CUDA_ARCH` | `12.1a` | The architecture the CUDA kernels built on first use target |
++| `HIBANA_FORCE_FALLBACK` | unset | Test one or more generic paths with a comma-separated gate list or `all`. Gates are `mlp_fusion`, `mamba2`, `flashnext_fused`, `qsa/compression`, `qsa/query_prep`, `qsa/topk_pages`, `qsa/score_exact`, `qsa/selection`, and `flashnext/indexer`. The launcher resolves this before graph capture. |
++| `HIBANA_CUDA_ARCH` | `12.1a` | The architecture used for first-use CUDA builds. Set `12.0a` for the RTX PRO 6000. |
+ | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |
+ | `HIBANA_CLAUDE_CONFIG` | `~/.claude-hibana` | Claude Code's configuration directory under `hibana launch claude`, apart from the user's own |
+ | `HIBANA_EVALS` | unset (the `eval` group) | A sharar-eval checkout for `tools/evaluate.py`, `tools/h2h_pr.py` and `tools/lossy_gate.py` (`--evals`) |
+@@ -221,7 +227,7 @@ the config file wins. `/get_server_info` reports the profile under `config`.
+ | Device-resident acceptance (`HIBANA_DEVICE_ACCEPT`) | off | Flash-Next and Nemotron | as fast |
+ | NVFP4 KV cache (`HIBANA_KV_FORMAT`, [below](#nvfp4-kv)) | FP8 | one Spark: NVFP4 (the 27B and Flash-Next; Nemotron serves FP8 only); two Sparks FP8 | as fast |
+ | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Bolt: keep 6, budget 20:64 | as fast |
+-| Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121, one or two Sparks, through 32K) | as fast |
++| Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM120 or SM121, through 32K) | as fast |
+ | Requests decoded together (`HIBANA_MAX_BATCH`) | 4 | 4 | 27B 16; Flash-Next 128 (64 with NVFP4 experts) |
+ | Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; Bolt: int8; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; Bolt int8 |
+
+@@ -265,11 +271,11 @@ Four of the knobs take more than the table shows:
+   delays a long prompt's first token, so `fast` keeps FP32. Nemotron's Mamba-2 state also takes `fp16_sr` (stochastic
+   rounding keyed on token position and layer): half of FP32's state traffic, and in `fast` with expert sharing; its
+   `int8` and `int4` (65 and 53 MiB a slot against FP16's 82) are ungated.
+-- **`HIBANA_QSA_PREFILL_BACKEND=original|auto|optimized`** (Flash-Next): `auto` runs the optimized SM121 sparse
++- **`HIBANA_QSA_PREFILL_BACKEND=original|auto|optimized`** (Flash-Next): `auto` runs the optimized SM120/SM121 sparse
+   eager prefill through 32K where eligible and the original elsewhere; `optimized` requires it. Its score
+   arithmetic and tie order differ, so `exact` keeps `original`; it makes 8K and 32K prefill 3-4% faster with
+   RULER v2 at 32K unchanged. `HIBANA_STABLE_NUMERICS=1` makes `auto` use the original. The original's eager
+-  prefill selection runs SM121 kernels with the same pages (`exact`, and `fast` past 32K: 128K prefill -11%,
++  prefill selection runs SM120/SM121 kernels with the same pages (on GB10, `exact` and `fast` past 32K: 128K prefill -11%,
+   [flashnext.md](flashnext.md#sparse-attention-past-2048-tokens)).
+
+ A new lossy option enters `fast` (and so `throughput`) only through the lossy-change gate
+@@ -331,12 +337,14 @@ restores; `hibana cache` prints the GPU cache and the SSD tier, or with nothing
+ Measure it on a real NVMe: a filesystem on a loop device without direct I/O caps reads near 1 GB/s and serves
+ fresh data from the host page cache. How it works: [cache design](cache_design.md).
+
+-While host `MemAvailable` is under half the host floor the scheduler holds new
++On GB10, while host `MemAvailable` is under half the host floor, the scheduler holds new
+ admissions (`floor_holds` in `/get_server_info`) so running requests can
+ finish and release memory before the memory guard has to act.
+
+ **Host floor.** The MemAvailable Hibana leaves for the OS and other programs (a client, an agent, the page cache):
+-6 GiB, `HIBANA_HOST_FLOOR_GIB` to change it. The pools get everything else, once Hibana's own allocations after them
++6 GiB, `HIBANA_HOST_FLOOR_GIB` to change it. On a discrete GPU the host floor protects host staging and pinned
++SSD buffers. The device pool plan leaves its own 1 GiB device reserve. On GB10 the pools get everything else, once
++Hibana's own allocations after them
+ are counted: the drafter, the SSD tier's staging, FlashInfer's workspaces, the CUDA graphs, the GPU memory the first
+ prefill takes outside PyTorch, and the activation blocks PyTorch keeps cached (the server log's "counted after the
+ pools" line; `/get_server_info`'s `after_plan_gib`). Admission holds, and the memory guard stops the server, only under
+diff --git a/hibana/cache/ledger.py b/hibana/cache/ledger.py
+index ed50903..41bdb9b 100644
+--- a/hibana/cache/ledger.py
++++ b/hibana/cache/ledger.py
+@@ -1,11 +1,4 @@
+-"""One unified-memory budget for the whole process.
+-
+-GB10 has a single physical pool shared by the OS, the host process and the
+-GPU allocator, so the only true constraint is host MemAvailable minus a hard
+-floor. The ledger records every large allocation category, plans the KV page
+-and state slot counts from what is available at startup, and can re-check the
+-floor at any time.
+-"""
++"""Budget unified host DRAM on GB10 and device memory on discrete GPUs."""
+
+ from __future__ import annotations
+
+@@ -14,6 +7,7 @@ from pathlib import Path
+
+ import torch
+
++from hibana.hardware import HardwareProfile, device_profile
+ from hibana.target import DEFAULT_TARGET, Target
+
+ GIB = 2**30
+@@ -32,8 +26,7 @@ SHARED_REQUESTS = 4
+
+
+ def host_floor_bytes() -> int:
+-    """The host floor (HIBANA_HOST_FLOOR_GIB, default 6 GiB): the MemAvailable the pools leave for the OS and other
+-    programs once everything Hibana allocates is counted."""
++    """Host MemAvailable reserved for the OS and other programs (HIBANA_HOST_FLOOR_GIB)."""
+     from hibana.engine.config import current
+     return int(current().host_floor_gib * GIB)
+
+@@ -53,6 +46,7 @@ PLAN_SLACK_BYTES = GIB // 4
+ # pool's 10.87 took 11.06, the workspaces' 0.53 took 0.92; 3.5% over the three). Planned at face value, the pools left
+ # the drafter 1.1 GiB short of the headroom the plan had kept for it ("needs 12.6 GiB, have 11.7").
+ POOL_COST = 1.04
++DEVICE_RESERVE_BYTES = GIB  # leave free VRAM for allocations beyond the planned working set
+
+
+ def graph_bytes(max_batch: int) -> int:
+@@ -80,19 +74,34 @@ def mem_available_bytes() -> int:
+     raise RuntimeError("MemAvailable missing from /proc/meminfo")
+
+
+-def check_load_headroom(peak_bytes: int) -> None:
+-    """Reject a load (weights, pools) whose allocations would leave less than the floor."""
++def check_host_headroom(peak_bytes: int, allocation: str, *, floor: int | None = None) -> None:
+     available = mem_available_bytes()
+-    floor = host_floor_bytes()
++    floor = host_floor_bytes() if floor is None else floor
+     if available < floor + peak_bytes:
+-        raise MemoryError(f"model load needs {(floor + peak_bytes) / GIB:.1f} GiB MemAvailable including the host floor; have {available / GIB:.1f} GiB")
++        raise MemoryError(f"{allocation} needs {(floor + peak_bytes) / GIB:.1f} GiB MemAvailable including the host floor; have {available / GIB:.1f} GiB")
++
++
++def _check_device_headroom(peak_bytes: int, allocation: str, device) -> None:
++    available, _ = torch.cuda.mem_get_info(device)
++    if available < DEVICE_RESERVE_BYTES + peak_bytes:
++        raise MemoryError(f"{allocation} needs {(DEVICE_RESERVE_BYTES + peak_bytes) / GIB:.1f} GiB free device memory "
++                          f"including the {DEVICE_RESERVE_BYTES / GIB:.0f} GiB device reserve; have {available / GIB:.1f} GiB")
++
++
++def check_load_headroom(peak_bytes: int, device=None) -> None:
++    """Leave host RAM for staging and reserve the weight load's peak in the GPU allocator's memory domain."""
++    if device_profile(device).unified_memory:
++        check_host_headroom(peak_bytes, "model load")
++    else:
++        check_host_headroom(0, "host weight staging")
++        _check_device_headroom(peak_bytes, "model weights", device)
+
+
+ @dataclass
+ class Plan:
+     kv_tokens: int
+     state_slots: int
+-    after_pools_bytes: int  # what Hibana allocates after the pools: drafter, SSD staging, workspaces, graphs, first use, activations
++    after_pools_bytes: int  # drafter, workspaces, graphs, first use, activations, and SSD staging on unified memory
+
+
+ @dataclass
+@@ -101,6 +110,17 @@ class Ledger:
+     entries: dict[str, int] = field(default_factory=dict)
+     start_available: int = field(default_factory=mem_available_bytes)
+     target: Target = DEFAULT_TARGET
++    device: torch.device | None = None
++    hardware: HardwareProfile = field(init=False)
++
++    def __post_init__(self):
++        self.hardware = device_profile(self.device)
++
++    def check_pool_headroom(self, peak_bytes: int) -> None:
++        if self.hardware.unified_memory:
++            check_host_headroom(peak_bytes, "model load", floor=self.floor_bytes)
++        else:
++            _check_device_headroom(peak_bytes, "pools and runtime allocations", self.device)
+
+     def record(self, name: str, nbytes: int) -> None:
+         self.entries[name] = self.entries.get(name, 0) + int(nbytes)
+@@ -128,9 +148,10 @@ class Ledger:
+         cached_prompt_tokens: int = SHARED_CONTEXT,
+         restore_slots: int = 0,
+     ) -> Plan:
+-        """Size the pools from what is available now: everything but the floor and `future_bytes`, what Hibana
+-        allocates after the pools (the drafter, the SSD tier's staging, and `after_plan_bytes`: workspaces, CUDA
+-        graphs, the first prefill's allocations outside PyTorch, cached activations).
++        """Size the pools from free memory in their domain, less the reserve and future allocations in that domain.
++
++        On GB10 that includes the host floor and SSD staging. On a discrete GPU the pool budget is free device
++        memory, less its own reserve. Both count the drafter and `after_plan_bytes` in the pool budget.
+
+         Guarantees KV pages for one request at `context_len` or `max_running` requests at `SHARED_CONTEXT` (above
+         `SHARED_REQUESTS` requests, the same total split between them), whichever is more, and the startup slot floor:
+@@ -152,8 +173,12 @@ class Ledger:
+         context_len = self.target.context_length if context_len is None else context_len
+         kv_bytes_per_token = self.target.kv_bytes_per_token
+         state_bytes_per_slot = state_bytes_per_slot or self.target.state_bytes_per_slot
+-        available = mem_available_bytes()
+-        budget = int((available - self.floor_bytes - future_bytes - PLAN_SLACK_BYTES) / POOL_COST)  # in pool bytes
++        if self.hardware.unified_memory:
++            available = mem_available_bytes()
++            budget = int((available - self.floor_bytes - future_bytes - PLAN_SLACK_BYTES) / POOL_COST)
++        else:
++            available, _ = torch.cuda.mem_get_info(self.device)
++            budget = available - DEVICE_RESERVE_BYTES - future_bytes - PLAN_SLACK_BYTES
+         page_bytes = kv_bytes_per_token + extra_page_bytes
+         shared = SHARED_CONTEXT * min(max_running, SHARED_REQUESTS) // max_running
+         must_tokens = max(context_len, max_running * min(context_len, shared))
+@@ -163,6 +188,11 @@ class Ledger:
+         must_slots = 2 * max_running + 1 + restore_slots
+         must_state = must_slots * state_bytes_per_slot
+         if budget < must_kv + must_state:
++            if not self.hardware.unified_memory:
++                need = must_kv + must_state + future_bytes + DEVICE_RESERVE_BYTES + PLAN_SLACK_BYTES
++                raise MemoryError(f"only {available / GIB:.1f} GiB free device memory; need {need / GIB:.1f} GiB "
++                                  f"for pools for {max_running} requests, later allocations and device reserve; "
++                                  "lower HIBANA_MAX_BATCH or HIBANA_MAX_CONTEXT")
+             raise MemoryError(
+                 f"only {available / GIB:.1f} GiB available; need {(must_kv + must_state + future_bytes + self.floor_bytes) / GIB:.1f} GiB "
+                 f"(pools for {max_running} requests, {future_bytes / GIB:.1f} GiB allocated after them, the "
+@@ -180,10 +210,19 @@ class Ledger:
+         return Plan(kv_tokens=kv_tokens, state_slots=state_slots, after_pools_bytes=future_bytes)
+
+     def above_floor(self) -> bool:
+-        """Whether host MemAvailable is above half the floor; under it admission holds (and the memory guard acts)."""
+-        return mem_available_bytes() >= self.floor_bytes // 2
++        """Whether the pool memory domain can still admit work."""
++        if self.hardware.unified_memory:
++            return mem_available_bytes() >= self.floor_bytes // 2
++        available, _ = torch.cuda.mem_get_info(self.device)
++        return available >= DEVICE_RESERVE_BYTES
+
+     def check_floor(self) -> int:
++        if not self.hardware.unified_memory:
++            available, _ = torch.cuda.mem_get_info(self.device)
++            if available < DEVICE_RESERVE_BYTES:
++                raise MemoryError(f"free device memory {available / GIB:.1f} GiB is below the "
++                                  f"{DEVICE_RESERVE_BYTES / GIB:.0f} GiB device reserve")
++            return available
+         available = mem_available_bytes()
+         if available < self.floor_bytes:
+             raise MemoryError(f"MemAvailable {available / GIB:.1f} GiB is below the {self.floor_bytes / GIB:.0f} GiB floor")
+@@ -193,4 +232,7 @@ class Ledger:
+         lines = [f"  {name:<28}{nbytes / GIB:8.2f} GiB" for name, nbytes in self.entries.items()]
+         lines.append(f"  {'total recorded':<28}{self.total / GIB:8.2f} GiB")
+         lines.append(f"  {'MemAvailable now':<28}{mem_available_bytes() / GIB:8.2f} GiB  (floor {self.floor_bytes / GIB:.0f} GiB)")
++        if not self.hardware.unified_memory:
++            available, _ = torch.cuda.mem_get_info(self.device)
++            lines.append(f"  {'free device memory':<28}{available / GIB:8.2f} GiB  (reserve {DEVICE_RESERVE_BYTES / GIB:.0f} GiB)")
+         return "\n".join(lines)
+diff --git a/hibana/cache/ssd.py b/hibana/cache/ssd.py
+index 0585acc..5555c5a 100644
+--- a/hibana/cache/ssd.py
++++ b/hibana/cache/ssd.py
+@@ -356,9 +356,14 @@ class SsdTier:
+         one whole object), the snapshot a tail gather copies and the copy
+         tables (`_RowCopy`). The context length does not change it: restores
+         stream through the halves chunk by chunk."""
+-        tail = block * (target.kv_bytes_per_token + extra_page_bytes) + target.state_bytes_per_slot + 32 * MIB  # + header, draft state
+-        return (2 * max(chunk_bytes, tail) + max(staging_bytes, tail) + target.state_bytes_per_slot
+-                + _RowCopy.SLOTS * _RowCopy.SLOT_BYTES)
++        return SsdTier.staging_memory_bound(target.kv_bytes_per_token + extra_page_bytes, target.state_bytes_per_slot,
++                                           block, staging_bytes=staging_bytes, chunk_bytes=chunk_bytes)
++
++    @staticmethod
++    def staging_memory_bound(row_bytes: int, state_bytes: int, block: int, staging_bytes: int = STAGING_BYTES,
++                             chunk_bytes: int = CHUNK_BYTES) -> int:
++        tail = block * row_bytes + state_bytes + 32 * MIB  # header and draft state
++        return 2 * max(chunk_bytes, tail) + max(staging_bytes, tail) + state_bytes + _RowCopy.SLOTS * _RowCopy.SLOT_BYTES
+
+     @contextlib.contextmanager
+     def _copying(self):
+diff --git a/hibana/config.py b/hibana/config.py
+index 93f7ea6..7e0a562 100644
+--- a/hibana/config.py
++++ b/hibana/config.py
+@@ -14,6 +14,7 @@ from hibana.model.qwen38_config import (  # noqa: F401  re-exported constants of
+     LINEAR_NUM_KEY_HEADS, LINEAR_NUM_VALUE_HEADS, LINEAR_KEY_HEAD_DIM, LINEAR_VALUE_HEAD_DIM, LINEAR_CONV_KERNEL,
+     VOCAB_SIZE, RMS_NORM_EPS, MAX_POSITION_EMBEDDINGS, NVFP4_GROUP_SIZE, WEIGHT_LOAD_PEAK_BYTES,
+ )
++from hibana.hardware import GB10, RTX_PRO_6000, select_profile  # noqa: F401
+ from hibana.hardware.gb10 import (  # noqa: F401
+     GPU_NAME, COMPUTE_CAPABILITY, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB, HOST_FLOOR_KIB, UNIFIED_PHYSICAL_MEMORY,
+ )
+diff --git a/hibana/engine/config.py b/hibana/engine/config.py
+index fc66ce5..827eb2d 100644
+--- a/hibana/engine/config.py
++++ b/hibana/engine/config.py
+@@ -95,6 +95,24 @@ def _sampling_default(env: Mapping[str, str], field: str) -> float | None:
+     return value
+
+
++FALLBACK_GATES = (
++    "mlp_fusion", "mamba2", "flashnext_fused", "qsa/compression", "qsa/query_prep",
++    "qsa/topk_pages", "qsa/score_exact", "qsa/selection", "flashnext/indexer",
++)
++
++
++def _fallback_gates(value: str) -> tuple[str, ...]:
++    if not value.strip():
++        return ()
++    names = tuple(name.strip() for name in value.split(","))
++    if names == ("all",):
++        return FALLBACK_GATES
++    unknown = set(names).difference(FALLBACK_GATES)
++    if unknown:
++        raise ValueError(f"HIBANA_FORCE_FALLBACK: unknown gates {sorted(unknown)!r}; use a comma-separated list or all")
++    return tuple(gate for gate in FALLBACK_GATES if gate in names)
++
++
+ @dataclass(frozen=True)
+ class EngineConfig:
+     # --- target and files
+@@ -128,7 +146,7 @@ class EngineConfig:
+     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
+     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
+     draft_dir: str | None = None              # HIBANA_DRAFT
+-    host_floor_gib: float = HOST_FLOOR_KIB / 2**20  # HIBANA_HOST_FLOOR_GIB: MemAvailable the pools leave for the OS and other programs; admission holds and the guard acts under half of it
++    host_floor_gib: float = HOST_FLOOR_KIB / 2**20  # HIBANA_HOST_FLOOR_GIB: host MemAvailable left for the OS and other programs; also the pool floor on GB10
+     draft_vocab: int = 0                      # HIBANA_DRAFT_VOCAB: reduced MTP draft vocabulary rows (0: full)
+     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
+     draft_head_rescore: int = 8               # HIBANA_DRAFT_HEAD_RESCORE (default 8, 16 for w2)
+@@ -143,7 +161,7 @@ class EngineConfig:
+     mtp_qsa_guide_local: int = 14336          # HIBANA_MTP_QSA_GUIDE_LOCAL: recent draft KV pages always kept with the guide
+     mtp_qsa_guide_width: int = 2048           # HIBANA_MTP_QSA_GUIDE_WIDTH: selected distant pages copied per request
+     mtp_qsa_guide_min_context: int = 65536    # HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT: minimum context before guided drafting activates
+-    qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
++    qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM120 TP1 or SM121 TP1/TP2, <=32K)
+     ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off
+     smooth_streaming: bool = False             # HIBANA_SMOOTH_STREAMING: yield sooner to an active decode
+     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
+@@ -164,6 +182,7 @@ class EngineConfig:
+     traces_max_mib: int = 32768               # HIBANA_TRACES_MAX_MIB
+     trace_confidence: bool = False            # HIBANA_TRACE_CONFIDENCE: the MTP draft's confidence per drafted position in trace rounds (read when the proposer is built)
+     # --- diagnostics and benchmark loader
++    force_fallback: tuple[str, ...] = ()     # HIBANA_FORCE_FALLBACK: kernel gates to hold on their generic paths
+     debug_sync: bool = False                  # HIBANA_DEBUG_SYNC
+     bench_verify_state: str = "snapshots"     # HIBANA_BENCH_VERIFY_STATE
+     moe_keep: int = 0                         # HIBANA_MOE_KEEP=k: top experts a token is guaranteed in decode and verify (0, or k >= the top-k: all)
+@@ -255,7 +274,7 @@ class EngineConfig:
+
+     @property
+     def ssd_buffers(self) -> dict[str, int]:
+-        """The SSD tier's staging sizes in bytes: the pool plan reserves exactly what the tier pins."""
++        """The SSD tier's pinned host staging sizes in bytes."""
+         return {"staging_bytes": self.ssd_staging_mib << 20, "chunk_bytes": self.ssd_chunk_mib << 20}
+
+     @classmethod
+@@ -270,6 +289,7 @@ class EngineConfig:
+             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
+             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
+             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
++            force_fallback=_fallback_gates(e.get("HIBANA_FORCE_FALLBACK", "")),
+             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
+             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
+             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
+diff --git a/hibana/engine/executor.py b/hibana/engine/executor.py
+index 50c6c8d..de0980e 100644
+--- a/hibana/engine/executor.py
++++ b/hibana/engine/executor.py
+@@ -68,7 +68,7 @@ class Executor:
+         self.vision_graphs = current().vision_graphs
+         self.vision = getattr(model, "vision", None)  # optional: engine/contracts.VisionEncoder
+         self.images = Encoder(self.vision, self.device) if self.vision is not None else None
+-        self.ledger = Ledger(target=self.target)
++        self.ledger = Ledger(target=self.target, device=self.device)
+         self.ledger.record_cuda_allocated("weights")
+         from hibana.cache.ssm_format import SsmFormat
+         self.ssm_format = SsmFormat.from_config(current())  # recurrent state storage (HIBANA_SSM_STATE)
+@@ -82,7 +82,7 @@ class Executor:
+             if spec_config is not None:
+                 from hibana.cache.spec_budget import budget
+                 future, extra_page = budget(spec_config, max_batch, cache_slots=cache_slots, target=self.target)
+-            if cfg.ssd:  # the SSD tier pins its staging buffers in the DRAM the pools come from: plan around them
++            if cfg.ssd and self.ledger.hardware.unified_memory:  # SSD staging shares the pool budget on GB10
+                 from hibana.cache.ssd import SsdTier
+                 future += SsdTier.memory_bound(self.target, cfg.ssd_block_tokens, extra_page, **cfg.ssd_buffers)
+             # and what this executor allocates after the pools: workspaces, CUDA graphs, first-use allocations, activations
+@@ -132,11 +132,10 @@ class Executor:
+                 raise ValueError("a simulated KV format screens a target without the SSD tier (HIBANA_SSD=0)")
+             kv_dtype, rounding, num_pages = torch.bfloat16, SIMULATED[cfg.kv_format], num_pages // 2
+             kv_token_bytes *= kv_dtype.itemsize
+-        from hibana.cache.ledger import check_load_headroom
+         # the pools and everything allocated after them must leave the floor: an explicit HIBANA_KV_POOL_TOKENS is held
+         # to the same rule as a planned pool
+         try:
+-            check_load_headroom(num_pages * (kv_token_bytes + extra_page) + num_slots * state_bytes + future)
++            self.ledger.check_pool_headroom(num_pages * (kv_token_bytes + extra_page) + num_slots * state_bytes + future)
+         except MemoryError as exc:
+             if plan is not None and not planned_pages and num_pages != plan.kv_tokens:
+                 raise MemoryError(f"{exc}: HIBANA_KV_POOL_TOKENS={num_pages} leaves less than the plan's headroom; "
+@@ -176,8 +175,11 @@ class Executor:
+         self.spec = None
+         if log:
+             after = after_plan_bytes(max_batch)
+-            log("  counted after the pools: " + ", ".join(f"{k.replace('_', ' ')} {v / 2**30:.2f}" for k, v in after.items())
+-                + f" GiB; floor {self.ledger.floor_bytes / 2**30:.0f} GiB")
++            from hibana.cache.ledger import DEVICE_RESERVE_BYTES, GIB
++            reserve = (f"floor {self.ledger.floor_bytes / GIB:.0f} GiB" if self.ledger.hardware.unified_memory
++                       else f"device reserve {DEVICE_RESERVE_BYTES / GIB:.0f} GiB")
++            log("  counted after the pools: " + ", ".join(f"{k.replace('_', ' ')} {v / GIB:.2f}" for k, v in after.items())
++                + f" GiB; {reserve}")
+             log(f"  pools: {num_pages} KV pages ({self.kv_pool.bytes / 2**30:.2f} GiB), {num_slots} state slots ({num_slots * self.state_pool.bytes_per_slot / 2**30:.2f} GiB, {self.ssm_format.describe()} recurrent state)")
+         if spec_config is not None:
+             self.enable_spec(spec_config.depth, log=log, proposer=spec_config.name, state_strategy=spec_config.state_strategy,
+@@ -211,11 +213,10 @@ class Executor:
+         if self.graphs is not None or self.spec is not None:
+             raise ValueError("enable speculation once, before graph capture")
+         from hibana.cache.spec_budget import SpecConfig, budget
+-        from hibana.cache.ledger import check_load_headroom
+         fixed, per_page = budget(SpecConfig(proposer, k, state_strategy, draft_precision, draft_dir), self.max_batch,
+                                  cache_slots=self.state_pool.num_slots, target=self.target)
+         after = after_plan_bytes(self.max_batch)
+-        check_load_headroom(fixed + per_page * self.kv_pool.num_pages + after["graphs"] + after["first_use"] + after["activations"])
++        self.ledger.check_pool_headroom(fixed + per_page * self.kv_pool.num_pages + after["graphs"] + after["first_use"] + after["activations"])
+         context = ProposerContext(self.device, self.max_batch, self.max_context)
+         from hibana.proposers.factory import create
+         adapter = create(proposer, k, self.model, context, self.kv_pool.num_pages, draft_precision=draft_precision, draft_dir=draft_dir,
+@@ -303,9 +304,8 @@ class Executor:
+     def can_admit(self, prompt_ids: list[int], reserve_tokens: int = 0) -> bool:
+         ledger = getattr(self, "ledger", None)
+         if ledger is not None and not all_reduce_min(ledger.above_floor())[0]:
+-            # Unified memory: pool IDs being free does not mean DRAM is. Hold
+-            # admission (running requests keep decoding and release memory as
+-            # they finish) instead of letting the host guard stop the server.
++            # Free pool IDs do not guarantee headroom for the next request. Hold admission while running requests
++            # continue to decode.
+             # A collective with more than one rank: the scheduler calls it in lockstep.
+             self.floor_holds = getattr(self, "floor_holds", 0) + 1
+             return False
+@@ -366,7 +366,7 @@ class Executor:
+         travels with stored prefixes. The tier runs on every tensor-parallel
+         rank or on none; without it, the cache drops evicted prefixes and their
+         next requests prefill again."""
+-        from hibana.cache.ledger import GIB
++        from hibana.cache.ledger import GIB, check_host_headroom
+         from hibana.cache.ssd import SsdTier
+         from hibana.cache.ssd_store import SsdStore
+         from hibana.engine.config import current
+@@ -378,6 +378,11 @@ class Executor:
+         proposer = self.spec.proposer if self.spec is not None else None
+         extra = proposer.stored_pages() if hasattr(proposer, "stored_pages") else ()
+         try:
++            if not self.ledger.hardware.unified_memory:
++                row_bytes = self.kv_pool.row_bytes + sum(t[0].nbytes for _, t in extra)
++                staging = SsdTier.staging_memory_bound(row_bytes, self.state_pool.bytes_per_slot,
++                                                       cfg.ssd_block_tokens, **cfg.ssd_buffers)
++                check_host_headroom(staging, "SSD host staging", floor=self.ledger.floor_bytes)
+             store = SsdStore(cfg.ssd_dir, self._cache_identity(), log=log, block=cfg.ssd_block_tokens,
+                              writers=cfg.ssd_writers)
+             tier = SsdTier(store, self.kv_pool, self.state_pool, self.device, int(cfg.ssd_gib * GIB), trace=cfg.ssd_trace,
+diff --git a/hibana/hardware/__init__.py b/hibana/hardware/__init__.py
+index 2cb8976..f58ee78 100644
+--- a/hibana/hardware/__init__.py
++++ b/hibana/hardware/__init__.py
+@@ -1 +1,57 @@
+-"""Explicit hardware facts; no runtime backend discovery."""
++"""Hardware profiles and validation shared by the launcher and engine."""
++
++from dataclasses import dataclass
++
++from hibana.hardware import gb10, rtx_pro_6000
++
++
++@dataclass(frozen=True)
++class HardwareProfile:
++    names: tuple[str, ...]
++    capability: tuple[int, int]
++    unified_memory: bool
++    min_driver_major: int
++    min_host_memory_kib: int = 0
++    min_device_memory_bytes: int = 0
++
++    def check_host(self, machine: str, mem_total_kib: int) -> None:
++        if self.unified_memory and machine != "aarch64":
++            raise RuntimeError("host architecture must be aarch64 (a DGX Spark)")
++        if machine not in ("aarch64", "x86_64"):
++            raise RuntimeError(f"unsupported host architecture {machine}; expected aarch64 or x86_64")
++        if mem_total_kib < self.min_host_memory_kib:
++            raise RuntimeError("at least 120 GB host memory is required")
++
++    def check_device_memory(self, total_bytes: int) -> None:
++        if total_bytes < self.min_device_memory_bytes:
++            raise RuntimeError(f"GPU needs at least {self.min_device_memory_bytes / 2**30:.0f} GiB of device memory; "
++                               f"found {total_bytes / 2**30:.1f} GiB")
++
++
++GB10 = HardwareProfile((gb10.GPU_NAME,), gb10.COMPUTE_CAPABILITY, gb10.UNIFIED_PHYSICAL_MEMORY, gb10.MIN_DRIVER_MAJOR,
++                       min_host_memory_kib=gb10.MIN_TOTAL_MEMORY_KIB)
++RTX_PRO_6000 = HardwareProfile(rtx_pro_6000.GPU_NAMES, rtx_pro_6000.COMPUTE_CAPABILITY,
++                              rtx_pro_6000.UNIFIED_PHYSICAL_MEMORY, rtx_pro_6000.MIN_DRIVER_MAJOR,
++                              min_device_memory_bytes=rtx_pro_6000.MIN_DEVICE_MEMORY_BYTES)
++
++
++def select_profile(name: str, capability: tuple[int, int]) -> HardwareProfile:
++    for profile in (GB10, RTX_PRO_6000):
++        if name in profile.names and capability == profile.capability:
++            return profile
++    raise RuntimeError(f"unsupported GPU {name} SM {capability[0]}.{capability[1]}; "
++                       "expected NVIDIA GB10 SM 12.1 or NVIDIA RTX PRO 6000 Blackwell SM 12.0")
++
++
++def device_profile(device) -> HardwareProfile:
++    """Identify a CUDA device. CPU-only tools retain the original host budget."""
++    if device is None:
++        return GB10
++    import torch
++    device = torch.device(device)
++    if device.type != "cuda":
++        return GB10
++    properties = torch.cuda.get_device_properties(device)
++    profile = select_profile(properties.name, (properties.major, properties.minor))
++    profile.check_device_memory(properties.total_memory)
++    return profile
+diff --git a/hibana/hardware/gb10.py b/hibana/hardware/gb10.py
+index e98c0a7..162df4f 100644
+--- a/hibana/hardware/gb10.py
++++ b/hibana/hardware/gb10.py
+@@ -1,4 +1,4 @@
+-"""The only hardware target. Allocation strategies must share this host budget."""
++"""GB10 hardware constraints and its shared host budget."""
+
+ GPU_NAME = "NVIDIA GB10"
+ COMPUTE_CAPABILITY = (12, 1)
+diff --git a/hibana/hardware/rtx_pro_6000.py b/hibana/hardware/rtx_pro_6000.py
+new file mode 100644
+index 0000000..1ca4916
+--- /dev/null
++++ b/hibana/hardware/rtx_pro_6000.py
+@@ -0,0 +1,13 @@
++"""Hardware constraints for the discrete RTX PRO 6000 Blackwell."""
++
++GPU_NAME = "NVIDIA RTX PRO 6000 Blackwell"
++GPU_NAMES = (
++    GPU_NAME,
++    f"{GPU_NAME} Workstation Edition",
++    f"{GPU_NAME} Max-Q Workstation Edition",
++    f"{GPU_NAME} Server Edition",
++)
++COMPUTE_CAPABILITY = (12, 0)
++MIN_DRIVER_MAJOR = 580
++MIN_DEVICE_MEMORY_BYTES = 90 * 2**30  # a nominal 96 GB board reports less usable VRAM
++UNIFIED_PHYSICAL_MEMORY = False
+diff --git a/hibana/kernels/_compat.py b/hibana/kernels/_compat.py
+index 583228a..9362d57 100644
+--- a/hibana/kernels/_compat.py
++++ b/hibana/kernels/_compat.py
+@@ -1,6 +1,6 @@
+ """Stand-ins for the SGLang helpers the vendored kernels call.
+
+-Hibana targets one CUDA device, so every platform probe collapses to a constant.
++Capability checks for the CUDA paths shared by supported Blackwell devices.
+ """
+
+ from __future__ import annotations
+@@ -11,6 +11,15 @@ from functools import lru_cache
+ import torch
+
+
++def supports_sm12x(device=None) -> bool:
++    return torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
++
++
++def force_fallback(gate: str) -> bool:
++    from hibana.engine.config import current
++    return gate in current().force_fallback
++
++
+ @lru_cache(maxsize=1)
+ def is_arch_support_pdl() -> bool:
+     # Programmatic dependent launch exists from Hopper on; GB10 is SM 12.1.
+diff --git a/hibana/kernels/flashnext_fused.py b/hibana/kernels/flashnext_fused.py
+index 1718306..b9f2834 100644
+--- a/hibana/kernels/flashnext_fused.py
++++ b/hibana/kernels/flashnext_fused.py
+@@ -15,6 +15,7 @@ import triton
+ import triton.language as tl
+
+ from hibana.engine.config import current
++from hibana.kernels._compat import force_fallback, supports_sm12x
+
+
+ @triton.jit
+@@ -142,7 +143,7 @@ INJECT_SPLITS = ((16, 40, 256), (32, 23, 448))
+
+ def inject_splits(rows: int, k: int, device: torch.device):
+     """(splits, length) of cuBLAS's split-K inject GEMM for `rows` x `k`, or None (cuBLAS keeps it)."""
+-    if k != INJECT_K or rows < 2 or device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 1):
++    if k != INJECT_K or rows < 2 or device.type != "cuda" or not supports_sm12x(device) or force_fallback("flashnext_fused"):
+         return None
+     for top, splits, length in INJECT_SPLITS:
+         if rows <= top:
+diff --git a/hibana/kernels/gdn_prefill.py b/hibana/kernels/gdn_prefill.py
+index 77a7158..9943653 100644
+--- a/hibana/kernels/gdn_prefill.py
++++ b/hibana/kernels/gdn_prefill.py
+@@ -8,12 +8,14 @@ from functools import lru_cache
+
+ import torch
+
++from hibana.kernels._compat import supports_sm12x
++
+ from hibana.engine.config import current
+
+
+ @lru_cache(maxsize=None)
+ def _sm12x(device_index: int) -> bool:
+-    return torch.cuda.get_device_capability(device_index) in ((12, 0), (12, 1))
++    return supports_sm12x(device_index)
+
+
+ def backend(q, k, v, state) -> str:
+diff --git a/hibana/kernels/iq2_moe.py b/hibana/kernels/iq2_moe.py
+index d263d48..a1659c9 100644
+--- a/hibana/kernels/iq2_moe.py
++++ b/hibana/kernels/iq2_moe.py
+@@ -15,6 +15,8 @@ from pathlib import Path
+
+ import torch
+
++from hibana.kernels._compat import supports_sm12x
++
+ from hibana.kernels import ggml
+ from hibana.weights.ggml import FORMATS, _validate
+
+@@ -160,7 +162,7 @@ def moe(experts: Iq2Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.
+     m, h = x.shape
+     if x.device.type != "cuda" or h != experts.hidden:
+         raise ValueError("IQ2 MoE requires CUDA input with the expert hidden width")
+-    if torch.cuda.get_device_capability(x.device) not in ((12, 0), (12, 1)):
++    if not supports_sm12x(x.device):
+         raise ValueError("IQ2 MoE requires SM120/SM121")
+     _check_tensor(x, x.device, torch.bfloat16, (m, h), "input", 16)
+     if ids.ndim != 2 or ids.shape[0] != m or ids.dtype not in (torch.int32, torch.int64) or not 1 <= ids.shape[1] <= 16:
+diff --git a/hibana/kernels/mamba2.py b/hibana/kernels/mamba2.py
+index cbc842e..7bef325 100644
+--- a/hibana/kernels/mamba2.py
++++ b/hibana/kernels/mamba2.py
+@@ -76,6 +76,7 @@ import triton.language as tl
+ from triton.language.extra import libdevice
+
+ from hibana.cache.ssm_format import WindowLayout
++from hibana.kernels._compat import force_fallback, supports_sm12x
+ from hibana.kernels.ssm_window import (_load_z, _parts, _split_dot, _strides, _tile, materialize, quantize,
+                                        window_commit)
+
+@@ -1091,7 +1092,7 @@ def prefill(zxbcdt: torch.Tensor, params: Mamba2Params, conv_state: torch.Tensor
+     H, P, N, G = params.heads, params.head_dim, params.state, params.groups
+     fused = (normalize and out_scale is None and zxbcdt.dtype == torch.bfloat16
+              and t >= 2048 and (H, P, N, G, CHUNK) == (128, 64, 128, 8, 128)
+-             and torch.cuda.get_device_capability(dev) == (12, 1))
++             and supports_sm12x(dev) and not force_fallback("mamba2"))
+     conv = torch.empty((t, c), dtype=torch.bfloat16, device=dev)
+     nseq = len(plan.seq_lens)
+     if plan.num_checkpoints:  # reads the inputs only; checkpoint slots are not any sequence's own
+diff --git a/hibana/kernels/mlp_fusion.py b/hibana/kernels/mlp_fusion.py
+index 10b6f0c..9f518e5 100644
+--- a/hibana/kernels/mlp_fusion.py
++++ b/hibana/kernels/mlp_fusion.py
+@@ -21,6 +21,8 @@ from types import FunctionType
+
+ import torch
+
++from hibana.kernels._compat import force_fallback, supports_sm12x
++
+ PAIRS = 64  # gate/up interleave: one 128-column tile holds 64 gate columns and their 64 up columns
+ # Fused against unfused (gate/up GEMM then SiLU-mul quantization), the 27B's I = 17408 on one Spark / 8704 per rank on two:
+ # 32 rows x0.94 / x0.90, 128 x1.06 / x1.01, 512 x1.33 / x1.26, 2048 x1.20 / x1.30. Graph replays stay unfused.
+@@ -29,7 +31,7 @@ MIN_ROWS = 128
+
+ def available(device: torch.device) -> bool:
+     """Whether the fused kernel runs on `device` (compiling it on first use: call at load, not in a request)."""
+-    return device.type == "cuda" and _kernel(torch.cuda.current_device() if device.index is None else device.index) is not None
++    return device.type == "cuda" and not force_fallback("mlp_fusion") and _kernel(torch.cuda.current_device() if device.index is None else device.index) is not None
+
+
+ def applies(rows: int, gate_up) -> bool:
+@@ -233,8 +235,8 @@ def _quantize_four():
+
+ @lru_cache(maxsize=None)
+ def _kernel(device_index: int):
+-    """The compiled kernel for this device, or None where it cannot run (not SM121, or the source edits fail)."""
+-    if torch.cuda.get_device_capability(device_index) != (12, 1):
++    """The compiled kernel for this device, or None where it cannot run (outside SM120/SM121, or the source edits fail)."""
++    if not supports_sm12x(device_index):
+         return None
+     torch.zeros(1, device=f"cuda:{device_index}")  # a current CUDA context for FlashInfer's occupancy query
+     try:
+diff --git a/hibana/kernels/qsa/README.md b/hibana/kernels/qsa/README.md
+index 610096f..8356641 100644
+--- a/hibana/kernels/qsa/README.md
++++ b/hibana/kernels/qsa/README.md
+@@ -59,7 +59,7 @@ cache write, output gating and output projection remain outside these fusions.
+
+ Both `auto` and `optimized` select fused index query/raw-key maintenance,
+ key compression, tiled FP32 score fill/scale and radix top-512/page assembly
+-on eligible SM121 TP1/TP2 eager sparse-prefill calls with <=32K context. TP2
++on eligible SM120 TP1 or SM121 TP1/TP2 eager sparse-prefill calls with <=32K context. TP2
+ uses 12 query heads / 1 KV head per rank and the replicated 4-head indexer.
+ Dense prefill, decode/verify/capture and replicated MTP attention are outside
+ this setting and use the `original` path. With `auto`, stable numerics and
+diff --git a/hibana/kernels/qsa/compression.py b/hibana/kernels/qsa/compression.py
+index d8a38dd..6d62b16 100644
+--- a/hibana/kernels/qsa/compression.py
++++ b/hibana/kernels/qsa/compression.py
+@@ -6,11 +6,16 @@ from pathlib import Path
+
+ import torch
+
++from hibana.engine.config import current
++from hibana.kernels._compat import supports_sm12x
++
+ from .maintenance_plan import CompressionPlan
+
+
+-CUDA_FLAGS = ['-std=c++20', '-O3', '-lineinfo', '--fmad=false',
+-              '-gencode=arch=compute_121,code=sm_121']
++def cuda_flags() -> list[str]:
++    # These kernels use the non-architecture-specific target on both devices.
++    arch = current().cuda_arch.removesuffix('a').replace('.', '')
++    return ['-std=c++20', '-O3', '-lineinfo', '--fmad=false', f'-gencode=arch=compute_{arch},code=sm_{arch}']
+
+
+ @lru_cache(maxsize=None)
+@@ -20,11 +25,11 @@ def load_compressor(build_directory=None):
+     build = Path(build_directory).resolve() if build_directory is not None else None
+     if build is not None:
+         build.mkdir(parents=True, exist_ok=True)
+-    if torch.cuda.get_device_capability() != (12, 1):
+-        raise RuntimeError('QSA key compression is compiled only for SM121')
++    if not supports_sm12x():
++        raise RuntimeError('QSA key compression is compiled only for SM120/SM121')
+     module = tvm_ffi.cpp.load('qsa_compress_fp32_rope',
+         sources=str(Path(__file__).parent/'csrc/compression.cu'),
+-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
++        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
+     return Compressor(module)
+
+
+diff --git a/hibana/kernels/qsa/prefill.py b/hibana/kernels/qsa/prefill.py
+index 871e006..b0864c6 100644
+--- a/hibana/kernels/qsa/prefill.py
++++ b/hibana/kernels/qsa/prefill.py
+@@ -4,9 +4,13 @@ from dataclasses import dataclass
+ import torch
+ import torch.nn.functional as F
+
++from hibana.kernels._compat import force_fallback
++from hibana.model.flashnext.reference import gemma_rms, rope_neox
++
+ from .compression import load_compressor
+ from .maintenance_plan import make_compression_plan
+ from .query_prep import load_query_prep
++from .selection import assemble_pages
+ from .topk_pages import load_topk_pages
+
+
+@@ -20,10 +24,10 @@ class ScorePlan:
+
+ class PrefillKernels:
+     def __init__(self, cos_sin):
+-        # Constructed only for opt-in SM121. Native compilation is outside capture.
+-        self.query = load_query_prep()
+-        self.compress = load_compressor()
+-        self.topk = load_topk_pages()
++        # Constructed only for opt-in SM120/SM121. Native compilation is outside capture.
++        self.query = None if force_fallback("qsa/query_prep") else load_query_prep()
++        self.compress = None if force_fallback("qsa/compression") else load_compressor()
++        self.topk = None if force_fallback("qsa/topk_pages") else load_topk_pages()
+         self.cos_sin = cos_sin
+
+     @staticmethod
+@@ -71,15 +75,31 @@ class PrefillKernels:
+         aux=ctx.kv_pool.page_aux[indexer.name]
+         projected=F.linear(x,indexer.qk)
+         query=torch.empty(x.shape[0],4,128,device=x.device,dtype=torch.bfloat16)
+-        self.query(projected,aux,token_pages.to(torch.int32).contiguous(),ctx.positions,
+-                   indexer.q_norm,self.cos_sin,query,indexer.eps)
+-        self.compress(aux,compression,indexer.k_norm,self.cos_sin,indexer.eps)
++        if force_fallback("qsa/query_prep"):
++            aux[token_pages.long(), 0] = projected[:, 512:]
++            normalized = gemma_rms(projected[:, :512].reshape_as(query), indexer.q_norm, indexer.eps)
++            query = rope_neox(normalized, ctx.positions, indexer.rotary_dim, indexer.theta)
++        else:
++            (self.query or load_query_prep())(projected, aux, token_pages.to(torch.int32).contiguous(),
++                                            ctx.positions, indexer.q_norm, self.cos_sin, query, indexer.eps)
++        if force_fallback("qsa/compression"):
++            indexer._compress(aux, seqs, x.device, x.dtype)
++        else:
++            (self.compress or load_compressor())(aux, compression, indexer.k_norm, self.cos_sin, indexer.eps)
+         pages=torch.empty(x.shape[0],2051,device=x.device,dtype=torch.int32)
+         counts=torch.empty(x.shape[0],device=x.device,dtype=torch.int32)
+         chunk=1024 if plan.table.shape[1] <= 2048 else 256
+         for start in range(0,x.shape[0],chunk):
+             end=min(start+chunk,x.shape[0])
+             scores=score(query,aux,plan,start,end-start,config=(64,4,4))
+-            self.topk(scores,flat,base[start:end],ctx.positions[start:end],out=(pages[start:end],counts[start:end]))
++            out = pages[start:end], counts[start:end]
++            if force_fallback("qsa/topk_pages"):
++                # Native top-k excludes nonfinite scores and breaks ties by logical group index.
++                ranked = scores.masked_fill(~scores.isfinite(), -torch.inf)
++                keys = ranked.argsort(dim=1, descending=True, stable=True)[:, :512].contiguous()
++                values = ranked.gather(1, keys)
++                assemble_pages(values, keys, ctx.positions[start:end], base[start:end], flat, 4, 2051, out)
++            else:
++                (self.topk or load_topk_pages())(scores, flat, base[start:end], ctx.positions[start:end], out=out)
+         side.qsa_optimized_prefill=True
+         return pages,counts
+diff --git a/hibana/kernels/qsa/query_prep.py b/hibana/kernels/qsa/query_prep.py
+index 05f27c6..172c4d6 100644
+--- a/hibana/kernels/qsa/query_prep.py
++++ b/hibana/kernels/qsa/query_prep.py
+@@ -5,7 +5,9 @@ import math
+ from pathlib import Path
+
+ import torch
+-from .compression import CUDA_FLAGS
++
++from hibana.kernels._compat import supports_sm12x
++from .compression import cuda_flags
+
+
+ @lru_cache(maxsize=None)
+@@ -14,11 +16,11 @@ def load_query_prep(build_directory=None):
+     build = Path(build_directory).resolve() if build_directory is not None else None
+     if build is not None:
+         build.mkdir(parents=True, exist_ok=True)
+-    if torch.cuda.get_device_capability() != (12,1):
+-        raise RuntimeError('QSA query prep is compiled only for SM121')
++    if not supports_sm12x():
++        raise RuntimeError('QSA query prep is compiled only for SM120/SM121')
+     module = tvm_ffi.cpp.load('qsa_query_fp32_rope',
+         sources=str(Path(__file__).parent/'csrc/query_prep.cu'),
+-        extra_cuda_cflags=CUDA_FLAGS,build_directory=str(build) if build is not None else None)
++        extra_cuda_cflags=cuda_flags(),build_directory=str(build) if build is not None else None)
+     return QueryPrep(module)
+
+
+diff --git a/hibana/kernels/qsa/score_exact.py b/hibana/kernels/qsa/score_exact.py
+index ac3c530..99a712f 100644
+--- a/hibana/kernels/qsa/score_exact.py
++++ b/hibana/kernels/qsa/score_exact.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""The `original` selection's scores and selection with faster kernels and the same result, for eager prefill on SM121.
++"""The `original` selection's scores and selection with faster kernels and the same result, for eager prefill on SM120/SM121.
+
+ `csrc/score_exact.cu` computes `selection._score_kernel`'s scores bit for bit (the same FP32 order), 64 query rows
+ of one sequence per block sharing each compressed key. Its top-k keeps `topk_pages.cu`'s selection for rows of any
+@@ -12,24 +12,26 @@ from pathlib import Path
+
+ import torch
+
+-from .compression import CUDA_FLAGS
++from hibana.kernels._compat import force_fallback, supports_sm12x
++
++from .compression import cuda_flags
+
+ TILE = 64  # query rows per score block
+
+
+ @lru_cache(maxsize=None)
+ def load_exact_scorer():
+-    """Compiled for SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
++    """Compiled for SM120/SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
+     import tvm_ffi.cpp
+     return tvm_ffi.cpp.load('qsa_score_exact', sources=str(Path(__file__).parent / 'csrc/score_exact.cu'),
+-                            extra_cuda_cflags=CUDA_FLAGS)
++                            extra_cuda_cflags=cuda_flags())
+
+
+ def supported(q: torch.Tensor, aux: torch.Tensor, ratio: int, budget: int) -> bool:
+     return (q.is_cuda and q.dtype == torch.bfloat16 and aux.dtype == torch.bfloat16 and q.ndim == 3
+             and q.shape[1:] == (4, 128) and q.stride(2) == 1 and aux.shape[1:] == (2, 128) and aux.is_contiguous()
+-            and (ratio, budget) == (4, 2048) and torch.cuda.get_device_capability(q.device) == (12, 1)
+-            and not torch.cuda.is_current_stream_capturing())
++            and (ratio, budget) == (4, 2048) and supports_sm12x(q.device)
++            and not force_fallback("qsa/score_exact") and not torch.cuda.is_current_stream_capturing())
+
+
+ def _tiles(segments, a: int, b: int) -> list[int]:
+diff --git a/hibana/kernels/qsa/selection.py b/hibana/kernels/qsa/selection.py
+index 3d680f7..93fdccb 100644
+--- a/hibana/kernels/qsa/selection.py
++++ b/hibana/kernels/qsa/selection.py
+@@ -17,6 +17,8 @@ import torch
+ import triton
+ import triton.language as tl
+
++from hibana.kernels._compat import force_fallback, supports_sm12x
++
+
+ @triton.jit
+ def _eighths(x):
+@@ -140,7 +142,7 @@ kernel (`_assemble_kernel`). `chunk`: rows scored and ranked per
+     positions = positions.long()
+     if (fused_topk and chunk is None and 2 <= rows <= 9 and (ratio, budget) == (4, 2048)
+             and gcap in (65536, 65537, 65538) and table.dtype == torch.int32 and table.is_contiguous()
+-            and q.is_cuda and torch.cuda.get_device_capability(device) == (12, 1)):
++            and q.is_cuda and supports_sm12x(device) and not force_fallback("qsa/selection")):
+         from .score_exact import load_exact_scorer
+         scores = score_groups(q, aux, table, base, positions, ratio, gcap, scale, visible_only=True)
+         pages = torch.empty((rows, width), dtype=torch.int32, device=device)
+@@ -161,8 +163,16 @@ kernel (`_assemble_kernel`). `chunk`: rows scored and ranked per
+     else:
+         values = torch.empty((rows, 0), dtype=torch.float32, device=device)
+         idx = torch.empty((rows, 0), dtype=torch.int64, device=device)
+-    pages = torch.empty((rows, width), dtype=torch.int32, device=device)
+-    counts = torch.empty((rows,), dtype=torch.int32, device=device)
++    return assemble_pages(values, idx, positions, base, table, ratio, width)
++
++
++def assemble_pages(values, idx, positions, base, table, ratio, width, out=None):
++    """Assemble ranked group indices and the visible tail into physical pages."""
++    rows, top = values.shape
++    if out is None:
++        out = (torch.empty((rows, width), dtype=torch.int32, device=values.device),
++               torch.empty((rows,), dtype=torch.int32, device=values.device))
++    pages, counts = out
+     if rows:
+         tp = max(1, triton.next_power_of_2(top))
+         _assemble_kernel[(rows,)](values, idx, positions, base, table, pages, counts, values.stride(0), pages.stride(0), top, width,
+diff --git a/hibana/kernels/qsa/topk_pages.py b/hibana/kernels/qsa/topk_pages.py
+index 52f94b6..954d447 100644
+--- a/hibana/kernels/qsa/topk_pages.py
++++ b/hibana/kernels/qsa/topk_pages.py
+@@ -9,20 +9,22 @@ from functools import lru_cache
+ from pathlib import Path
+
+ import torch
+-from .compression import CUDA_FLAGS
++
++from hibana.kernels._compat import supports_sm12x
++from .compression import cuda_flags
+
+
+ @lru_cache(maxsize=None)
+ def load_topk_pages(build_directory=None):
+     import tvm_ffi.cpp
+-    if torch.cuda.get_device_capability() != (12, 1):
+-        raise RuntimeError('QSA top-k page selection is compiled only for SM121')
++    if not supports_sm12x():
++        raise RuntimeError('QSA top-k page selection is compiled only for SM120/SM121')
+     build = Path(build_directory).resolve() if build_directory is not None else None
+     if build is not None:
+         build.mkdir(parents=True, exist_ok=True)
+     module = tvm_ffi.cpp.load('qsa_topk_pages',
+         sources=str(Path(__file__).parent/'csrc/topk_pages.cu'),
+-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
++        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
+     return TopkPages(module)
+
+
+diff --git a/hibana/launch/preflight.py b/hibana/launch/preflight.py
+index de8301b..0f99390 100644
+--- a/hibana/launch/preflight.py
++++ b/hibana/launch/preflight.py
+@@ -13,6 +13,7 @@ import subprocess
+ import sys
+ from pathlib import Path
+
++from hibana.hardware import select_profile
+ from hibana.launch import guard
+ from hibana.launch.settings import TARGET_SETTINGS, Settings, model_config
+
+@@ -33,32 +34,45 @@ def meminfo() -> dict[str, int]:
+
+
+ def check_host(floor_kib: int | None = None) -> dict[str, str]:
+-    """One NVIDIA GB10 (SM 12.1), driver 580+, about 128 GB unified memory, and the load's 24 GiB available above
+-    the host floor (`floor_kib`, default `guard.floor_kib()`: 30 GiB in all at the default 6 GiB floor)."""
+-    need = LOAD_PEAK_KIB + (guard.floor_kib() if floor_kib is None else floor_kib)
+-    if platform.machine() != "aarch64":
+-        raise PreflightError("host architecture must be aarch64 (a DGX Spark)")
++    """Validate the supported GPU and host before loading torch or checkpoint weights."""
++    floor = guard.floor_kib() if floor_kib is None else floor_kib
+     if shutil.which("nvidia-smi") is None:
+         raise PreflightError("nvidia-smi is not installed")
+-    rows = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader,nounits"],
+-                          capture_output=True, text=True).stdout.strip().splitlines()
++    rows = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version,memory.total",
++                           "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip().splitlines()
+     if len(rows) != 1:
+         raise PreflightError("exactly one NVIDIA GPU is required")
+-    name, cc, driver = (x.strip() for x in rows[0].split(","))
+-    if name != "NVIDIA GB10" or cc != "12.1":
+-        raise PreflightError(f"GPU must be NVIDIA GB10 SM 12.1 (found {name} {cc})")
+-    if int(driver.split(".")[0]) < 580:
+-        raise PreflightError("NVIDIA driver must be 580 or newer")
+-    mem = meminfo()
+-    if mem["MemTotal"] < 120_000_000:
+-        raise PreflightError("at least 120 GB host memory is required")
++    try:
++        name, cc, driver, total_mib = (x.strip() for x in rows[0].split(","))
++        major, minor = (int(part) for part in cc.split("."))
++        profile = select_profile(name, (major, minor))
++        mem = meminfo()
++        profile.check_host(platform.machine(), mem["MemTotal"])
++        driver_major = int(driver.split(".")[0])
++        if not profile.unified_memory:
++            profile.check_device_memory(int(total_mib) * 2**20)
++    except ValueError as exc:
++        raise PreflightError(f"cannot read NVIDIA GPU properties: {rows[0]}") from exc
++    except RuntimeError as exc:
++        raise PreflightError(str(exc)) from exc
++    if driver_major < profile.min_driver_major:
++        raise PreflightError(f"NVIDIA driver must be {profile.min_driver_major} or newer")
++    need = floor + (LOAD_PEAK_KIB if profile.unified_memory else 0)
+     if mem["MemAvailable"] < need:
+-        raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
+-                             "something else is using the memory")
++        if profile.unified_memory:
++            raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
++                                 "something else is using the memory")
++        raise PreflightError(f"host MemAvailable {mem['MemAvailable'] / 2**20:.1f} GiB is below the {floor / 2**20:.1f} GiB host floor")
+     if not Path("/usr/local/cuda/bin/nvcc").is_file():
+-        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS ships it): the GB10 kernels compile on first use")
+-    return {"gpu": f"{name} (SM {cc}), driver {driver}",
+-            "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
++        if profile.unified_memory:
++            raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS ships it): the GB10 kernels compile on first use")
++        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda: the kernels compile on first use")
++    report = {"gpu": f"{name} (SM {cc}), driver {driver}",
++              "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
++    if not profile.unified_memory:
++        report["memory"] = f"{int(total_mib) / 1024:.1f} GiB device; host {report['memory']}"
++        report["hardware"] = "RTX PRO 6000"
++    return report
+
+
+ def snapshot_dir(cache: Path, repo: str, revision: str) -> Path | None:
+@@ -166,7 +180,8 @@ def summary(s: Settings, host: dict[str, str], w3: Path | None, tp: int = 1) ->
+         draft = "none"
+     ssd = f"{s.ssd}, {s.get('HIBANA_SSD_GIB', '200')} GiB" if s.ssd else "off"
+     soft = s.get("HIBANA_ACCEPT_SOFT", "0")
+-    lines = [f"Hibana {s.target} ({'two Sparks' if tp > 1 else 'one Spark'}) on {s.url}, profile {s.profile}",
++    hardware = host.get("hardware", "two Sparks" if tp > 1 else "one Spark")
++    lines = [f"Hibana {s.target} ({hardware}) on {s.url}, profile {s.profile}",
+              f"  GPU: {host.get('gpu', '?')}; memory: {host.get('memory', '?')}",
+              f"  speculation: {s.proposer}, {s.spec} drafts, draft {draft}",
+              f"  acceptance: greedy {s.get('HIBANA_ACCEPT_DEFAULT')}, sampled "
+diff --git a/hibana/model/bolt/model.py b/hibana/model/bolt/model.py
+index 566d333..c545575 100644
+--- a/hibana/model/bolt/model.py
++++ b/hibana/model/bolt/model.py
+@@ -161,7 +161,7 @@ class Bolt(Nemotron):
+         if cfg.kv_format not in ("fp8", "sim-bf16"):
+             raise ValueError("Bolt currently supports FP8 KV (sim-bf16 for parity)")
+         target.load_model_config(snap)
+-        check_load_headroom(target.weight_load_peak_bytes + (VISION_BYTES if cfg.vision else 0))
++        check_load_headroom(target.weight_load_peak_bytes + (VISION_BYTES if cfg.vision else 0), device=device)
+         self.target, self.device = target, torch.device(device)
+         self.eos, self.w3_identity, self.mtp_experts3 = 11, None, None
+         started = time.perf_counter()
+diff --git a/hibana/model/flashnext/indexer.py b/hibana/model/flashnext/indexer.py
+index 656d4ac..88ffafe 100644
+--- a/hibana/model/flashnext/indexer.py
++++ b/hibana/model/flashnext/indexer.py
+@@ -23,6 +23,8 @@ from __future__ import annotations
+ import torch
+ import torch.nn.functional as F
+
++from hibana.kernels._compat import force_fallback, supports_sm12x
++
+ from hibana.model.flashnext.reference import gemma_rms, rope_neox
+
+
+@@ -50,7 +52,7 @@ class FlashNextIndexer:
+         self.cos_sin = cos_sin
+         # Replicated MTP attention is outside the target prefill setting.
+         self._prefill_backend = cfg.qsa_prefill_backend if sharded else "original"
+-        if self._prefill_backend == "original":
++        if self._prefill_backend == "original" or force_fallback("flashnext/indexer"):
+             return
+         tp_size = get_tp_info().size
+         geometry = (target.num_attention_heads, target.num_kv_heads, target.head_dim)
+@@ -62,8 +64,8 @@ class FlashNextIndexer:
+             reason = "stable numerics is enabled"
+         elif not supported or index_geometry != (4, 128, 4, 2048, 64):
+             reason = f"unsupported TP={tp_size} attention/index geometry {geometry}/{index_geometry}"
+-        elif not self.qk.is_cuda or torch.cuda.get_device_capability(self.qk.device) != (12, 1):
+-            reason = "requires CUDA on SM121"
++        elif not self.qk.is_cuda or not supports_sm12x(self.qk.device):
++            reason = "requires CUDA on SM120/SM121"
+         if reason is not None:
+             if self._prefill_backend == "optimized":
+                 raise ValueError(f"HIBANA_QSA_PREFILL_BACKEND=optimized: {reason}")
+@@ -84,10 +86,12 @@ class FlashNextIndexer:
+         or None when every row sees at most the budget (dense attention)."""
+         if ctx.extras is not None:
+             ctx.extras.qsa_optimized_prefill=False
+-        optimized=getattr(self,"_prefill",None)
++        fallback = force_fallback("flashnext/indexer")
++        optimized = None if fallback else getattr(self, "_prefill", None)
+         if getattr(ctx, "mrope_positions", None) is None and optimized is not None and optimized.eligible(x,ctx,self):
+             return optimized.run(self,x,ctx,token_pages)
+-        if getattr(ctx, "mrope_positions", None) is None and getattr(self, "_prefill_backend", "original") == "optimized" and ctx.mode == "prefill":
++        if (not fallback and getattr(ctx, "mrope_positions", None) is None
++                and getattr(self, "_prefill_backend", "original") == "optimized" and ctx.mode == "prefill"):
+             from hibana.kernels.qsa.prefill import PrefillKernels
+             if PrefillKernels.in_scope(x, ctx, self):
+                 raise ValueError("HIBANA_QSA_PREFILL_BACKEND=optimized: unsupported sparse eager prefill; "
+@@ -103,7 +107,7 @@ class FlashNextIndexer:
+             return None
+         # scores and top-k in chunks of 256 rows (a bounded score buffer); the queries' norm and rotation, and the
+         # selection after the top-k, for every row at once (row by row the same bits)
+-        # (eager prefill on SM121: the same selection from faster kernels, `kernels/qsa/score_exact.py`)
++        # (eager prefill on SM120/SM121: the same selection from faster kernels, `kernels/qsa/score_exact.py`)
+         segments = [n for _, n, _ in ctx.extras.qsa_seqs] if getattr(ctx, "mode", None) == "prefill" else None
+         return self.select(qk, ctx.positions, aux, plan["table"], plan["base"], plan["gcap"], chunk=256, segments=segments,
+                            mrope_positions=getattr(ctx, "mrope_positions", None))
+@@ -113,7 +117,7 @@ class FlashNextIndexer:
+                mrope_positions: torch.Tensor | None = None, rope_pos: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+         """Selection for rows at `positions` from their index projections `qk`; `base` is each
+         row's offset in the flat page `table`, `gcap` the groups the widest row may see. `segments`: each sequence's
+-        row count, in row order, when eager rows may take the SM121 kernels of the same selection (`score_exact.py`).
++        row count, in row order, when eager rows may take the SM120/SM121 kernels of the same selection (`score_exact.py`).
+         `rope_pos` (graph rows of an image): the rotation of each query; the mask always reads `positions`."""
+         from hibana.kernels.qsa.selection import select_pages
+         t, h, d = qk.shape[0], self.heads, self.dim
+diff --git a/hibana/model/flashnext/model.py b/hibana/model/flashnext/model.py
+index 2a30e3b..ff876e9 100644
+--- a/hibana/model/flashnext/model.py
++++ b/hibana/model/flashnext/model.py
+@@ -109,7 +109,7 @@ class FlashNext:
+             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
+         # the experts dominate, and each rank loads its half
+         check_load_headroom((target.weight_load_peak_bytes - (_w3_expert_saving(target) if expert_layers else 0)) // tp.size
+-                            + (1_100_000_000 if current().vision else 0))
++                            + (1_100_000_000 if current().vision else 0), device=device)
+         self.device = torch.device(device)
+         cfg = target.load_model_config(snap)
+         types = target.layer_types_of(cfg)
+diff --git a/hibana/model/nemotron/model.py b/hibana/model/nemotron/model.py
+index feb2455..47d1186 100644
+--- a/hibana/model/nemotron/model.py
++++ b/hibana/model/nemotron/model.py
+@@ -134,7 +134,7 @@ class Nemotron:
+         expert_blocks = w3_expert_blocks(calibrated, target.layer_types_of(cfg))
+         vision = current().vision
+         check_load_headroom(target.weight_load_peak_bytes - (w3_expert_saving(target, len(expert_blocks)) if expert_blocks else 0)
+-                            + (VISION_BYTES if vision else 0))
++                            + (VISION_BYTES if vision else 0), device=self.device)
+         self.target = target
+         self.eos = cfg["llm_config"]["eos_token_id"]
+         started = time.perf_counter()
+diff --git a/hibana/model/qwen38.py b/hibana/model/qwen38.py
+index adc9ea6..a10f9b8 100644
+--- a/hibana/model/qwen38.py
++++ b/hibana/model/qwen38.py
+@@ -90,7 +90,7 @@ class Qwen38:
+         if current().w3_checkpoint and not w3.enabled():
+             raise ValueError("HIBANA_W3_CHECKPOINT requires HIBANA_W3_DECODE=1")
+         tp = get_tp_info()
+-        check_load_headroom(target.weight_load_peak_bytes)
++        check_load_headroom(target.weight_load_peak_bytes, device=device)
+         self.device = torch.device(device)
+         cfg = target.load_model_config(snap)
+         types = target.layer_types_of(cfg)
+diff --git a/hibana/target.py b/hibana/target.py
+index cd15c1d..adda2e4 100644
+--- a/hibana/target.py
++++ b/hibana/target.py
+@@ -18,7 +18,7 @@ from pathlib import Path
+
+ from hibana.distributed import div_even
+ from hibana.engine.profile import DEFAULT_PROFILE, ServingProfile
+-from hibana.hardware.gb10 import COMPUTE_CAPABILITY, GPU_NAME, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB
++from hibana.hardware import GB10, select_profile
+
+
+ @dataclass(frozen=True)
+@@ -250,34 +250,39 @@ class Target:
+         """Validate the host and the snapshot. Returns a report dict; raises on failure."""
+         import subprocess
+         report: dict = {"target": self.name, "model": self.model_id, "revision": self.model_revision}
+-        if os.uname().machine != "aarch64":
+-            raise RuntimeError("host architecture must be aarch64")
+         mem = {}
+         for line in Path("/proc/meminfo").read_text().splitlines():
+             key, _, rest = line.partition(":")
+             mem[key] = int(rest.split()[0])
+         report["mem_total_gib"] = round(mem["MemTotal"] / 2**20, 1)
+         report["mem_available_gib"] = round(mem["MemAvailable"] / 2**20, 1)
+-        if mem["MemTotal"] < MIN_TOTAL_MEMORY_KIB:
+-            raise RuntimeError("at least 120 GB host memory is required")
+-        snap = self.snapshot_dir()
+-        self.load_model_config(snap)
+-        report["snapshot"] = str(snap)
++        machine = os.uname().machine
+         if require_gpu:
+             import torch
+             if not torch.cuda.is_available():
+                 raise RuntimeError("CUDA is not available")
+-            name = torch.cuda.get_device_name(0)
+-            cap = torch.cuda.get_device_capability(0)
+-            if name != GPU_NAME or cap != COMPUTE_CAPABILITY:
+-                raise RuntimeError(f"GPU must be {GPU_NAME} SM{COMPUTE_CAPABILITY}, found {name} {cap}")
+-            report["gpu"] = name
++            properties = torch.cuda.get_device_properties(0)
++            cap = (properties.major, properties.minor)
++            profile = select_profile(properties.name, cap)
++            profile.check_host(machine, mem["MemTotal"])
++            profile.check_device_memory(properties.total_memory)
++        elif machine == "aarch64":
++            GB10.check_host(machine, mem["MemTotal"])
++        elif machine != "x86_64":
++            raise RuntimeError(f"unsupported host architecture {machine}; expected aarch64 or x86_64")
++        snap = self.snapshot_dir()
++        self.load_model_config(snap)
++        report["snapshot"] = str(snap)
++        if require_gpu:
++            report["gpu"] = properties.name
++            if not profile.unified_memory:
++                report["device_total_gib"] = round(properties.total_memory / 2**30, 1)
+             report["compute_capability"] = f"{cap[0]}.{cap[1]}"
+             try:
+                 drv = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                                      capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+-                if int(drv.split(".")[0]) < MIN_DRIVER_MAJOR:
+-                    raise RuntimeError(f"driver {drv} is older than {MIN_DRIVER_MAJOR}")
++                if int(drv.split(".")[0]) < profile.min_driver_major:
++                    raise RuntimeError(f"driver {drv} is older than {profile.min_driver_major}")
+                 report["driver"] = drv
+             except FileNotFoundError:
+                 report["driver"] = "unknown (nvidia-smi missing)"
+diff --git a/pyproject.toml b/pyproject.toml
+index a768049..3e66c62 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -60,7 +60,10 @@ eval = [
+
+ [tool.uv]
+ default-groups = ["gb10"]
+-environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]  # DGX Spark
++environments = [
++  "sys_platform == 'linux' and platform_machine == 'aarch64'",  # DGX Spark
++  "sys_platform == 'linux' and platform_machine == 'x86_64'",  # discrete GPU
++]
+ python-preference = "only-managed"  # a uv-managed Python carries the C headers the first-use kernel builds need
+ # The tested GB10 versions (constraints/common.txt and gb10-cu130.txt; keep them in step).
+ constraint-dependencies = [
+diff --git a/tests/unit/test_cli.py b/tests/unit/test_cli.py
+index 81355fe..7a356bc 100644
+--- a/tests/unit/test_cli.py
++++ b/tests/unit/test_cli.py
+@@ -4,6 +4,7 @@ import os
+ import subprocess
+ import sys
+ from pathlib import Path
++from types import SimpleNamespace
+
+ import pytest
+
+@@ -274,3 +275,24 @@ def test_rank0_gets_the_resolved_settings_not_the_callers(monkeypatch):
+     tp.Pair("peer-host", {"HIBANA_SPEC": "4", "HIBANA_TARGET": "qwen38"}, "hibana", ["engine"]).start()
+     (_, rank1_env), (_, rank0_env) = started
+     assert "HIBANA_TRACES" not in rank0_env and rank0_env["HIBANA_SPEC"] == "4" and rank0_env["HOME_MARKER"] == "kept"
++
++
++@pytest.mark.parametrize("machine, row, host_kib, result", [
++    ("aarch64", "NVIDIA GB10, 12.1, 580.99, [N/A]", 120_000_000, "GB10"),
++    ("x86_64", "NVIDIA RTX PRO 6000 Blackwell, 12.0, 580.99, 97894", 32 * 2**20, "RTX PRO 6000"),
++    ("x86_64", "NVIDIA GeForce RTX 5090, 12.0, 580.99, 32000", 128 * 2**20, None),
++])
++def test_launch_preflight_uses_the_selected_hardware_budget(monkeypatch, machine, row, host_kib, result):
++    monkeypatch.setattr(preflight.platform, "machine", lambda: machine)
++    monkeypatch.setattr(preflight.shutil, "which", lambda name: name)
++    monkeypatch.setattr(preflight.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=row))
++    monkeypatch.setattr(preflight, "meminfo", lambda: {"MemTotal": host_kib, "MemAvailable": host_kib})
++    monkeypatch.setattr(preflight, "Path", lambda path: SimpleNamespace(is_file=lambda: True))
++    if result is None:
++        with pytest.raises(preflight.PreflightError, match="unsupported GPU"):
++            preflight.check_host(6 * 2**20)
++    else:
++        report = preflight.check_host(6 * 2**20)
++        assert result in report["gpu"]
++        if machine == "x86_64":
++            assert "95.6 GiB device; host 32 GiB" in report["memory"]
+diff --git a/tests/unit/test_config.py b/tests/unit/test_config.py
+index 5138499..8d83b6a 100644
+--- a/tests/unit/test_config.py
++++ b/tests/unit/test_config.py
+@@ -1,3 +1,8 @@
++from types import SimpleNamespace
++
++import pytest
++import torch
++
+ from hibana import config
+
+
+@@ -13,3 +18,31 @@ def test_check_without_gpu(snapshot):
+     report = config.check(require_gpu=False)
+     assert report["revision"] == config.MODEL_REVISION
+     assert report["snapshot"] == str(snapshot)
++
++
++@pytest.mark.parametrize("name, capability, total, expected", [
++    ("NVIDIA GB10", (12, 1), 128, config.GB10),
++    ("NVIDIA RTX PRO 6000 Blackwell", (12, 0), 95.6, config.RTX_PRO_6000),
++    ("NVIDIA RTX PRO 6000 Blackwell Server Edition", (12, 0), 95.6, config.RTX_PRO_6000),
++    ("NVIDIA GeForce RTX 5090", (12, 0), 32, None),
++    ("NVIDIA RTX PRO 6000 Blackwell", (12, 1), 95.6, None),
++])
++def test_hardware_profile_matches_device_name_and_capability(monkeypatch, name, capability, total, expected):
++    from hibana.hardware import device_profile
++
++    props = SimpleNamespace(name=name, major=capability[0], minor=capability[1], total_memory=int(total * 2**30))
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
++    if expected is None:
++        with pytest.raises(RuntimeError, match="unsupported GPU"):
++            device_profile("cuda:0")
++    else:
++        assert device_profile("cuda:0") is expected
++
++
++def test_discrete_profile_requires_device_memory_even_on_large_host(monkeypatch):
++    from hibana.hardware import device_profile
++
++    props = SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell", major=12, minor=0, total_memory=80 * 2**30)
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
++    with pytest.raises(RuntimeError, match="90 GiB of device memory"):
++        device_profile("cuda:0")
+diff --git a/tests/unit/test_engine_config.py b/tests/unit/test_engine_config.py
+index ca4514c..f2b9aef 100644
+--- a/tests/unit/test_engine_config.py
++++ b/tests/unit/test_engine_config.py
+@@ -143,3 +143,23 @@ def test_the_ssd_tier_stores_in_the_users_data_directory_unless_moved():
+     assert EngineConfig.from_env({}).ssd_dir == EngineConfig().ssd_dir == default
+     cfg = EngineConfig.from_env({"HIBANA_SSD_DIR": "/nvme/ssd", "HIBANA_SSD_GIB": "50"})
+     assert cfg.ssd_dir == "/nvme/ssd" and cfg.ssd_gib == 50.0
++
++
++def test_force_fallback_parsing_and_safe_serialization():
++    import json
++    from hibana.engine.config import EngineConfig, FALLBACK_GATES
++
++    assert EngineConfig.from_env({}).force_fallback == ()
++    assert EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "   "}).force_fallback == ()
++    config = EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "qsa/topk_pages, mlp_fusion, mlp_fusion"})
++    assert config.force_fallback == ("mlp_fusion", "qsa/topk_pages")
++    assert json.loads(json.dumps(config.describe()))["force_fallback"] == ["mlp_fusion", "qsa/topk_pages"]
++    assert EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "all"}).force_fallback == FALLBACK_GATES
++
++
++@pytest.mark.parametrize("value", ["missing", "all,mlp_fusion", "mlp_fusion,"])
++def test_force_fallback_rejects_invalid_gates(value):
++    from hibana.engine.config import EngineConfig
++
++    with pytest.raises(ValueError, match="HIBANA_FORCE_FALLBACK"):
++        EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": value})
+diff --git a/tests/unit/test_long_context.py b/tests/unit/test_long_context.py
+index 24791da..0794687 100644
+--- a/tests/unit/test_long_context.py
++++ b/tests/unit/test_long_context.py
+@@ -1,6 +1,9 @@
+ """The serving profile admits the target's native context, and pool planning
+ guarantees one full-context request without reserving it for every slot."""
++from types import SimpleNamespace
++
+ import pytest
++import torch
+
+ from hibana.engine.profile import MAX_CONTEXT, ServingProfile
+ from hibana.cache import ledger as ledger_mod
+@@ -127,3 +130,94 @@ def test_the_guaranteed_slots_cover_each_request_and_its_prompt_end_snapshot(mon
+     assert plan(monkeypatch, 32768, available_gib=(LEFT + must * cost + 64) / GIB).state_slots == 9
+     with pytest.raises(MemoryError):
+         plan(monkeypatch, 32768, available_gib=(LEFT + (must - 2 * state) * cost) / GIB)
++
++
++@pytest.mark.parametrize("free, max_running, context, future, tokens, slots", [
++    (90, 4, 32768, 0, 1858901, 166),
++    (90, 4, 262144, 6, 1763815, 146),
++    (60, 16, 32768, 2, 1071461, 119),
++])
++def test_gb10_plan_matches_recorded_counts(monkeypatch, free, max_running, context, future, tokens, slots):
++    props = SimpleNamespace(name="NVIDIA GB10", major=12, minor=1, total_memory=128 * GIB)
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: pytest.fail("GB10 uses MemAvailable"))
++    monkeypatch.setattr(ledger_mod, "Path", lambda path: SimpleNamespace(read_text=lambda: f"MemAvailable: {free * 2**20} kB\n"))
++    book = Ledger(floor_bytes=6 * GIB, device=torch.device("cuda:0"))
++    assert book.plan(max_running=max_running, context_len=context, future_bytes=future * GIB) == ledger_mod.Plan(tokens, slots, future * GIB)
++
++
++def test_discrete_pool_does_not_spend_or_discount_host_memory(monkeypatch):
++    from hibana.target import FLASHNEXT
++
++    props = SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell", major=12, minor=0, total_memory=int(95.6 * GIB))
++    free = int(33.4 * GIB)
++    host_free = 2 * GIB
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, props.total_memory))
++    monkeypatch.setattr(ledger_mod, "Path", lambda path: SimpleNamespace(read_text=lambda: f"MemAvailable: {host_free // 1024} kB\n"))
++    future = 4 * GIB
++    book = Ledger(floor_bytes=6 * GIB, target=FLASHNEXT, device=torch.device("cuda:0"))
++    planned = book.plan(context_len=131072, future_bytes=future)
++    used = planned.kv_tokens * FLASHNEXT.kv_bytes_per_token + planned.state_slots * FLASHNEXT.state_bytes_per_slot
++    assert planned.kv_tokens >= 131072 and planned.after_pools_bytes == future
++    assert 0 <= free - GIB - GIB // 4 - future - used < FLASHNEXT.kv_bytes_per_token
++    assert book.above_floor()
++    book.check_pool_headroom(used + future)
++    with pytest.raises(MemoryError, match="SSD host staging.*host floor"):
++        ledger_mod.check_host_headroom(GIB, "SSD host staging", floor=book.floor_bytes)
++    host_free = 64 * GIB
++    book.floor_bytes = 12 * GIB
++    assert book.plan(context_len=131072, future_bytes=future) == planned
++    free = 8 * GIB
++    with pytest.raises(MemoryError, match="free device memory.*HIBANA_MAX_BATCH"):
++        book.plan(context_len=131072, future_bytes=future)
++    with pytest.raises(MemoryError, match="free device memory.*device reserve"):
++        book.check_pool_headroom(used + future)
++    free = GIB - 1
++    assert not book.above_floor()
++
++
++def test_discrete_weights_check_host_staging_and_device_peak_separately(monkeypatch):
++    props = SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell", major=12, minor=0, total_memory=int(95.6 * GIB))
++    host = 8 * GIB
++    free = 60 * GIB
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, props.total_memory))
++    monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: host)
++    device = torch.device("cuda:0")
++    ledger_mod.check_load_headroom(54 * GIB, device=device)
++    with pytest.raises(MemoryError, match="model weights.*free device memory"):
++        ledger_mod.check_load_headroom(60 * GIB, device=device)
++    host = GIB
++    with pytest.raises(MemoryError, match="host weight staging.*host floor"):
++        ledger_mod.check_load_headroom(54 * GIB, device=device)
++
++
++@pytest.mark.parametrize("name, free, batch, context, future, floor, pages, slots", [
++    ("qwen38", 90, 4, 32768, 0, 6, 1858901, 166),
++    ("qwen38", 90, 4, 262144, 6, 6, 1763815, 146),
++    ("flashnext", 41, 4, 131072, 4, 12, 784994, 96),
++    ("flashnext", 58, 16, 262144, 5, 6, 1628927, 158),
++])
++def test_gb10_matches_recipe_pool_and_admission(monkeypatch, name, free, batch, context, future, floor, pages, slots):
++    from hibana.engine.executor import Executor
++    from hibana.target import FLASHNEXT
++
++    props = SimpleNamespace(name="NVIDIA GB10", major=12, minor=1, total_memory=128 * GIB)
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: pytest.fail("GB10 must use host memory"))
++    monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: free * GIB)
++    target = DEFAULT_TARGET if name == "qwen38" else FLASHNEXT
++    book = Ledger(target=target, floor_bytes=floor * GIB, device=torch.device("cuda:0"))
++    assert book.plan(max_running=batch, context_len=context, future_bytes=future * GIB) == ledger_mod.Plan(
++        pages, slots, future * GIB
++    )
++    executor = Executor.__new__(Executor)
++    executor.ledger = book
++    executor.state = SimpleNamespace(can_admit=lambda ids, reserve: len(ids) + reserve <= 8)
++    decisions = []
++    for offset, reserve in ((-1, 0), (0, 1), (1, 7)):
++        monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: floor * GIB // 2 + offset)
++        decisions.append(executor.can_admit([1, 2], reserve))
++    assert decisions == [False, True, False]
++    assert executor.floor_holds == 1
+diff --git a/tests/unit/test_qsa_prefill_dispatch.py b/tests/unit/test_qsa_prefill_dispatch.py
+index 0cbabfe..a21b667 100644
+--- a/tests/unit/test_qsa_prefill_dispatch.py
++++ b/tests/unit/test_qsa_prefill_dispatch.py
+@@ -58,11 +58,12 @@ def test_replicated_tp2_draft_stays_original(monkeypatch):
+
+
+ @pytest.mark.parametrize('backend', ['auto', 'optimized'])
+-def test_supported_backend_initializes_adapter(monkeypatch, backend):
++@pytest.mark.parametrize('capability', [(12, 0), (12, 1)])
++def test_supported_backend_initializes_adapter(monkeypatch, backend, capability):
+     from hibana.engine.config import EngineConfig, using
+     import hibana.distributed as distributed
+     monkeypatch.setattr(distributed, 'get_tp_info', lambda: SimpleNamespace(size=1))
+-    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (12, 1))
++    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: capability)
+     adapter = object()
+     monkeypatch.setattr('hibana.kernels.qsa.prefill.PrefillKernels', lambda table: adapter)
+     ix = fake_indexer()
+@@ -164,3 +165,59 @@ def test_launch_error_is_not_hidden(backend):
+     ix._prefill = SimpleNamespace(eligible=lambda *args: True, run=failed)
+     with pytest.raises(RuntimeError, match='launch failed'):
+         ix.run(None, SimpleNamespace(extras=None), None)
++
++
++@pytest.mark.parametrize("capability, supported", [((12, 0), True), ((12, 1), True), ((9, 0), False), ((12, 2), False)])
++def test_sm12x_capability_gate(monkeypatch, capability, supported):
++    from hibana.kernels._compat import supports_sm12x
++
++    device = torch.device("cuda:0")
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda actual: capability if actual == device else (0, 0))
++    assert supports_sm12x(device) is supported
++
++
++@pytest.mark.parametrize("arch, expected", [("12.1a", "121"), ("12.0a", "120")])
++def test_qsa_build_flags_follow_cuda_arch(arch, expected):
++    from hibana.engine.config import EngineConfig, using
++    from hibana.kernels.qsa.compression import cuda_flags
++
++    with using(EngineConfig(cuda_arch=arch)):
++        assert cuda_flags()[-1] == f"-gencode=arch=compute_{expected},code=sm_{expected}"
++
++
++def test_gb10_dispatch_matches_recipe_and_force_fallback_overrides_it(monkeypatch):
++    from hibana.engine.config import EngineConfig, using
++    from hibana.kernels import flashnext_fused, mlp_fusion
++    from hibana.kernels.qsa import score_exact
++
++    device = torch.device("cuda:0")
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 1))
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(mlp_fusion, "_kernel", lambda _: object())
++    monkeypatch.setattr("hibana.kernels.qsa.prefill.PrefillKernels", lambda _: object())
++    gate = SimpleNamespace(pairs=mlp_fusion.PAIRS, weight=SimpleNamespace(device=device))
++    q = SimpleNamespace(device=device, is_cuda=True, dtype=torch.bfloat16, ndim=3, shape=(2, 4, 128),
++                        stride=lambda _: 1)
++    aux = SimpleNamespace(dtype=torch.bfloat16, shape=(5, 2, 128), is_contiguous=lambda: True)
++    target = SimpleNamespace(num_attention_heads=24, num_kv_heads=2, head_dim=256)
++    with using(EngineConfig()):
++        assert [mlp_fusion.applies(rows, gate) for rows in (127, 128, 2048)] == [False, True, True]
++        assert [flashnext_fused.inject_splits(rows, 10240, device) for rows in (1, 2, 16, 17, 32, 33)] == [
++            None, (40, 256), (40, 256), (23, 448), (23, 448), None
++        ]
++        assert [score_exact.supported(q, aux, 4, budget) for budget in (2048, 1024)] == [True, False]
++    adapters = []
++    for backend, stable in (("auto", False), ("auto", True), ("original", False)):
++        with using(EngineConfig(qsa_prefill_backend=backend, stable_numerics=stable)):
++            ix = fake_indexer()
++            ix.configure_prefill(target, None)
++            adapters.append(ix._prefill is not None)
++    assert adapters == [True, False, False]
++
++    with using(EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "all", "HIBANA_QSA_PREFILL_BACKEND": "optimized"})):
++        ix = fake_indexer()
++        ix.configure_prefill(target, None)
++        assert ix._prefill is None
++        assert not mlp_fusion.applies(128, gate)
++        assert flashnext_fused.inject_splits(2, 10240, device) is None
++        assert not score_exact.supported(q, aux, 4, 2048)
+diff --git a/uv.lock b/uv.lock
+index 5ff75d9..f0e55cc 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -3,9 +3,11 @@ revision = 5
+ requires-python = "==3.12.*"
+ resolution-markers = [
+     "platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+ ]
+ supported-markers = [
+     "platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+ ]
+
+ [manifest]
+@@ -151,6 +153,7 @@ dependencies = [
+ sdist = { url = "https://files.pythonhosted.org/packages/14/14/caee1214caea4b631aa98000fda0c3d2b9ed066505dfd36044d3b9c6901a/apache_tvm_ffi-0.1.13.post3.tar.gz", hash = "sha256:b8153f020418df39cd93c3a6beda9d8c9b6e49b4e1b96de26ea6889c32347a00", size = 3017667, upload-time = "2026-08-10T14:01:07.533Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/a6/c4/db872a3d3ff7ba718cc76b8076b4dfd80eb5b6a36ff5b131aca443754e66/apache_tvm_ffi-0.1.13.post3-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c108c26935a609b636bb1a53df6d7c53ab776550ad04f17d6dcb35e883112f78", size = 2755741, upload-time = "2026-08-10T14:00:31.291Z" },
++    { url = "https://files.pythonhosted.org/packages/bc/59/0a79fd19f2186ace946204e0c8ff92148d3ca3fb1c92bf75b9ce5945c795/apache_tvm_ffi-0.1.13.post3-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:edaca70656f87831c3b4989169b1d85fe563ccd6d2e2cadc1f4f5880e1295f7a", size = 2955490, upload-time = "2026-08-10T14:00:33.146Z" },
+ ]
+
+ [[package]]
+@@ -191,9 +194,13 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/e5/3f/143b048436775b0f76ac3eec145c019e8173ccc2885c8f20319b996d5e83/charset_normalizer-3.5.1.tar.gz", hash = "sha256:6117b84ea48435e5356dc737f5121485c30920ba43375fa7b434fd753df0eac3", size = 171764, upload-time = "2026-08-15T08:20:44.807Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/9a/4c/be49ada26b1f0232d57aa89bbebf997a5cc2332a5616b6eca26ff680044d/charset_normalizer-3.5.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4582c27e8c889d64811987b5967fbd3ae0c823fe1fd933b543d55ac20bb475fa", size = 238530, upload-time = "2026-08-15T08:17:11.563Z" },
++    { url = "https://files.pythonhosted.org/packages/6f/89/bb5108dc6c3651dca963f2b0a3ba19bbcb370c94e1b6d3e0e844a58e6dca/charset_normalizer-3.5.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b9af956078716df40d985fb0dfeb2c2120c5ca92ba4ff4b388acfd01cdc14d08", size = 248801, upload-time = "2026-08-15T08:17:17.683Z" },
+     { url = "https://files.pythonhosted.org/packages/f6/0b/c5292a2462d69b7378ea89793bbb5b2b6fcf6f7dd6d1667f9619094ad553/charset_normalizer-3.5.1-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:96fef3e886d6a9874b14f27fc193fbdc69d5d8035783d86aa4e1cea594e695f9", size = 240110, upload-time = "2026-08-15T08:17:20.547Z" },
++    { url = "https://files.pythonhosted.org/packages/b7/52/643d11ffd60e9ac2fd1fb87e167a19285b9eefeff4a40e63c87cbfbeab36/charset_normalizer-3.5.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:ba501e667c17d8411f98e67a022d9604ef179aff0e459b7e292c796837c13573", size = 250562, upload-time = "2026-08-15T08:17:27.971Z" },
++    { url = "https://files.pythonhosted.org/packages/9f/2f/fe3f187327aac18e2d54e9d2b08e15d27bf9b642d9e51c219f130fc34d1a/charset_normalizer-3.5.1-cp37-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:a6dac12ff6b846103483683f60c5f8fee205121adc58ffd87e90a90a3af69e99", size = 253057, upload-time = "2026-08-15T08:19:52.654Z" },
+     { url = "https://files.pythonhosted.org/packages/d7/c7/9e48cee5c161fe24da823b61bf381921d77cb994a0a4de148e95018c1984/charset_normalizer-3.5.1-cp37-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:cee5dd7c6fb5dd52a0fe2a740f9bc6e3593f5f8b1788bde49de02086f30182b2", size = 240930, upload-time = "2026-08-15T08:19:54.163Z" },
+     { url = "https://files.pythonhosted.org/packages/75/9c/019fbb9f4834491a160951349b1a3714439376f66e5f7cf18b4f18f0c7aa/charset_normalizer-3.5.1-cp37-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:a2028475ba855475b8b4d3cfeb4994269c967aea8b9892dfba907f4263a863a3", size = 241821, upload-time = "2026-08-15T08:20:02.321Z" },
++    { url = "https://files.pythonhosted.org/packages/80/c2/a7379b840292d0c1ab9fbd17d1f3967aa81794dc95bc74be8999d7fedcf7/charset_normalizer-3.5.1-cp37-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:e199fb99720074809a7720f1c0b4d919eea8b87e88713e0f8f602f7bef543d9d", size = 254846, upload-time = "2026-08-15T08:20:10.727Z" },
+     { url = "https://files.pythonhosted.org/packages/cc/61/d01fc49b8dea277640b55a9e15960dbca9fdc8c9fde18e572d39c59f4019/charset_normalizer-3.5.1-py3-none-any.whl", hash = "sha256:6df0ec430f9a831772c23ca5a224cba36517a58a84bb32c32bb59a9fa67c47f6", size = 68658, upload-time = "2026-08-15T08:20:43.306Z" },
+ ]
+
+@@ -233,6 +240,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/ce/67/5e7dba1ba576dd73da5dee894ca076ca5e959450dfff66d6d510a255d1f7/cuda_bindings-13.3.1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c7855c4868aabc0cfae28abbe83d56734bdfbd08f08fc234ac1912a12858bf49", size = 6025351, upload-time = "2026-05-29T23:11:49.685Z" },
++    { url = "https://files.pythonhosted.org/packages/39/2a/6d2e9047d1fb243dbaa364b01e0297534b9ed7fd27dba1c9f361519cf69b/cuda_bindings-13.3.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e32d08f71ebcdf00f0f41eab2eb37e8da94c8ed411cc9f7f7a019ce6b34abe3a", size = 6657965, upload-time = "2026-05-29T23:11:52.227Z" },
+ ]
+
+ [[package]]
+@@ -245,6 +253,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/0d/a0/1daeae599cadd612689dbbf70d7da1c01883964fc2fbc7386f3c630a68cf/cuda_core-1.0.1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:6816dc020aee6103d8071bc02d8e4e1d91f2b49596f666896d608d92224d79d1", size = 4789856, upload-time = "2026-05-12T20:11:30.862Z" },
++    { url = "https://files.pythonhosted.org/packages/a1/4d/603557ab3cb171cc2a61d3678a39cb4dae3fd21275078bfbd1c0b0b5230b/cuda_core-1.0.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:be7b65311bf78964b7905adbf3c0f8f717d432f2854dc45169277729bf60f1e2", size = 5106023, upload-time = "2026-05-12T20:11:33.509Z" },
+ ]
+
+ [[package]]
+@@ -277,6 +286,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/7c/6d/cc2fb5a25689a501564a2eced4acf654f307e801a2c1506be97c0d100491/cuda_tile-1.5.0-cp312-cp312-manylinux2014_aarch64.whl", hash = "sha256:87652483baa9c81a9a24e4450f016e4ee78fd205d8422dad8996571bd1f2622e", size = 322641, upload-time = "2026-07-08T01:49:23.388Z" },
++    { url = "https://files.pythonhosted.org/packages/1c/f5/b4ba9d0fc71198d939ebf9a090228179995d8411ee9def8f638a0e3ccdc5/cuda_tile-1.5.0-cp312-cp312-manylinux2014_x86_64.whl", hash = "sha256:cef6d30acc37557643ece0de3770fc4c33497c4af40209e424f72fbfcbe6ea5a", size = 324990, upload-time = "2026-07-08T01:49:17.739Z" },
+ ]
+
+ [[package]]
+@@ -335,7 +345,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/d5/18/9f4f975ca87a390832b1c22478f3702fcdf739f83211e24d054b7551270d/editdistance-0.8.1.tar.gz", hash = "sha256:d1cdf80a5d5014b0c9126a69a42ce55a457b457f6986ff69ca98e4fe4d2d8fed", size = 50006, upload-time = "2024-02-10T07:44:53.914Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/e1/31/bfb8e590f922089dc3471ed7828a6da2fc9453eba38c332efa9ee8749fd7/editdistance-0.8.1-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:24b5f9c9673c823d91b5973d0af8b39f883f414a55ade2b9d097138acd10f31e", size = 415262, upload-time = "2024-02-10T07:43:54.498Z" },
++    { url = "https://files.pythonhosted.org/packages/a9/c7/57423942b2f847cdbbb46494568d00cd8a45500904ea026f0aad6ca01bc7/editdistance-0.8.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:c59248eabfad603f0fba47b0c263d5dc728fb01c2b6b50fb6ca187cec547fdb3", size = 418905, upload-time = "2024-02-10T07:43:55.779Z" },
+     { url = "https://files.pythonhosted.org/packages/0e/14/39608ff724a9523f187c4e28926d78bc68f2798f74777ac6757981108345/editdistance-0.8.1-cp312-cp312-musllinux_1_1_aarch64.whl", hash = "sha256:2f7f71698f83e8c83839ac0d876a0f4ef996c86c5460aebd26d85568d4afd0db", size = 917293, upload-time = "2024-02-10T07:43:59.559Z" },
++    { url = "https://files.pythonhosted.org/packages/47/3d/9877566e724c8a37f2228a84ec5cbf66dbfd0673515baf68a0fe07caff40/editdistance-0.8.1-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:e16721636da6d6b68a2c09eaced35a94f4a4a704ec09f45756d4fd5e128ed18d", size = 929121, upload-time = "2024-02-10T07:44:02.764Z" },
+ ]
+
+ [[package]]
+@@ -387,6 +399,7 @@ version = "0.6.17+cu130"
+ source = { registry = "https://flashinfer.ai/whl/cu130" }
+ wheels = [
+     { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.17/flashinfer_jit_cache-0.6.17+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:889c1a1c98a22881035c2508d458f1552750151e37b70ea6f578c54816f0b4b1" },
++    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.17/flashinfer_jit_cache-0.6.17%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e7dd1deecc7f348d41b1eb56217d945d4f1630f447ff9b0b9e7919b0e07c01f0" },
+ ]
+
+ [[package]]
+@@ -440,8 +453,10 @@ version = "1.6.0"
+ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/1b/ab/522a2ab67f27971a9d48ca666d4fca85ef7d5282d142e31fd087e27b1bbe/hf_xet-1.6.0.tar.gz", hash = "sha256:2e58454a340b3556dfa4972d5451aff4fba8dd42a236600ba1a1d2b1514f0fef", size = 920527, upload-time = "2026-08-03T22:33:13.243Z" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/67/4e/a28359bf1c1ecf11eba22123168c138698f7cb576ac678f5a2e16cd5da08/hf_xet-1.6.0-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d62671bb130879cef0ee4c9ebe47a14af6c66ec53e6d84dc15936e5ffdfac82f", size = 4464663, upload-time = "2026-08-03T22:33:03.802Z" },
+     { url = "https://files.pythonhosted.org/packages/9a/69/1f0cbc2fb22ae6082d094f743d1b8945a3f36f6089cb95f42b7ee348cda7/hf_xet-1.6.0-cp38-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:0e6e21fa3cdfcdcd76748564bf593870a5e013f47d97cf10aed63aa222cff5b7", size = 4262538, upload-time = "2026-08-03T22:33:05.287Z" },
+     { url = "https://files.pythonhosted.org/packages/d1/3a/4f4f2301ade26e404462d3336fa11f7958d914cabbabdd6e03c3c5d5658c/hf_xet-1.6.0-cp38-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:4fc74352a17015bd0ee90038bc9efe38db894cde45f268b6712b04fce8cd0acb", size = 4460520, upload-time = "2026-08-03T22:33:06.81Z" },
++    { url = "https://files.pythonhosted.org/packages/ab/5f/311725e2a905534dfee2dcb5b08414f249147f1f12252bfc2bd24caa075c/hf_xet-1.6.0-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8fb4f71cba6129110c3374a33f919001ff130488fc23553698e34cc1c2a1198c", size = 4675937, upload-time = "2026-08-03T22:33:08.616Z" },
+ ]
+
+ [[package]]
+@@ -634,8 +649,11 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/23/ad/28ecd7cb894d172f3c9c80a075eeeb2017ac62e3632cee05a5f9493547eb/lxml-6.1.3.tar.gz", hash = "sha256:45222d94ddd511536f3b2f7d9deae3b2339b4ce0f075f1ca25703b07cad9dd21", size = 4211198, upload-time = "2026-09-02T14:48:02.287Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/1e/1c/722e88883173097a1a375153e3c2447eba3060d0231522cf6596e99f4195/lxml-6.1.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f683dc6300317700025e41d89a43e0276692ded16113a3c43eab704d605c58e5", size = 4939696, upload-time = "2026-09-02T14:47:32.997Z" },
++    { url = "https://files.pythonhosted.org/packages/db/36/aa413bc214dc4f785ad2b2ddd8cc99aae7062d49ab155e91e6011af00daf/lxml-6.1.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:379f8a75cf6eb7eef0af074b55f49ab73b868388a98de14646abcdfa4564bb11", size = 5105247, upload-time = "2026-09-02T14:47:36.734Z" },
+     { url = "https://files.pythonhosted.org/packages/a3/a0/a1f7f1313795bfec67b77f01ef3b1128d49f2d7f66a8413fa55d47f4e25f/lxml-6.1.3-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b37772102d44bb6628186accca3a121b1fa3a6b3d97518a8c29a5229ca4c0d0a", size = 5011915, upload-time = "2026-09-02T14:47:39.846Z" },
++    { url = "https://files.pythonhosted.org/packages/0a/20/e022dbc6b4753a9bc9fc5fb28a27163430c1731b9913997f6544c1b2518c/lxml-6.1.3-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:909f4e927bb051f7740d6367285fc60cdcfdaf0258c2dba4ff5ba7eadadc250c", size = 5244675, upload-time = "2026-09-02T14:47:47.635Z" },
+     { url = "https://files.pythonhosted.org/packages/a3/18/1969f56763af24ce42ea156007b0b2d73fddea552e283b2010416394f0f4/lxml-6.1.3-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:38fc4e4e4e084e0bd491949482527d406788045c546d4f8789e93fc527b91385", size = 5054424, upload-time = "2026-09-02T14:47:58.131Z" },
++    { url = "https://files.pythonhosted.org/packages/da/ee/2c016fbceb3778137459292538d9dfa7e3ad9070fe409c15254ddd90d2cc/lxml-6.1.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:c55e71a9b1db1f107efb60da49c093689b74c5c31a708e5379e2fd9439d4fbb5", size = 5267340, upload-time = "2026-09-02T14:48:08.374Z" },
+ ]
+
+ [[package]]
+@@ -657,7 +675,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/7e/99/7690b6d4034fffd95959cbe0c02de8deb3098cc577c67bb6a24fe5d7caa7/markupsafe-3.0.3.tar.gz", hash = "sha256:722695808f4b6457b320fdc131280796bdceb04ab50fe1795cd540799ebe1698", size = 80313, upload-time = "2025-09-27T18:37:40.426Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/1e/2c/799f4742efc39633a1b54a92eec4082e4f815314869865d876824c257c1e/markupsafe-3.0.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3a7e8ae81ae39e62a41ec302f972ba6ae23a5c5396c8e60113e9066ef893da0d", size = 24332, upload-time = "2025-09-27T18:36:32.813Z" },
++    { url = "https://files.pythonhosted.org/packages/3c/2e/8d0c2ab90a8c1d9a24f0399058ab8519a3279d1bd4289511d74e909f060e/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d", size = 22947, upload-time = "2025-09-27T18:36:33.86Z" },
+     { url = "https://files.pythonhosted.org/packages/c9/2f/336b8c7b6f4a4d95e91119dc8521402461b74a485558d8f238a68312f11c/markupsafe-3.0.3-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:be8813b57049a7dc738189df53d69395eba14fb99345e0a5994914a3864c8a4b", size = 23760, upload-time = "2025-09-27T18:36:36.001Z" },
++    { url = "https://files.pythonhosted.org/packages/89/e0/4486f11e51bbba8b0c041098859e869e304d1c261e59244baa3d295d47b7/markupsafe-3.0.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:77f0643abe7495da77fb436f50f8dab76dbc6e5fd25d39589a0f1fe6548bfa2b", size = 23015, upload-time = "2025-09-27T18:36:37.868Z" },
+ ]
+
+ [[package]]
+@@ -690,6 +710,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/3a/0f/b96a70cb2e8b6a8e62e323a6a828bb7d567ab61bde25f5a754fd5bf3b732/nccl4py-0.5.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c746674a3ec0a46492efd98ffcb641f48b42313ca6347c8e4944eb0030dedd5a", size = 3508497, upload-time = "2026-09-01T17:34:51.839Z" },
++    { url = "https://files.pythonhosted.org/packages/4f/d8/4f259f648702739d5b041c8b6b97438acadb461690bbfcc6681e0ff90cdc/nccl4py-0.5.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:51156cbc35eb9122b870aa7ba1244d0c4781266442036c2bb3e1abb7e88d9376", size = 3572033, upload-time = "2026-09-01T17:35:14.125Z" },
+ ]
+
+ [[package]]
+@@ -708,7 +729,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/ac/92/410b7917d16ab54c04b05cc32b9284803671d91cf79d33be6009c28d4ea8/ninja-1.13.2.tar.gz", hash = "sha256:525bfa3fc88aa30a4467df270fd5be6f9fcae8061d54d4df74ea1dc5abd5a975", size = 243739, upload-time = "2026-08-30T15:49:51.897Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/35/54/7368ce188625e39acc03ee362bb86cc9bfa6ad15e25c50889ae36e2889b3/ninja-1.13.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622", size = 177180, upload-time = "2026-08-30T15:49:29.59Z" },
++    { url = "https://files.pythonhosted.org/packages/6e/53/ebfed7b689c338dd8ebeec9c0730c8d56821292f14e2536e5f3ef1a05744/ninja-1.13.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c", size = 183365, upload-time = "2026-08-30T15:49:34.53Z" },
+     { url = "https://files.pythonhosted.org/packages/4d/70/d59fa4261f5ce586f43d8716de1da33d813afc116f0bf9173bf4cdbfdb2a/ninja-1.13.2-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:0e083700470c02ca154a855ae6d692d03564f5064cae52e113896f9ccc078418", size = 525392, upload-time = "2026-08-30T15:49:38.136Z" },
++    { url = "https://files.pythonhosted.org/packages/f5/5f/c511f2952f94ab2966d60edd9c34e744ea32f2724b1184b62270bde55b3a/ninja-1.13.2-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:915bd482c4be41c75120fd67a22e0bb3f0fbb3bbc5f95b89787deadd59e27ef2", size = 544460, upload-time = "2026-08-30T15:49:46.29Z" },
+ ]
+
+ [[package]]
+@@ -733,7 +756,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/76/65/21b3bc86aac7b8f2862db1e808f1ea22b028e30a225a34a5ede9bf8678f2/numpy-2.3.5.tar.gz", hash = "sha256:784db1dcdab56bf0517743e746dfb0f885fc68d948aba86eeec2cba234bdf1c0", size = 20584950, upload-time = "2025-11-16T22:52:42.067Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/74/78/fcd41e5a0ce4f3f7b003da85825acddae6d7ecb60cf25194741b036ca7d6/numpy-2.3.5-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8b973c57ff8e184109db042c842423ff4f60446239bd585a5131cc47f06f789d", size = 14250702, upload-time = "2025-11-16T22:49:59.632Z" },
++    { url = "https://files.pythonhosted.org/packages/b6/23/2a1b231b8ff672b4c450dac27164a8b2ca7d9b7144f9c02d2396518352eb/numpy-2.3.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28", size = 16606086, upload-time = "2025-11-16T22:50:02.127Z" },
+     { url = "https://files.pythonhosted.org/packages/a0/c5/5ad26fbfbe2012e190cc7d5003e4d874b88bb18861d0829edc140a713021/numpy-2.3.5-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:51c1e14eb1e154ebd80e860722f9e6ed6ec89714ad2db2d3aa33c31d7c12179b", size = 16025985, upload-time = "2025-11-16T22:50:04.536Z" },
++    { url = "https://files.pythonhosted.org/packages/d2/fa/dd48e225c46c819288148d9d060b047fd2a6fb1eb37eae25112ee4cb4453/numpy-2.3.5-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:b46b4ec24f7293f23adcd2d146960559aaf8020213de8ad1909dba6c013bf89c", size = 18542976, upload-time = "2025-11-16T22:50:07.557Z" },
+ ]
+
+ [[package]]
+@@ -745,6 +770,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/42/51/a174a0e79793e528ef4645a9d554e3aa48fd8da3f9c9cf523c0176bb121b/nvidia_cublas-13.6.1.10-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:e05a431062a17cb9b02e2f37e67817b637051ce8fad57b388482c594396ddbb4", size = 518610411, upload-time = "2026-07-30T18:18:32.969Z" },
++    { url = "https://files.pythonhosted.org/packages/dd/e9/288a93d8234b8f8ea0ccac7b8cc5d7aa4c663d9676c64f4a2eb3a1f9ffc4/nvidia_cublas-13.6.1.10-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:feb2ed8a1e211bc5774413efc0f1a08c4d5269b56f68b4ac6fe5408e57f7dc1c", size = 410475904, upload-time = "2026-07-30T18:19:26.388Z" },
+ ]
+
+ [[package]]
+@@ -753,6 +779,7 @@ version = "13.0.85"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/2a/2a/80353b103fc20ce05ef51e928daed4b6015db4aaa9162ed0997090fe2250/nvidia_cuda_cupti-13.0.85-py3-none-manylinux_2_25_aarch64.whl", hash = "sha256:796bd679890ee55fb14a94629b698b6db54bcfd833d391d5e94017dd9d7d3151", size = 10310827, upload-time = "2025-09-04T08:26:42.012Z" },
++    { url = "https://files.pythonhosted.org/packages/33/6d/737d164b4837a9bbd202f5ae3078975f0525a55730fe871d8ed4e3b952b0/nvidia_cuda_cupti-13.0.85-py3-none-manylinux_2_25_x86_64.whl", hash = "sha256:4eb01c08e859bf924d222250d2e8f8b8ff6d3db4721288cf35d14252a4d933c8", size = 10715597, upload-time = "2025-09-04T08:26:51.312Z" },
+ ]
+
+ [[package]]
+@@ -761,6 +788,7 @@ version = "13.3.73"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/92/be/e9de501cb71b10f7654381a485fa4ebf470ea25c3dce018cccaecf8a8f9a/nvidia_cuda_nvdisasm-13.3.73-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:dd4751884f9016b9b6dbf007abdeb5681d0a2edc731dd3d2fda9d6d878e88f73", size = 4744517, upload-time = "2026-06-29T16:48:33.527Z" },
++    { url = "https://files.pythonhosted.org/packages/86/3e/88460ebd737e559e8e9843db7a63f8ced9ec7be1882344438819dd13aebc/nvidia_cuda_nvdisasm-13.3.73-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:fa17084b07c0dca68a42892f771b4b1b40fbe9b91660209623e61cea611cae8c", size = 4782824, upload-time = "2026-06-29T16:49:05.109Z" },
+ ]
+
+ [[package]]
+@@ -768,6 +796,7 @@ name = "nvidia-cuda-nvrtc"
+ version = "13.0.88"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/c3/68/483a78f5e8f31b08fb1bb671559968c0ca3a065ac7acabfc7cee55214fd6/nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:ad9b6d2ead2435f11cbb6868809d2adeeee302e9bb94bcf0539c7a40d80e8575", size = 90215200, upload-time = "2025-09-04T08:28:44.204Z" },
+     { url = "https://files.pythonhosted.org/packages/b7/dc/6bb80850e0b7edd6588d560758f17e0550893a1feaf436807d64d2da040f/nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d27f20a0ca67a4bb34268a5e951033496c5b74870b868bacd046b1b8e0c3267b", size = 43015449, upload-time = "2025-09-04T08:28:20.239Z" },
+ ]
+
+@@ -777,6 +806,7 @@ version = "13.0.96"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/87/4f/17d7b9b8e285199c58ce28e31b5c5bbaa4d8271af06a89b6405258245de2/nvidia_cuda_runtime-13.0.96-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:ef9bcbe90493a2b9d810e43d249adb3d02e98dd30200d86607d8d02687c43f55", size = 2261060, upload-time = "2025-10-09T08:55:15.78Z" },
++    { url = "https://files.pythonhosted.org/packages/2e/24/d1558f3b68b1d26e706813b1d10aa1d785e4698c425af8db8edc3dced472/nvidia_cuda_runtime-13.0.96-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7f82250d7782aa23b6cfe765ecc7db554bd3c2870c43f3d1821f1d18aebf0548", size = 2243632, upload-time = "2025-10-09T08:55:36.117Z" },
+ ]
+
+ [[package]]
+@@ -788,6 +818,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/56/c5/83384d846b2fd17c44bd499b36c75a45ed4f095fbbb2252294e89cea5c5c/nvidia_cudnn_cu13-9.20.0.48-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:e31454ae00094b0c55319d9d15b6fa2fc50a9e1c0f5c8c80fb75258234e731e1", size = 444574296, upload-time = "2026-03-09T19:28:27.751Z" },
++    { url = "https://files.pythonhosted.org/packages/6e/5e/edb9c0ae051602c3ccaffe424256463636d639e27d7f302dde9975ef9e7a/nvidia_cudnn_cu13-9.20.0.48-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:0c45dd8eeb50b603f07995b1b300c62ffe6a1980482b82b3bcf94a4ca9d49304", size = 366173588, upload-time = "2026-03-09T19:29:34.474Z" },
+ ]
+
+ [[package]]
+@@ -796,6 +827,7 @@ version = "1.28.0"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/d1/9e/33b746b800c36a8aae8432605c5b2af6cc5fc683cc1a6954a084c3853690/nvidia_cudnn_frontend-1.28.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:060b0c021f6841312ad26dd837a51b4941d4e0d2a547d87455bd974c173da075", size = 5512380, upload-time = "2026-09-02T06:07:11.74Z" },
++    { url = "https://files.pythonhosted.org/packages/fd/0d/b6670b5d2d193322e0765d01889998df11d7f57522f210dc808b456530d9/nvidia_cudnn_frontend-1.28.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:335c916be758a8d5533104e04fc4a15f9c30a419b103ecd2b6fd0d23e1d532e4", size = 5677342, upload-time = "2026-09-02T06:07:31.949Z" },
+ ]
+
+ [[package]]
+@@ -807,6 +839,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/8b/ae/f417a75c0259e85c1d2f83ca4e960289a5f814ed0cea74d18c353d3e989d/nvidia_cufft-12.0.0.61-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:2708c852ef8cd89d1d2068bdbece0aa188813a0c934db3779b9b1faa8442e5f5", size = 214053554, upload-time = "2025-09-04T08:31:38.196Z" },
++    { url = "https://files.pythonhosted.org/packages/a8/2f/7b57e29836ea8714f81e9898409196f47d772d5ddedddf1592eadb8ab743/nvidia_cufft-12.0.0.61-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:6c44f692dce8fd5ffd3e3df134b6cdb9c2f72d99cf40b62c32dde45eea9ddad3", size = 214085489, upload-time = "2025-09-04T08:31:56.044Z" },
+ ]
+
+ [[package]]
+@@ -814,6 +847,7 @@ name = "nvidia-cufile"
+ version = "1.15.1.6"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/3f/70/4f193de89a48b71714e74602ee14d04e4019ad36a5a9f20c425776e72cd6/nvidia_cufile-1.15.1.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:08a3ecefae5a01c7f5117351c64f17c7c62efa5fffdbe24fc7d298da19cd0b44", size = 1223672, upload-time = "2025-09-04T08:32:22.779Z" },
+     { url = "https://files.pythonhosted.org/packages/ab/73/cc4a14c9813a8a0d509417cf5f4bdaba76e924d58beb9864f5a7baceefbf/nvidia_cufile-1.15.1.6-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:bdc0deedc61f548bddf7733bdc216456c2fdb101d020e1ab4b88d232d5e2f6d1", size = 1136992, upload-time = "2025-09-04T08:32:14.119Z" },
+ ]
+
+@@ -823,6 +857,7 @@ version = "10.4.0.35"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/1e/72/7c2ae24fb6b63a32e6ae5d241cc65263ea18d08802aaae087d9f013335a2/nvidia_curand-10.4.0.35-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:133df5a7509c3e292aaa2b477afd0194f06ce4ea24d714d616ff36439cee349a", size = 61962106, upload-time = "2025-08-04T10:21:41.128Z" },
++    { url = "https://files.pythonhosted.org/packages/a5/9f/be0a41ca4a4917abf5cb9ae0daff1a6060cc5de950aec0396de9f3b52bc5/nvidia_curand-10.4.0.35-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:1aee33a5da6e1db083fe2b90082def8915f30f3248d5896bcec36a579d941bfc", size = 59544258, upload-time = "2025-08-04T10:22:03.992Z" },
+ ]
+
+ [[package]]
+@@ -836,6 +871,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/c8/c3/b30c9e935fc01e3da443ec0116ed1b2a009bb867f5324d3f2d7e533e776b/nvidia_cusolver-12.0.4.66-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:02c2457eaa9e39de20f880f4bd8820e6a1cfb9f9a34f820eb12a155aa5bc92d2", size = 223467760, upload-time = "2025-09-04T08:33:04.222Z" },
++    { url = "https://files.pythonhosted.org/packages/5f/67/cba3777620cdacb99102da4042883709c41c709f4b6323c10781a9c3aa34/nvidia_cusolver-12.0.4.66-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:0a759da5dea5c0ea10fd307de75cdeb59e7ea4fcb8add0924859b944babf1112", size = 200941980, upload-time = "2025-09-04T08:33:22.767Z" },
+ ]
+
+ [[package]]
+@@ -847,6 +883,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/f8/94/5c26f33738ae35276672f12615a64bd008ed5be6d1ebcb23579285d960a9/nvidia_cusparse-12.6.3.3-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:80bcc4662f23f1054ee334a15c72b8940402975e0eab63178fc7e670aa59472c", size = 162155568, upload-time = "2025-09-04T08:33:42.864Z" },
++    { url = "https://files.pythonhosted.org/packages/fa/18/623c77619c31d62efd55302939756966f3ecc8d724a14dab2b75f1508850/nvidia_cusparse-12.6.3.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2b3c89c88d01ee0e477cb7f82ef60a11a4bcd57b6b87c33f789350b59759360b", size = 145942937, upload-time = "2025-09-04T08:33:58.029Z" },
+ ]
+
+ [[package]]
+@@ -855,6 +892,7 @@ version = "0.8.1"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/46/e1/cdc1797eadf82d3a9a575a19b33fdc871a97edbec42c00b5b5e914f4aff4/nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_aarch64.whl", hash = "sha256:4dca476c50bf4780d46cd0bfbd82e2bc10a08e4fef7950917ce8d7578d22a23f", size = 221051344, upload-time = "2025-09-05T18:49:51.289Z" },
++    { url = "https://files.pythonhosted.org/packages/34/7d/2661f2fb3ac4302f3a246f5fc030213ac60c1fe0bce84f9783dbd831dbb7/nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_x86_64.whl", hash = "sha256:786ce87568c303fadb5afcc7102d454cd3040d75f6f8626f5db460d1871f4dd0", size = 170148586, upload-time = "2025-09-05T18:50:50.248Z" },
+ ]
+
+ [[package]]
+@@ -883,6 +921,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/9f/6e/5d3f67caba70fe9a5cc21b845d2be35d88049da536185196a2644b0d461c/nvidia_cutlass_dsl_libs_base-4.7.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:e86c55a5010a7edfc067648a75cb29d0c5bd67d75210168cf507b0d0e4d15ba7", size = 3329548, upload-time = "2026-08-26T02:53:14.176Z" },
++    { url = "https://files.pythonhosted.org/packages/55/b5/af332a4dbb0dba45828994d9789d1969dfecca006a6221cd8b92e4825d3f/nvidia_cutlass_dsl_libs_base-4.7.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:c2b67dacabfc905e4d132784fe4848647f40b0b97b1cdde3ce4a482642536b84", size = 2832971, upload-time = "2026-08-26T02:53:52.164Z" },
+ ]
+
+ [[package]]
+@@ -914,6 +953,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/36/c1/e1202a7d8e3ce5fbb430f1123fd8109e92785a5d18a8749ca8f199318fde/nvidia_cutlass_dsl_libs_cu12-4.7.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:f57a3955c17b7dcd5472aa47c46513e5f3914e1325fc308afca1b9063a8f897b", size = 87255991, upload-time = "2026-08-26T02:59:54.308Z" },
++    { url = "https://files.pythonhosted.org/packages/94/39/d847abeeb9a4ced8e11b30b401564c74c692ac9609f5bd921ed9d0a32f43/nvidia_cutlass_dsl_libs_cu12-4.7.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:c8a0f93a1cde41404696b3194dd1f589c6f3a7b426bcabe97845f8fe96f949f5", size = 88679788, upload-time = "2026-08-26T03:00:32.28Z" },
+ ]
+
+ [[package]]
+@@ -930,6 +970,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/30/ea/c7c2b4da3d6c9818e152e20cd5f797fb6d9ef75c3a5c80d2d6a9cb211489/nvidia_cutlass_dsl_libs_cu13-4.7.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:e675bf04dc6c91f7c4d5540699b7a031f2b8b44cd2687b32c20892f112f7e0d9", size = 86957786, upload-time = "2026-08-26T03:07:23.015Z" },
++    { url = "https://files.pythonhosted.org/packages/10/71/e178bb0858fd7b96857e98e3acec70b23f13b88540a2fcc53569f8e8ea34/nvidia_cutlass_dsl_libs_cu13-4.7.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:20c14e16125cb8e36bc9947a9f0a57a660f44651365337b911c84abde4967f5f", size = 88260436, upload-time = "2026-08-26T03:07:59.639Z" },
+ ]
+
+ [[package]]
+@@ -947,6 +988,7 @@ version = "2.29.7"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/72/0d/daf50d44177ee0cbc7ff0a0c91eb5ff676c82be42f9a970bc7597f440c3a/nvidia_nccl_cu13-2.29.7-py3-none-manylinux_2_18_aarch64.whl", hash = "sha256:674a12383e3c38a1bcccae7d4f3633b37852230b6047883cb2f4c2d1b36d9bf5", size = 206014712, upload-time = "2026-03-03T05:34:20.843Z" },
++    { url = "https://files.pythonhosted.org/packages/67/f4/58e4e91b6919367c7aafb8e36fce9aad1a3047e536bf7e2fd560927d3a4c/nvidia_nccl_cu13-2.29.7-py3-none-manylinux_2_18_x86_64.whl", hash = "sha256:edd81538446786ec3b73972543e53bb43bcaf0bfc8ef76cb679fcc390ffe136d", size = 205976000, upload-time = "2026-03-03T05:36:24.472Z" },
+ ]
+
+ [[package]]
+@@ -954,6 +996,7 @@ name = "nvidia-nvjitlink"
+ version = "13.3.33"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/f0/ee/580ca6f29dcab0221db8706badca1bbbb084f1975c4d4e83329c3a7e31f0/nvidia_nvjitlink-13.3.33-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:26a6de7fb4c8fdaa7703d3dad720d6d427ddfea5c48a528fd97c11733ad830e5", size = 40742423, upload-time = "2026-05-26T16:54:51.613Z" },
+     { url = "https://files.pythonhosted.org/packages/69/30/45414e35ff2eee7db3da037e5707037ccf9d2b5218ffbdb055ea4d5aa98a/nvidia_nvjitlink-13.3.33-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:ce48b37dfeb3cb1eae4cf85adacb47d7a6539ea2272870c9a3628ce275c2037e", size = 39168635, upload-time = "2026-05-26T16:54:13.906Z" },
+ ]
+
+@@ -963,6 +1006,7 @@ version = "3.4.5"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/dc/0f/05cc9c720236dcd2db9c1ab97fff629e96821be2e63103569da0c9b72f19/nvidia_nvshmem_cu13-3.4.5-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:6dc2a197f38e5d0376ad52cd1a2a3617d3cdc150fd5966f4aee9bcebb1d68fe9", size = 60215947, upload-time = "2025-09-06T00:32:20.022Z" },
++    { url = "https://files.pythonhosted.org/packages/3c/35/a9bf80a609e74e3b000fef598933235c908fcefcef9026042b8e6dfde2a9/nvidia_nvshmem_cu13-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:290f0a2ee94c9f3687a02502f3b9299a9f9fe826e6d0287ee18482e78d495b80", size = 60412546, upload-time = "2025-09-06T00:32:41.564Z" },
+ ]
+
+ [[package]]
+@@ -970,6 +1014,7 @@ name = "nvidia-nvtx"
+ version = "13.0.85"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/c2/f3/d86c845465a2723ad7e1e5c36dcd75ddb82898b3f53be47ebd429fb2fa5d/nvidia_nvtx-13.0.85-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:4936d1d6780fbe68db454f5e72a42ff64d1fd6397df9f363ae786930fd5c1cd4", size = 148047, upload-time = "2025-09-04T08:29:01.761Z" },
+     { url = "https://files.pythonhosted.org/packages/a8/64/3708a90d1ebe202ffdeb7185f878a3c84d15c2b2c31858da2ce0583e2def/nvidia_nvtx-13.0.85-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:cb7780edb6b14107373c835bf8b72e7a178bac7367e23da7acb108f973f157a6", size = 148878, upload-time = "2025-09-04T08:28:53.627Z" },
+ ]
+
+@@ -989,8 +1034,11 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/ce/a4/9cc30690a394a8305e8be4c9036aa16d0dfddadd09079860b582f562496d/pillow-13.0.0.tar.gz", hash = "sha256:cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510", size = 47058631, upload-time = "2026-10-16T22:18:09.718Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/3b/bb/9e30e8ed18c20800ee327a12107d5249ad8dc444867b3adfcc21654e3c71/pillow-13.0.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8bf295fe459343bc6093c8e5e0df60bfa189e0fcb775a22e2c2488fdeccc6c0d", size = 6519309, upload-time = "2026-10-16T22:15:48.14Z" },
++    { url = "https://files.pythonhosted.org/packages/e6/99/fdf65cc539e266ab93546c261bdf98411fe165c6e4e13f9dbf597097192b/pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca", size = 7144542, upload-time = "2026-10-16T22:15:50.093Z" },
+     { url = "https://files.pythonhosted.org/packages/26/9b/f38b7c4d8f599537e2d1a6d546cec9beef7536ff8f5c49a3f9c78179d8ac/pillow-13.0.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:4bd024d567eca931b668978d672dba914d4b8e2628e2c3073a2ad178de8a2620", size = 6618042, upload-time = "2026-10-16T22:15:52.054Z" },
++    { url = "https://files.pythonhosted.org/packages/a8/7c/45ee28531f89ee4582967d8a17f7a26d71ca64cd902b93c269590cd60a00/pillow-13.0.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:23edf4ec4b6f4f240e8df6e4985e9ee2ced86474632433e55fb1e2548744bf40", size = 7228137, upload-time = "2026-10-16T22:15:54.009Z" },
+     { url = "https://files.pythonhosted.org/packages/8e/ed/d504165ef79af6fafe25c76726cf30f544cc236002f7ed054f1d51adc4ff/pillow-13.0.0-pp312-pypy312_pp80-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:93ff9c9c3663ce23aaa5d0b6b6abac55359e2a0c06c7e30f3771829af816be63", size = 5464358, upload-time = "2026-10-16T22:18:02.779Z" },
++    { url = "https://files.pythonhosted.org/packages/7b/fe/a10aba5503ca13e9e009b8bd0a1a4ce5584bdce246245fd6f3a83701369c/pillow-13.0.0-pp312-pypy312_pp80-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e65dd6e75de67b2362a4fa3e16aa627595f65054dc4ec73d64680c84d592fa61", size = 6043514, upload-time = "2026-10-16T22:18:04.538Z" },
+ ]
+
+ [[package]]
+@@ -1018,6 +1066,7 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/86/73/f66c748df06e7fe24e658eddd600d19c4b40bad836c97ce2d0ad9851fb6b/protobuf-7.36.1.tar.gz", hash = "sha256:d0f6470f0ce2b84e3feaea2d4b816378b37ba4d4aa08a274305373de93e2d524", size = 512499, upload-time = "2026-08-31T22:40:04.667Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/6e/08/9f9548793c771095245c0eeaf0c84b76b16a5ef26158043d456f551344a0/protobuf-7.36.1-cp310-abi3-manylinux2014_aarch64.whl", hash = "sha256:43d3d37b1eb24c113b9b7d02008cac44e423f00b611b7781ae998d7623972969", size = 344226, upload-time = "2026-08-31T22:39:58.263Z" },
++    { url = "https://files.pythonhosted.org/packages/22/df/c799fe7a05ef16ba853a59db01f3a2c5f7d0676469589ccc4874f76a2a88/protobuf-7.36.1-cp310-abi3-manylinux2014_x86_64.whl", hash = "sha256:97198b77e369a0abd8e262b8f6c7266c55ddb796a3a12c76d7b8881188ed83aa", size = 343228, upload-time = "2026-08-31T22:40:00.179Z" },
+     { url = "https://files.pythonhosted.org/packages/39/ca/c47f91d3cab175b01fd8c4f0d80fdf8613be876cc616e66ad281a59c5ddf/protobuf-7.36.1-py3-none-any.whl", hash = "sha256:7d951e46b3f963d6c264c367c437921de9d5aedd9c3f9612b9077736b4e3ad5c", size = 179813, upload-time = "2026-08-31T22:40:03.54Z" },
+ ]
+
+@@ -1031,7 +1080,9 @@ dependencies = [
+ sdist = { url = "https://files.pythonhosted.org/packages/27/4e/ea6d43f324169f8aec0e57569443a38bab4b398d09769ca64f7b4d467de3/pyarrow-17.0.0.tar.gz", hash = "sha256:4beca9521ed2c0921c1023e68d097d0299b62c362639ea315572a58f3f50fd28", size = 1112479, upload-time = "2024-07-17T10:41:25.092Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/cb/05/3f4a16498349db79090767620d6dc23c1ec0c658a668d61d76b87706c65d/pyarrow-17.0.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:0071ce35788c6f9077ff9ecba4858108eebe2ea5a3f7cf2cf55ebc1dbc6ee24a", size = 39263026, upload-time = "2024-07-16T10:31:10.351Z" },
++    { url = "https://files.pythonhosted.org/packages/c2/0c/ea2107236740be8fa0e0d4a293a095c9f43546a2465bb7df34eee9126b09/pyarrow-17.0.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:757074882f844411fcca735e39aae74248a1531367a7c80799b4266390ae51cc", size = 39880798, upload-time = "2024-07-16T10:31:17.66Z" },
+     { url = "https://files.pythonhosted.org/packages/f6/b0/b9164a8bc495083c10c281cc65064553ec87b7537d6f742a89d5953a2a3e/pyarrow-17.0.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:9ba11c4f16976e89146781a83833df7f82077cdab7dc6232c897789343f7891a", size = 38715172, upload-time = "2024-07-16T10:31:25.965Z" },
++    { url = "https://files.pythonhosted.org/packages/f1/c4/9625418a1413005e486c006e56675334929fad864347c5ae7c1b2e7fe639/pyarrow-17.0.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:b0c6ac301093b42d34410b187bba560b17c0330f64907bfa4f7f7f2444b0cf9b", size = 39874508, upload-time = "2024-07-16T10:31:33.721Z" },
+ ]
+
+ [[package]]
+@@ -1059,8 +1110,11 @@ dependencies = [
+ sdist = { url = "https://files.pythonhosted.org/packages/af/f9/8a06bea35ef8daf588f707784c973a7046e0034c8d8cfb08828eeffb8b75/pydantic_core-2.46.5.tar.gz", hash = "sha256:10416c15b8839ecc4ef4d0885da76da6fd0f67333a0eb8aff6d93c4b8f2910fc", size = 472262, upload-time = "2026-08-28T10:01:31.677Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/09/f0/2a8ce3849e299d44e2d2c196b6082643a3235565a735cb51db7a6261f614/pydantic_core-2.46.5-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:4fdc8b93a41521988916eeaa271173fcca7fa0803d62f87675aac8dcec1c8e29", size = 1951772, upload-time = "2026-08-28T09:58:25.435Z" },
++    { url = "https://files.pythonhosted.org/packages/c0/a4/eb9409ec0736e50aa70a412f16c204ed149516846912f7e6724d4c73ee53/pydantic_core-2.46.5-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:0fc5be0abd4a407e200d844b404e33639a554e7bd0d448e7b9ae181be4789ac2", size = 2066284, upload-time = "2026-08-28T09:58:32.289Z" },
+     { url = "https://files.pythonhosted.org/packages/70/0a/644597d84ab400e50609c192120b85c9681c22d3a20461b9060a79be0a7a/pydantic_core-2.46.5-cp312-cp312-musllinux_1_1_aarch64.whl", hash = "sha256:efd62a42486f1bda5d24cb4f63d15a3c7768375fe83d36f9417b4ad7a2fb20b3", size = 2158408, upload-time = "2026-08-28T09:58:37.38Z" },
++    { url = "https://files.pythonhosted.org/packages/ce/52/39fa1f451486019524ca685020390e7ca351832fd874530ba30c8628e6dc/pydantic_core-2.46.5-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:18a09e1e1011b462f2e32774f25859ef1223d5c2b0546a633cf56654710721e0", size = 2342618, upload-time = "2026-08-28T09:58:40.89Z" },
+     { url = "https://files.pythonhosted.org/packages/b7/13/01d40f9d07ce8a779fd6e0bd8ad4fba91309500dd67b869e2e219d261a6d/pydantic_core-2.46.5-graalpy312-graalpy250_312_native-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:347ec774390c87326a2e4929d58d3f7e8763a104d5d35f4cd595a4c952366433", size = 1967479, upload-time = "2026-08-28T10:01:05.004Z" },
++    { url = "https://files.pythonhosted.org/packages/fa/04/c81d4841331c2178b6fb09ae225425e110ed72d990c9fe556c4ec03d1013/pydantic_core-2.46.5-graalpy312-graalpy250_312_native-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:8e24d8f05fa2d28513d94e877e9c75ad66175376209b3977f916e240e623193c", size = 2111034, upload-time = "2026-08-28T10:01:07.345Z" },
+ ]
+
+ [[package]]
+@@ -1094,7 +1148,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/05/8e/961c0007c59b8dd7729d542c61a4d537767a59645b82a0b521206e1e25c2/pyyaml-6.0.3.tar.gz", hash = "sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f", size = 130960, upload-time = "2025-09-25T21:33:16.546Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/ed/23/7a778b6bd0b9a8039df8b1b1d80e2e2ad78aa04171592c8a5c43a56a6af4/pyyaml-6.0.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9149cad251584d5fb4981be1ecde53a1ca46c891a79788c0df828d2f166bda28", size = 775116, upload-time = "2025-09-25T21:32:13.652Z" },
++    { url = "https://files.pythonhosted.org/packages/8b/9d/b3589d3877982d4f2329302ef98a8026e7f4443c765c46cfecc8858c6b4b/pyyaml-6.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc", size = 807870, upload-time = "2025-09-25T21:32:16.431Z" },
+     { url = "https://files.pythonhosted.org/packages/05/c0/b3be26a015601b822b97d9149ff8cb5ead58c66f981e04fedf4e762f4bd4/pyyaml-6.0.3-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:8dc52c23056b9ddd46818a57b78404882310fb473d63f17b07d5c40421e47f8e", size = 761089, upload-time = "2025-09-25T21:32:17.56Z" },
++    { url = "https://files.pythonhosted.org/packages/be/8e/98435a21d1d4b46590d5459a22d88128103f8da4c2d4cb8f14f2a96504e1/pyyaml-6.0.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:41715c910c881bc081f1e8872880d3c650acf13dfa8214bad49ed4cede7c34ea", size = 790181, upload-time = "2025-09-25T21:32:18.834Z" },
+ ]
+
+ [[package]]
+@@ -1104,7 +1160,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/fc/f2/af1da9d3ceed77bfcdce40427d49ba0be94e4fe84245e3bfef68c10e75b6/regex-2026.9.29.tar.gz", hash = "sha256:8b5fcc4771732191b2b7d1dd68d8f0353f47f8d90b6150f6dce58bf1112442cb", size = 419199, upload-time = "2026-09-29T00:49:58.298Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/c9/72/67e7a8ce17f1aea49df215564048efb49cc8c2b31a0e0fc30f36838f8516/regex-2026.9.29-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f93bc1c3486ef3747e07c9d7c1d0a147b8fbaab975f80e348aed6f71309dfaca", size = 805885, upload-time = "2026-09-29T00:46:43.373Z" },
++    { url = "https://files.pythonhosted.org/packages/26/83/d2fbd2e4e3afb1167daa825187d196f313cbaa1a4768f311fb041bb0e3d2/regex-2026.9.29-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:39ab5894d971f9ac68baa6eca5c50387db579cfcacf36ae8df3feceb1815e6d0", size = 807783, upload-time = "2026-09-29T00:46:48.894Z" },
+     { url = "https://files.pythonhosted.org/packages/1b/07/58a3c0153c7476898430f6a7cf3d9062a1d17fbea4f43399ecaf411c7b4c/regex-2026.9.29-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:87fb80cbe3557e27e7b28b995c2b2eedf689b8886f941ab93e0e288f0976518a", size = 793519, upload-time = "2026-09-29T00:46:52.396Z" },
++    { url = "https://files.pythonhosted.org/packages/cc/27/767259b20e8a842948990f5e99138d6c077248fd42f8b5468b1d9ca4b814/regex-2026.9.29-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:db5e82ba15c142425b8406690032df89e39cca4a2e8afbbb9a3d84edc2373ac3", size = 796470, upload-time = "2026-09-29T00:46:59.236Z" },
+ ]
+
+ [[package]]
+@@ -1159,7 +1217,9 @@ source = { registry = "https://pypi.org/simple" }
+ sdist = { url = "https://files.pythonhosted.org/packages/45/06/f955dbbb1859e3bd23c8ac6141af5106e7ad5fedec4a3a6e3d60f94b7001/safetensors-0.8.0.tar.gz", hash = "sha256:fabaf3e0f18a6618d9b36560682562157f77c2b71fcffc7b432be2baed9d753d", size = 325846, upload-time = "2026-06-09T07:52:25.563Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/09/7d/65a7de0af421317bb36a067241e4235fff194eed60b961ed6d3f59a3fc60/safetensors-0.8.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:7a46e5ff292c356d6991e60942ba7f79817682d3a2cef0702136448cb9c4d235", size = 502844, upload-time = "2026-06-09T07:52:07.624Z" },
++    { url = "https://files.pythonhosted.org/packages/28/50/f203ff3a3ddfe19308efc83c5a3a29ed02bf786732ec35e68bf9162f3365/safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:fd6f3f93c9a0a7cc2788ee63fb763353d4bd2e89b0751bc78fcf7dda00bea774", size = 516040, upload-time = "2026-06-09T07:52:16.29Z" },
+     { url = "https://files.pythonhosted.org/packages/2a/43/bf38443278eab4b1be1fce2931e2b012ad9cb7df52ada751d0aab8f7659a/safetensors-0.8.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:87eec7ffed2b809f05a398a8becb7d013f19f7837cd15d9748580d6cf30dbaf4", size = 678670, upload-time = "2026-06-09T07:52:20.032Z" },
++    { url = "https://files.pythonhosted.org/packages/27/43/41c1621732edd934d868a00d1b891584c892a7b62a9aab82ea5a0a5623ee/safetensors-0.8.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8e080062fcde23be189565e1c3305d16751a218ecf9412c8601e64204eb6f846", size = 722361, upload-time = "2026-06-09T07:52:23.924Z" },
+ ]
+
+ [[package]]
+@@ -1261,7 +1321,9 @@ dependencies = [
+ sdist = { url = "https://files.pythonhosted.org/packages/73/6f/f80cfef4a312e1fb34baf7d85c72d4411afde10978d4657f8cdd811d3ccc/tokenizers-0.22.2.tar.gz", hash = "sha256:473b83b915e547aa366d1eee11806deaf419e17be16310ac0a14077f1e28f917", size = 372115, upload-time = "2026-01-05T10:45:15.988Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/d6/84/7990e799f1309a8b87af6b948f31edaa12a3ed22d11b352eaf4f4b2e5753/tokenizers-0.22.2-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:2249487018adec45d6e3554c71d46eb39fa8ea67156c640f7513eb26f318cec7", size = 3290736, upload-time = "2026-01-05T10:40:32.165Z" },
++    { url = "https://files.pythonhosted.org/packages/2e/76/932be4b50ef6ccedf9d3c6639b056a967a86258c6d9200643f01269211ca/tokenizers-0.22.2-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:369cc9fc8cc10cb24143873a0d95438bb8ee257bb80c71989e3ee290e8d72c67", size = 3274982, upload-time = "2026-01-05T10:40:58.331Z" },
+     { url = "https://files.pythonhosted.org/packages/1d/28/5f9f5a4cc211b69e89420980e483831bcc29dade307955cc9dc858a40f01/tokenizers-0.22.2-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:29c30b83d8dcd061078b05ae0cb94d3c710555fbb44861139f9f83dcca3dc3e4", size = 9478245, upload-time = "2026-01-05T10:41:04.053Z" },
++    { url = "https://files.pythonhosted.org/packages/05/a1/d62dfe7376beaaf1394917e0f8e93ee5f67fea8fcf4107501db35996586b/tokenizers-0.22.2-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:38337540fbbddff8e999d59970f3c6f35a82de10053206a7562f1ea02d046fa5", size = 10033429, upload-time = "2026-01-05T10:45:14.333Z" },
+ ]
+
+ [[package]]
+@@ -1286,6 +1348,7 @@ dependencies = [
+ ]
+ wheels = [
+     { url = "https://download-r2.pytorch.org/whl/cu130/torch-2.13.0%2Bcu130-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:5ebd552c887e707c8e64927aceb8377ca2e81588c4e7494bcd23cb8ac0aca14d", upload-time = "2026-07-08T20:24:19Z" },
++    { url = "https://download-r2.pytorch.org/whl/cu130/torch-2.13.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:8db7338e6895c3d4bd89a02ff4209507d1f0cf2ffeb3b898538b5a07d1ea8c1e", upload-time = "2026-07-08T20:24:52Z" },
+ ]
+
+ [[package]]
+@@ -1323,6 +1386,7 @@ version = "3.7.1"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/94/fa/f856e24deb462d5f18bd4b5a746957862ab9b6ee5834bda60605ec348366/triton-3.7.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9497f2e696ee368862a181a90b2dcc03ca978cc4f602abd67c7d81022a6988e1", size = 184692359, upload-time = "2026-06-17T20:03:48.288Z" },
++    { url = "https://files.pythonhosted.org/packages/c4/6f/fb96d15db6f36d6eae4cafb998c2e0353bf59d7c4ea1662d7497f269134a/triton-3.7.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7e40869937a68206ec70d7f25bb7ec6433cb083f9135e1f36dbd318dc449a728", size = 197719725, upload-time = "2026-06-17T19:53:20.419Z" },
+ ]
+
+ [[package]]
+@@ -1401,9 +1465,11 @@ dependencies = [
+     { name = "pydantic" },
+     { name = "torch" },
+     { name = "transformers" },
++    { name = "triton", marker = "platform_machine == 'x86_64'" },
+     { name = "typing-extensions" },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/03/0f/29f521535729be740779c2c98b630ef6607cf28be9b669895dd2b821ff63/xgrammar-0.2.8.tar.gz", hash = "sha256:8305646fd2b319d6c3003f51a1665e54cbbe9cba1fb636bc41d0b46434ccbb80", size = 2689558, upload-time = "2026-09-24T18:35:21.261Z" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/b1/74/cdb56cc5afde708c6c39ed3d80680d7af6d12398bbb2681268bd5ac67eb7/xgrammar-0.2.8-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:97732b6e5f11f21fd98a6cd9525241fc5f9d92f415329200a9adf8fc7453d8ec", size = 1157369, upload-time = "2026-09-24T18:34:36.456Z" },
++    { url = "https://files.pythonhosted.org/packages/2c/2e/bab212484b84c296974168021693278f8d73d87ebccc4a6cc04e5ae2a061/xgrammar-0.2.8-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4045b096735bb2523e0d874039a55994c1b390620d547c4a0d4f43b9a106177b", size = 1311291, upload-time = "2026-09-24T18:34:38.217Z" },
+ ]
