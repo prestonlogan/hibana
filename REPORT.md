@@ -1,5 +1,7 @@
 # Hibana rebase and RTX PRO 6000 port
 
+The upstream refresh is pinned to `0c4417e`. The earlier report's `739ee71` base was stale. [Upstream refresh and Spark commands](#follow-up-upstream-main-refresh)
+
 ## Part A. Upstream drafts
 
 Git and GitHub both reported upstream `main` at `739ee71003863c0bb927e60b49ac0497a46136a9`, the original base of all four branches. Each rebase was a no-op. No conflicts arose, no equivalent code was dropped, and each rebased diff matched its original diff byte for byte. The four drafts target `sharar-project/hibana:main` from their `prestonlogan:perf/*-rebased` branches.
@@ -238,3 +240,7 @@ The regenerated patch 0029 has SHA-256 `e941f5ecf2dd63e5c3e4c101b786b5eedf948d21
 | [`release/v15-patches`](https://github.com/prestonlogan/hibana/tree/release/v15-patches) | `0139c13` | 1,289 | 0 | 19 |
 
 Both suites ran with `bash tools/check.sh cpu -rs` and had zero xfails. Logs and the patch comparison receipt are in `/tmp/hibana-rc-env-parity` in Codex Cloud.
+
+## Follow-up. Upstream main refresh
+
+The earlier report used the local `upstream/main` tracking ref. Its reflog shows that `git fetch upstream` had stored `739ee71` at 11:54 a.m. Eastern. The `0c4417e` integration commit was created at 12:55 p.m. Eastern. The 2:00 p.m. report still repeated the old tracking ref as current. I found no retained wire trace from the later check that would distinguish a stale fetch response from reuse of the local ref. The configured URL and fetch refspec both point to the real upstream, with no URL rewrite. On the refresh, the public Git advertisement and GitHub's branch and ref endpoints agreed on `0c4417e09d23b04eeeb49e51d7bd64c12dae308f`, 73 commits past `739ee71`. An explicit fetch of `refs/heads/main` fast-forwarded the local tracking ref to the advertised commit. The pull-request API initially still reported `739ee71` as the base SHA, so I verified the merge base from Git objects.
