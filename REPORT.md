@@ -222,4 +222,4 @@ The Spark history script walks every distinct runtime snapshot and separates the
 
 Fetched upstream main stayed at `739ee71`, the base of all four existing rebased branches. No second rebase was needed. The audit covers 28 recipe patches against upstream main and the five draft heads. Smooth streaming and CuTe int8-window prefill were the two model-generic candidates. They were pushed to the fork with offline PR bodies. [Patch audit](notes/upstream-drafts/AUDIT.md)
 
-The upstream GB10 kit compares each candidate with a fresh, unpatched main process and records greedy output, steady decode, first long prefill and mixed-load gaps where relevant. The browser, GPU runs, image builds and public TC-87 diagnosis were outside the CPU verification. [Fork index and run order](notes/INDEX.md)
+The upstream GB10 kit compares each candidate with a fresh, unpatched main process and records greedy output, steady decode, first long prefill and mixed-load gaps where relevant. Image builds, GPU comparisons and the public TC-87 diagnosis remain pending. [Fork index and run order](notes/INDEX.md)
