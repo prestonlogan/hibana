@@ -60,7 +60,10 @@ eval = [
 
 [tool.uv]
 default-groups = ["gb10"]
-environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]  # DGX Spark
+environments = [
+  "sys_platform == 'linux' and platform_machine == 'aarch64'",  # DGX Spark
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",  # discrete GPU
+]
 python-preference = "only-managed"  # a uv-managed Python carries the C headers the first-use kernel builds need
 # The tested GB10 versions (constraints/common.txt and gb10-cu130.txt; keep them in step).
 constraint-dependencies = [
