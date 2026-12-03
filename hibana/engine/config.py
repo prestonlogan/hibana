@@ -262,6 +262,7 @@ class EngineConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> EngineConfig:
         e = os.environ if env is None else env
         budget = _budget(e)  # (per request, cap)
+        fence_ids = e.get("HIBANA_CODE_FENCE_IDS", "71093,52451")
         return cls(
             profile=_str(e, "HIBANA_PROFILE", "fast"),
             target=_str(e, "HIBANA_TARGET"),
@@ -354,7 +355,7 @@ class EngineConfig:
             think_eos_id=int(e.get("HIBANA_THINK_EOS_ID", "248046")),
             tool_open_id=int(e.get("HIBANA_TOOL_OPEN_ID", "248058")),
             tool_close_id=int(e.get("HIBANA_TOOL_CLOSE_ID", "248059")),
-            code_fence_ids=tuple(int(x) for x in e.get("HIBANA_CODE_FENCE_IDS", "71093,52451").split(",") if x.strip()),
+            code_fence_ids=tuple(dict.fromkeys(int(x) for x in fence_ids.split(",") if x.strip())),
             think_budget_frac=float(e.get("HIBANA_THINK_BUDGET_FRAC", "0.75")),
             think_max_tokens=int(e.get("HIBANA_THINK_MAX_TOKENS", "24576")),
             think_budget_grace=int(e.get("HIBANA_THINK_BUDGET_GRACE", "48")),
