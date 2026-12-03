@@ -75,7 +75,24 @@ class _PhaseWindow:
                 return p
         return 0
 
-    def push_and_check(self, tokens: list[int], mode: str) -> str | None:
+    def _restates_prompt(self, prompt: list[int] | None, span_length: int) -> bool:
+        # Require the intervening tokens too. A gram alone also occurs in many
+        # real loops that happen to start by quoting the task.
+        if not prompt or span_length > min(len(prompt), len(self.buf)):
+            return False
+        span = self.buf[-span_length:]
+        start, end = 0, len(prompt) - span_length + 1
+        while start < end:
+            try:
+                at = prompt.index(span[0], start, end)
+            except ValueError:
+                return False
+            if prompt[at:at + span_length] == span:
+                return True
+            start = at + 1
+        return False
+
+    def push_and_check(self, tokens: list[int], mode: str, prompt: list[int] | None = None) -> str | None:
         if not tokens:
             return None
         if mode == "code":
@@ -115,8 +132,11 @@ class _PhaseWindow:
                     if triggered is None:
                         if cnt >= long_hard_k:
                             triggered = f"long_n{long_n}_k{cnt}"
-                        elif cnt >= long_k and self._novelty_ratio() < long_nov_max:
-                            triggered = f"long_lownov_n{long_n}_k{cnt}"
+                        elif cnt >= long_k and (not is_think or self.pos >= cfg.tg_long_think_min_tokens):
+                            if self._novelty_ratio() < long_nov_max and (
+                                not is_think or not self._restates_prompt(prompt, t - dq[0] + long_n)
+                            ):
+                                triggered = f"long_lownov_n{long_n}_k{cnt}"
 
             if blen >= cfg.tg_short_n:
                 gram = tuple(self.buf[-cfg.tg_short_n:])
@@ -416,7 +436,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
                 budget_hit = True
 
         # 3. Multi-scale repetition check inside <think>
-        rep_reason = st.win.push_and_check(emitted, mode="think")
+        rep_reason = st.win.push_and_check(emitted, mode="think", prompt=getattr(r, "prompt_ids", None))
 
         if budget_hit or rep_reason is not None:
             out = list(emitted)
