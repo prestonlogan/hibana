@@ -1,6 +1,9 @@
 """The serving profile admits the target's native context, and pool planning
 guarantees one full-context request without reserving it for every slot."""
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from hibana.engine.profile import MAX_CONTEXT, ServingProfile
 from hibana.cache import ledger as ledger_mod
@@ -127,3 +130,64 @@ def test_the_guaranteed_slots_cover_each_request_and_its_prompt_end_snapshot(mon
     assert plan(monkeypatch, 32768, available_gib=(LEFT + must * cost + 64) / GIB).state_slots == 9
     with pytest.raises(MemoryError):
         plan(monkeypatch, 32768, available_gib=(LEFT + (must - 2 * state) * cost) / GIB)
+
+
+@pytest.mark.parametrize("free, max_running, context, future, tokens, slots", [
+    (90, 4, 32768, 0, 1858901, 166),
+    (90, 4, 262144, 6, 1763815, 146),
+    (60, 16, 32768, 2, 1071461, 119),
+])
+def test_gb10_plan_matches_recorded_counts(monkeypatch, free, max_running, context, future, tokens, slots):
+    props = SimpleNamespace(name="NVIDIA GB10", major=12, minor=1, total_memory=128 * GIB)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: pytest.fail("GB10 uses MemAvailable"))
+    monkeypatch.setattr(ledger_mod, "Path", lambda path: SimpleNamespace(read_text=lambda: f"MemAvailable: {free * 2**20} kB\n"))
+    book = Ledger(floor_bytes=6 * GIB, device=torch.device("cuda:0"))
+    assert book.plan(max_running=max_running, context_len=context, future_bytes=future * GIB) == ledger_mod.Plan(tokens, slots, future * GIB)
+
+
+def test_discrete_pool_does_not_spend_or_discount_host_memory(monkeypatch):
+    from hibana.target import FLASHNEXT
+
+    props = SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell", major=12, minor=0, total_memory=int(95.6 * GIB))
+    free = int(33.4 * GIB)
+    host_free = 2 * GIB
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, props.total_memory))
+    monkeypatch.setattr(ledger_mod, "Path", lambda path: SimpleNamespace(read_text=lambda: f"MemAvailable: {host_free // 1024} kB\n"))
+    future = 4 * GIB
+    book = Ledger(floor_bytes=6 * GIB, target=FLASHNEXT, device=torch.device("cuda:0"))
+    planned = book.plan(context_len=131072, future_bytes=future)
+    used = planned.kv_tokens * FLASHNEXT.kv_bytes_per_token + planned.state_slots * FLASHNEXT.state_bytes_per_slot
+    assert planned.kv_tokens >= 131072 and planned.after_pools_bytes == future
+    assert 0 <= free - GIB - GIB // 4 - future - used < FLASHNEXT.kv_bytes_per_token
+    assert book.above_floor()
+    book.check_pool_headroom(used + future)
+    with pytest.raises(MemoryError, match="SSD host staging.*host floor"):
+        ledger_mod.check_host_headroom(GIB, "SSD host staging", floor=book.floor_bytes)
+    host_free = 64 * GIB
+    book.floor_bytes = 12 * GIB
+    assert book.plan(context_len=131072, future_bytes=future) == planned
+    free = 8 * GIB
+    with pytest.raises(MemoryError, match="free device memory.*HIBANA_MAX_BATCH"):
+        book.plan(context_len=131072, future_bytes=future)
+    with pytest.raises(MemoryError, match="free device memory.*device reserve"):
+        book.check_pool_headroom(used + future)
+    free = GIB - 1
+    assert not book.above_floor()
+
+
+def test_discrete_weights_check_host_staging_and_device_peak_separately(monkeypatch):
+    props = SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell", major=12, minor=0, total_memory=int(95.6 * GIB))
+    host = 8 * GIB
+    free = 60 * GIB
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, props.total_memory))
+    monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: host)
+    device = torch.device("cuda:0")
+    ledger_mod.check_load_headroom(54 * GIB, device=device)
+    with pytest.raises(MemoryError, match="model weights.*free device memory"):
+        ledger_mod.check_load_headroom(60 * GIB, device=device)
+    host = GIB
+    with pytest.raises(MemoryError, match="host weight staging.*host floor"):
+        ledger_mod.check_load_headroom(54 * GIB, device=device)

@@ -8,12 +8,14 @@ from functools import lru_cache
 
 import torch
 
+from hibana.kernels._compat import supports_sm12x
+
 from hibana.engine.config import current
 
 
 @lru_cache(maxsize=None)
 def _sm12x(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index) in ((12, 0), (12, 1))
+    return supports_sm12x(device_index)
 
 
 def backend(q, k, v, state) -> str:

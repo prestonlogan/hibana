@@ -15,6 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hibana.kernels._compat import supports_sm12x
+
 
 @triton.jit
 def _sigmoid(x):
@@ -141,7 +143,7 @@ INJECT_SPLITS = ((16, 40, 256), (32, 23, 448))
 
 def inject_splits(rows: int, k: int, device: torch.device):
     """(splits, length) of cuBLAS's split-K inject GEMM for `rows` x `k`, or None (cuBLAS keeps it)."""
-    if k != INJECT_K or rows < 2 or device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 1):
+    if k != INJECT_K or rows < 2 or device.type != "cuda" or not supports_sm12x(device):
         return None
     for top, splits, length in INJECT_SPLITS:
         if rows <= top:

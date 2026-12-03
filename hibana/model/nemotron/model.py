@@ -134,7 +134,7 @@ class Nemotron:
         expert_blocks = w3_expert_blocks(calibrated, target.layer_types_of(cfg))
         vision = current().vision
         check_load_headroom(target.weight_load_peak_bytes - (w3_expert_saving(target, len(expert_blocks)) if expert_blocks else 0)
-                            + (VISION_BYTES if vision else 0))
+                            + (VISION_BYTES if vision else 0), device=self.device)
         self.target = target
         self.eos = cfg["llm_config"]["eos_token_id"]
         started = time.perf_counter()

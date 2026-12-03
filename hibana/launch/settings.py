@@ -130,7 +130,7 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # the faster route kernels and the 16-expert floor: fast -6.5% at one request (NVFP4 experts -5%), throughput
         # -2 to +9%; NVFP4 experts on one Spark unmeasured.
         p.update(HIBANA_MOE_KEEP="4", HIBANA_MOE_BUDGET="12:64")
-        # the optimized QSA prefill kernels where eligible (SM121, one or two Sparks, through 32K): RULER v2 32K 94.1
+        # the optimized QSA prefill kernels where eligible (SM120/SM121, through 32K): RULER v2 32K 94.1
         # against 94.0 (120 items, 2 better / 2 worse), prefill 3-4% faster at 8K and 32K
         p["HIBANA_QSA_PREFILL_BACKEND"] = "auto"
     if flashnext:
