@@ -212,6 +212,7 @@ class EngineConfig:
     think_soft_firm_frac: float = 0.68  # HIBANA_THINK_SOFT_FIRM_FRAC
     tg_long_n: int = 24  # HIBANA_TG_LONG_N
     tg_long_win: int = 4096  # HIBANA_TG_LONG_WIN
+    tg_long_think_min_tokens: int = 512  # HIBANA_TG_LONG_THINK_MIN_TOKENS: floor for the long low-novelty check
     tg_long_think_k: int = 4  # HIBANA_TG_LONG_THINK_K
     tg_long_think_hard_k: int = 6  # HIBANA_TG_LONG_THINK_HARD_K
     tg_long_think_nov_max: float = 0.58  # HIBANA_TG_LONG_THINK_NOV_MAX
@@ -364,6 +365,7 @@ class EngineConfig:
             think_soft_firm_frac=float(e.get("HIBANA_THINK_SOFT_FIRM_FRAC", "0.68") or "0.68"),
             tg_long_n=int(e.get("HIBANA_TG_LONG_N", "24")),
             tg_long_win=int(e.get("HIBANA_TG_LONG_WIN", "4096")),
+            tg_long_think_min_tokens=int(e.get("HIBANA_TG_LONG_THINK_MIN_TOKENS", "512")),
             tg_long_think_k=int(e.get("HIBANA_TG_LONG_THINK_K", "4")),
             tg_long_think_hard_k=int(e.get("HIBANA_TG_LONG_THINK_HARD_K", "6")),
             tg_long_think_nov_max=float(e.get("HIBANA_TG_LONG_THINK_NOV_MAX", "0.58")),

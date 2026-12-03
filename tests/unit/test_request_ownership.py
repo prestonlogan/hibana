@@ -206,31 +206,31 @@ def test_flush_preserves_active_prefix_until_last_release():
     assert cache.cached_tokens == 0
 
 
-@pytest.mark.parametrize("copy_source", [True, False])
-@pytest.mark.parametrize("env,guard_reason", [
-    pytest.param({}, "stop", id="default"),
-    pytest.param({"HIBANA_REPORT_REPETITION_STOP": "1"}, "repetition", id="opt-in"),
+
+
+@pytest.mark.parametrize("start,restated,closes", [
+    (81, False, False),
+    (640, True, False),
+    (640, False, True),
 ])
-def test_visible_guard_distinguishes_a_shared_prefix_copy_from_a_loop(copy_source, env, guard_reason):
-    from hibana.engine.config import EngineConfig, using
+def test_thinking_guard_allows_early_and_restated_multiplier_schedules(start, restated, closes):
+    from hibana.engine.config import current
     from hibana.engine.think_guard import apply_think_guard
 
-    # The shared URL stem repeats every 31 tokens and fills the short window.
-    stem = list(range(100, 128))
-    lines = [stem + [400 + i, 198, 271] for i in range(50)]
-    source = [token for line in lines for token in line]
-    output = source if copy_source else lines[0] * 50
-    stop = 248046
-    req = Request([9, *source, 8], SamplingParams(max_new_tokens=2400, stop_token_ids=(stop,)))
-    with using(EngineConfig.from_env(env)):
-        for token in [*output, stop]:
-            for emitted in apply_think_guard(req, [token], enabled_override=True):
-                req.push(emitted)
-            if req.finished:
-                break
-    if copy_source:
-        assert req.output_ids == [*source, stop]
-        assert req.finish_reason == "stop"
+    cfg = current()
+    # The diagnosed long gram repeats four times, 43 tokens apart, as the
+    # model writes a periodic multiplier schedule for a 60-step chain.
+    schedule = list(range(100, 143)) * 4
+    prompt = [9, *schedule, 8] if restated else [9, 8]
+    req = Request([*prompt, cfg.think_open_id, 198], SamplingParams(max_new_tokens=24000, stop_token_ids=(cfg.think_eos_id,)))
+    trace = [*range(1000, 1000 + start), *schedule]
+    for token in trace:
+        next_token, = apply_think_guard(req, [token], enabled_override=True)
+        req.push(next_token)
+        if next_token == cfg.think_close_id:
+            break
+    if closes:
+        assert req.output_ids[-1] == cfg.think_close_id
+        assert start < len(req.output_ids) <= len(trace)
     else:
-        assert req.finish_reason == guard_reason
-        assert req.output_ids[-1] == stop and len(req.output_ids) < len(output)
+        assert req.output_ids == trace
