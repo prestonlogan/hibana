@@ -4,11 +4,14 @@ from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import parse_tool_calls
 
 
-def test_reasoning_split_streaming_with_split_tag():
+def test_reasoning_split_streaming_with_quoted_and_real_close_tags():
     p = ReasoningParser(in_reasoning=True)
-    out = [p.feed(x) for x in ["I think", " so.</thi", "nk>\n\nThe answer", " is 4"]]
-    assert p.reasoning == "I think so." and p.content == "\n\nThe answer is 4"
-    assert out[0] == ("I think", "") and out[3] == ("", " is 4")
+    assert p.feed("I can quote </thi") == ("I can quote </thi", "")
+    assert p.feed("nk> in reasoning.") == ("nk> in reasoning.", "")
+    assert p.in_reasoning
+    assert p.feed("\n</think>\n\nThe answer", (1,)) == ("\n", "\n\nThe answer")
+    assert p.feed(" is 4") == ("", " is 4")
+    assert p.reasoning == "I can quote </think> in reasoning.\n" and p.content == "\n\nThe answer is 4"
 
 
 def test_reasoning_disabled_is_plain_content():
@@ -19,7 +22,7 @@ def test_reasoning_disabled_is_plain_content():
 
 def test_reasoning_explicit_start_tag():
     p = ReasoningParser(in_reasoning=False)
-    p.feed("<think>hmm</think>ok")
+    p.feed("<think>hmm</think>ok", (len("<think>hmm"),))
     assert p.reasoning == "hmm" and p.content == "ok"
 
 
@@ -41,8 +44,19 @@ def test_no_tool_call_passthrough():
 CALL = "<tool_call>\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
 
 
-def feed_all(p, text, size):
-    out = [p.feed(text[i:i + size]) for i in range(0, len(text), size)] + [p.finish()]
+def feed_all(p, text, size, close=None):
+    # The detokenizer never splits a real close token across deltas.
+    end = 0
+    out = []
+    while end < len(text):
+        start = end
+        end = start + size
+        if close is not None and start <= close < end:
+            end = max(end, close + len("</think>"))
+            out.append(p.feed(text[start:end], (close - start,)))
+        else:
+            out.append(p.feed(text[start:end]))
+    out.append(p.finish())
     return "".join(r for r, _ in out), "".join(c for _, c in out)
 
 
@@ -57,8 +71,8 @@ def test_tool_call_in_unclosed_reasoning_is_content(size):
 @pytest.mark.parametrize("size", [1, 3, 1000])
 def test_tool_call_drafted_in_closed_reasoning_stays_reasoning(size):
     p = ReasoningParser(in_reasoning=True, tools=True)
-    text = "Maybe " + CALL + " no.</think>\n\nDone."
-    assert feed_all(p, text, size) == ("Maybe " + CALL + " no.", "\n\nDone.")
+    draft = "Maybe " + CALL + " no."
+    assert feed_all(p, draft + "</think>\n\nDone.", size, close=len(draft)) == (draft, "\n\nDone.")
 
 
 @pytest.mark.parametrize("tools,text", [
