@@ -98,3 +98,52 @@ All 37 locked GPU-related packages checked have a Linux x86_64-compatible wheel 
 - `bash tools/check.sh cpu -rs --tb=short` on the port had **1,172 passed, 50 failed, 19 skipped**. The recipe base with only the two CPU compatibility fixes had **1,150 passed, 50 failed, 19 skipped** and the exact same failed test IDs. The 22 added CPU cases all passed. The exact recipe base imports FlashInfer during CPU test collection. After that import was deferred, CPU speculative decode also needed to bypass CUDA-pinned allocation for CPU tensors. The remaining inherited failures are in `test_chat_controls.py` (8), `test_completion_reporting.py` (6), `test_engine_config.py` (1), `test_executor_warmup.py` (10), `test_iq2_moe.py` (1), `test_messages_api.py` (17), `test_parsers.py` (5), `test_refusal_guard.py` (1), `test_w3_pack.py` (1).
 - The same one CUDA unit case and 18 checkpoint cases were skipped. The GPU suite was excluded. GPU startup, output parity, and speed remain unverified on both devices.
 - GB10 validation should compare the recipe base and port for matching outputs, pool sizes, SSD behavior, and decode speed. On RTX PRO 6000, verify startup, first-use allocator headroom, pool fit, admission under device pressure, pinned SSD backup and restore, and each widened path against its fallback. There are no GPU measurements yet for the 90 GiB minimum or 1 GiB reserve.
+
+## Follow-up. Port hardening, GPU kit and RC triage
+
+### Part 1. Port hardening
+
+The hardened port tip is `9be1d00f319b4639df4a81913cc134ed3946de5b`. The comment-only change to `hibana/launch/settings.py` was reverted. The port draft now explains the scope of the other 12 files and why their GB10 paths retain the recipe behavior. The two CPU accommodations stay in the isolated `a12d93a` commit. [Fork draft #1](https://github.com/prestonlogan/hibana/pull/1)
+
+`HIBANA_FORCE_FALLBACK` accepts a comma-separated list or `all`. The nine names are `mlp_fusion`, `mamba2`, `flashnext_fused`, `qsa/compression`, `qsa/query_prep`, `qsa/topk_pages`, `qsa/score_exact`, `qsa/selection`, and `flashnext/indexer`. Its empty default retains the existing dispatch. Set the switch before server startup so the selected routes are reflected in captured graphs. The optimized QSA prefill adapter can switch query preparation, compression, and top-k independently.
+
+The exact recipe base and the hardened port produced identical CPU probe records for the following unified-memory inputs. Each also made the same three admission decisions around the host floor and request-capacity check. The selected paths for fused MLP, Flash-Next inject GEMM, exact QSA scoring, and optimized indexer prefill matched on the simulated GB10.
+
+| Target | Available host GiB | Batch | Context | Later allocations, GiB | KV pages | State slots |
+|---|---:|---:|---:|---:|---:|---:|
+| 27B | 90 | 4 | 32,768 | 0 | 1,858,901 | 166 |
+| 27B | 90 | 4 | 262,144 | 6 | 1,763,815 | 146 |
+| Flash-Next | 41 | 4 | 131,072 | 4 | 784,994 | 96 |
+| Flash-Next | 58 | 16 | 262,144 | 5 | 1,628,927 | 158 |
+
+The port added nine passing CPU tests for recipe parity, fallback parsing, and dispatch overrides. The focused run had 90 passes and one deselected known recipe setting-audit failure. The complete suite had **1,181 passed, 50 failed, and 19 skipped**. All 50 failed test IDs matched the prior port and recipe comparator. Compilation, link checks, and diff checks passed. GPU behavior remains unverified.
+
+### Part 2. GPU kit
+
+The test kit is under `tools/port/` on `port/sm120-testkit`, targeting `port/sm120-discrete` inside the fork. [Fork draft #2](https://github.com/prestonlogan/hibana/pull/2)
+
+| Deliverable | Local result |
+|---|---|
+| `export_patch.sh` | Dry run passed. The real CPU export also reconstructed the exact 28-patch recipe base and verified that the generated 0029 applies cleanly. |
+| `Dockerfile.x86` | Static check matched the recipe CUDA image digest, uv version, Hibana pin, and patch order. Patch 0029 precedes the x86_64 lock sync. The RTX build dry run printed the build command. |
+| `gb10_ab.sh` | Dry run passed for sequential RC and port server runs, four greedy fixtures, startup pool capture, five 512-token decode runs per arm, and comparison against the 2% limit. |
+| `rtx_bringup.sh` | Build and pull dry runs passed. The plan includes the device check, model download, recipe smoke, startup memory capture, nine native/fallback comparisons, and ten 512-token runs per temperature. |
+| `gate_probes.py` | Dry run passed and listed all nine CUDA-event probes. The probe plan includes synthetic 27B MLP and Nemotron Mamba-2 inputs so Flash-Next serving alone cannot mask a missed gate. |
+| `idle_watch.sh` | Dry runs passed for the default and custom stop commands. The test did not invoke either command. |
+| `README.md` | Records the run order, pass/fail criteria, output files, and estimated GPU minutes. |
+
+Each shell entrypoint passed `bash -n` and both Python files passed `python -m py_compile`. The RTX GPU probes compare both modes in one process. The serving checks start a fresh test container for each setting on the same host, reusing compiler caches. No GPU commands, container build, checkpoint download, machine shutdown, or GPU benchmark ran in this session.
+
+### Part 3. RC CPU failures
+
+The targeted suite traced all 50 existing cases across all 29 recipe prefixes. The first failures appeared at the five patches below. Three cases first broken by 0006 report a secondary missing-field error at the full RC because of 0010. [Per-test failure report](RC-CPU-FAILURES.md)
+
+| First patch | Cause | Tests | Verdict |
+|---|---|---:|---|
+| 0002 | Vision bypasses EngineConfig for a setting read | 1 | Real bug |
+| 0004 | Warm-up fixture lacks the real executor's context field | 10 | Tests out of date after an intended change |
+| 0006 | Parser and API fixtures lack real close-token metadata | 12 | Tests out of date after an intended change |
+| 0009 | JIT mocks accept only keyword arguments | 2 | Tests out of date after an intended change |
+| 0010 | Streaming request mocks lack the real request's finish reason | 25 | Tests out of date after an intended change |
+
+The total is one real bug, 49 stale tests, and zero CPU-environment-only failures among the 50. Two CPU-only blockers outside that count required the prior scratch compatibility shims to reach the 50 cases. No fixes to those 50 were made.
