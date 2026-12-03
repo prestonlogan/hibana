@@ -36,3 +36,7 @@ The comparison used the upstream tree and all five draft heads. Each patch was c
 | 0028 empty QSA partials | in a branch | The QSA split draft already masks empty split loads and isolates and tests its scratch state. |
 
 The five existing draft head commits are `5995738` (extension locks), `fd902c4` (QSA split), `b03dc15` (W3 geometry), `d2d81d1` (CUDA HyperConnection) and `d690ced` (guided MTP). The excluded sampling defaults, logging, Parseval, repetition guard, thinking-close fix and distilled head received no new upstream candidates. The two new candidates have offline PR descriptions alongside this audit.
+
+## Refresh on upstream main
+
+The inventory above describes the earlier comparison. The five draft heads and the new `-r2` candidates were checked against `0c4417e09d23b04eeeb49e51d7bd64c12dae308f`. The new commits use the requested author and attribution. Prepared bodies for the five existing PRs are available in this folder. Older commits with nonconforming title capitalization or model-qualified Codex trailers were preserved. [Conflict resolutions and branch checks](../../REPORT.md#follow-up-upstream-main-refresh)

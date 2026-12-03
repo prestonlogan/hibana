@@ -12,6 +12,24 @@ The shorthand in the table refers to these scripts.
 | Spark history | [`tc87_bisect.sh`](https://github.com/prestonlogan/hibana/blob/tools/tc87-bisect/tools/port/TC87-CHANGES.md) |
 | Upstream comparisons | [`upstream_gb10.sh`](https://github.com/prestonlogan/hibana/blob/tools/upstream-gb10/tools/port/UPSTREAM-GB10.md) |
 
+## Current upstream drafts
+
+All rows use upstream main `0c4417e09d23b04eeeb49e51d7bd64c12dae308f`. Fetch `upstream main` and the fork
+branches in `$HIBANA`. Set `RUNNER="$TOOLS/tools/port/upstream_gb10.sh"` using the
+`tools/upstream-gb10` worktree and point `$HF_CACHE`, `$DATA_DIR` and
+`$OUT` at the Spark's model cache, Hibana data and output parent. The exact
+invocations are below. [Runner usage](https://github.com/prestonlogan/hibana/blob/tools/upstream-gb10/tools/port/UPSTREAM-GB10.md)
+
+| Draft | Fork branch at checked tip | CPU passed / skipped | Mergeability | Spark command |
+|---|---|---:|---|---|
+| [#27](https://github.com/sharar-project/hibana/pull/27) and [body](upstream-drafts/stale-lock.md) | `fix/stale-extension-lock` at `837a70d` | 1,345 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/stale-lock" --arm stale-lock` |
+| [#28](https://github.com/sharar-project/hibana/pull/28) and [body](upstream-drafts/qsa-split.md) | `perf/qsa-splitk-decode-rebased` at `db137eb` | 1,343 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/qsa-split" --arm qsa-split` |
+| [#29](https://github.com/sharar-project/hibana/pull/29) and [body](upstream-drafts/w3-decode.md) | `perf/w3-gated-decode-geometry-rebased` at `c59bd17` | 1,343 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/w3-decode" --arm w3-decode` |
+| [#30](https://github.com/sharar-project/hibana/pull/30) and [body](upstream-drafts/hyper-mix.md) | `perf/hyper-mix-cuda-rebased` at `fc5e3a6` | 1,343 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/hyper-mix" --arm hyper-mix` |
+| [#31](https://github.com/sharar-project/hibana/pull/31) and [body](upstream-drafts/mtp-qsa.md) | `perf/mtp-qsa-guided-draft-rebased` at `f49b33e` | 1,344 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/mtp-qsa" --arm mtp-qsa` |
+| [smooth-streaming](upstream-drafts/smooth-streaming.md) | `upstream/smooth-streaming-r2` at `e78aecd` | 1,345 / 19 | Clean against pinned main | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/smooth-streaming" --arm smooth-streaming` |
+| [cute-int8-prefill](upstream-drafts/cute-int8-prefill.md) | `upstream/cute-int8-prefill-r2` at `66ac671` | 1,344 / 19 | Clean against pinned main | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/cute-int8" --arm cute-int8` |
+
 ## All fork branches
 
 | Branch | PR or description | GPU run and script |
@@ -32,7 +50,7 @@ The shorthand in the table refers to these scripts.
 | `perf/hyper-mix-cuda` | Alias of the existing #30 head | Upstream comparisons `hyper-mix`. |
 | `perf/hyper-mix-cuda-rebased` | [Existing upstream #30](https://github.com/sharar-project/hibana/pull/30) | Opt-in comparisons through 16 rows, plus arithmetic and SSD identity checks. |
 | `perf/mtp-qsa-guided-draft` | Alias of the existing #31 head | Upstream comparisons `mtp-qsa`. |
-| `perf/mtp-qsa-guided-draft-rebased` | [Existing upstream #31](https://github.com/sharar-project/hibana/pull/31) | Upstream comparisons `mtp-qsa` at 100K context. |
+| `perf/mtp-qsa-guided-draft-rebased` | [Existing upstream #31](https://github.com/sharar-project/hibana/pull/31) | Upstream comparisons `mtp-qsa`, including the 128K quality sample. |
 | `port/sm120-discrete` | [Fork #1](https://github.com/prestonlogan/hibana/pull/1) | GB10 A/B first, then RTX bring-up, fallback parity and allocator fit. |
 | `port/sm120-testkit` | [Fork #2](https://github.com/prestonlogan/hibana/pull/2) | Runs the GB10 A/B and rental bring-up against the original port. |
 | `port/v15-fixes-gb10` | [Fork #8](https://github.com/prestonlogan/hibana/pull/8) | Runs seven release-case comparison arms against RC. |
@@ -40,8 +58,8 @@ The shorthand in the table refers to these scripts.
 | `port/sm120-on-v15` | [Fork #9](https://github.com/prestonlogan/hibana/pull/9) | GB10 A/B against the fixed release, then RTX startup and untuned rental control. |
 | `port/sm120-v15-retune` | [Fork #10](https://github.com/prestonlogan/hibana/pull/10) | RTX sweep against the untuned fixed port. |
 | `tools/tc87-bisect` | [Fork #11](https://github.com/prestonlogan/hibana/pull/11) | Spark history with the reporter's dev5 executable. |
-| `upstream/smooth-streaming` | [Offline draft body](upstream-drafts/smooth-streaming.md) | Upstream comparisons `smooth-streaming`, including the longest mixed-load emission gap. |
-| `upstream/cute-int8-prefill` | [Offline draft body](upstream-drafts/cute-int8-prefill.md) | Upstream comparisons `cute-int8`, plus model parity for the opt-in route. |
+| `upstream/smooth-streaming-r2` | [Offline draft body](upstream-drafts/smooth-streaming.md) | Upstream comparisons `smooth-streaming`, including the longest mixed-load emission gap. |
+| `upstream/cute-int8-prefill-r2` | [Offline draft body](upstream-drafts/cute-int8-prefill.md) | Upstream comparisons `cute-int8`, plus model parity for the opt-in route. |
 | `tools/upstream-gb10` | Seven paired [GPU comparisons](https://github.com/prestonlogan/hibana/blob/tools/upstream-gb10/tools/port/UPSTREAM-GB10.md) | All upstream cases in the shared harness. |
 | `rebase-report` | [Report](../REPORT.md), this index and offline drafts | Documentation. |
 

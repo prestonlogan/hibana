@@ -20,4 +20,4 @@ Run the GB10 suite and compare W3 numerics at the eligible row counts, including
 
 ## AI assistance
 
-Codex assisted with the update and CPU verification. A human must review the change and complete GB10 verification before marking it ready.
+Claude Code assisted with the original change. Codex assisted with the update and CPU verification. A human must review the change and complete GB10 verification before marking it ready.

@@ -244,3 +244,39 @@ Both suites ran with `bash tools/check.sh cpu -rs` and had zero xfails. Logs and
 ## Follow-up. Upstream main refresh
 
 The earlier report used the local `upstream/main` tracking ref. Its reflog shows that `git fetch upstream` had stored `739ee71` at 11:54 a.m. Eastern. The `0c4417e` integration commit was created at 12:55 p.m. Eastern. The 2:00 p.m. report still repeated the old tracking ref as current. I found no retained wire trace from the later check that would distinguish a stale fetch response from reuse of the local ref. The configured URL and fetch refspec both point to the real upstream, with no URL rewrite. On the refresh, the public Git advertisement and GitHub's branch and ref endpoints agreed on `0c4417e09d23b04eeeb49e51d7bd64c12dae308f`, 73 commits past `739ee71`. An explicit fetch of `refs/heads/main` fast-forwarded the local tracking ref to the advertised commit. The pull-request API initially still reported `739ee71` as the base SHA, so I verified the merge base from Git objects.
+
+### Draft heads and conflicts
+
+All CPU suites ran with `bash tools/check.sh cpu -rs`. Every branch passed `python -m compileall -q hibana`, the documentation link check and the diff check. The Cloud executor interrupted guided MTP and the two candidates. The counts combine the completed cases from the original runs with the remaining cases rerun at the same commits. The branch heads contain upstream main `0c4417e09d23b04eeeb49e51d7bd64c12dae308f`.
+
+| Draft | Fork branch at checked tip | CPU passed / skipped | Mergeability | Spark command |
+|---|---|---:|---|---|
+| [#27](https://github.com/sharar-project/hibana/pull/27) and [body](notes/upstream-drafts/stale-lock.md) | `fix/stale-extension-lock` at `837a70d` | 1,345 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/stale-lock" --arm stale-lock` |
+| [#28](https://github.com/sharar-project/hibana/pull/28) and [body](notes/upstream-drafts/qsa-split.md) | `perf/qsa-splitk-decode-rebased` at `db137eb` | 1,343 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/qsa-split" --arm qsa-split` |
+| [#29](https://github.com/sharar-project/hibana/pull/29) and [body](notes/upstream-drafts/w3-decode.md) | `perf/w3-gated-decode-geometry-rebased` at `c59bd17` | 1,343 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/w3-decode" --arm w3-decode` |
+| [#30](https://github.com/sharar-project/hibana/pull/30) and [body](notes/upstream-drafts/hyper-mix.md) | `perf/hyper-mix-cuda-rebased` at `fc5e3a6` | 1,343 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/hyper-mix" --arm hyper-mix` |
+| [#31](https://github.com/sharar-project/hibana/pull/31) and [body](notes/upstream-drafts/mtp-qsa.md) | `perf/mtp-qsa-guided-draft-rebased` at `f49b33e` | 1,344 / 19 | Yes, draft against `0c4417e` | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/mtp-qsa" --arm mtp-qsa` |
+| [smooth-streaming](notes/upstream-drafts/smooth-streaming.md) | `upstream/smooth-streaming-r2` at `e78aecd` | 1,345 / 19 | Clean against pinned main | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/smooth-streaming" --arm smooth-streaming` |
+| [cute-int8-prefill](notes/upstream-drafts/cute-int8-prefill.md) | `upstream/cute-int8-prefill-r2` at `66ac671` | 1,344 / 19 | Clean against pinned main | `bash "$RUNNER" --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" --out "$OUT/cute-int8" --arm cute-int8` |
+
+- The fork advanced independently to the resolved head. Kept its upstream startup changes, live and abandoned lock coverage and fallback for unverifiable leases. The local merge and overlapping test were superseded. [#27](https://github.com/sharar-project/hibana/pull/27)
+- Merged without conflicts. The added and removed lines in all three branch files stayed identical. [#28](https://github.com/sharar-project/hibana/pull/28)
+- Kept Inkling's added split table entries alongside the Flash-Next trunk override. Scoped the two-warp dispatch and dependent launches to exclude Inkling's softcap path. [#29](https://github.com/sharar-project/hibana/pull/29)
+- Kept upstream's new Inkling trunk choices alongside the independent HyperConnection field and its existing SSD identity. [#30](https://github.com/sharar-project/hibana/pull/30)
+- Retained upstream's Inkling query request and the independent Flash-Next page-selection request. Upstream target-page sharing does not replace the guide. [#31](https://github.com/sharar-project/hibana/pull/31)
+- Created a new branch on the pinned main. The scheduler and test changes applied cleanly. [smooth-streaming](notes/upstream-drafts/smooth-streaming.md)
+- Created a new branch on the pinned main. The dispatch and existing test extensions applied cleanly. [cute-int8-prefill](notes/upstream-drafts/cute-int8-prefill.md)
+
+The first local lock-branch CPU run hit two serving-lifecycle timeouts. Both passed on a focused rerun alongside the seven kernel-build tests, and the isolated full retry passed. A normal push was rejected because the fork had independently advanced to `837a70d`. That head already contained the upstream integration and added coverage for locks Torch must still handle. I kept the published head and ran its own CPU suite. The table uses that result.
+
+The published lock integration superseded the overlapping local work. The new upstream base did not supersede the remaining features. The one overlapping W3 dispatch would have applied Flash-Next's kernel to Inkling after an automatic merge, so its upstream path was explicitly preserved.
+
+While the suites ran, upstream main advanced to `1e8234f`. Its changes are limited to the per-tensor FP8 quantization in `hibana/kernels/draft_fp8.py` and its GPU test. I checked mergeability against the live tip and kept `0c4417e` as the requested branch and Spark comparison pin.
+
+### Commit and draft audit
+
+Audited the five draft histories and the two candidate histories against the contribution rules. New commits made for this refresh use Preston Logan's requested author identity, lowercase Conventional Commit titles and the exact `Assisted-by: Codex` trailer. The legacy W3 and HyperConnection titles used uppercase names, and the older Codex trailers identify the model in parentheses. The lock branch also has an independently authored new commit. Their history was preserved. The prepared titles and bodies follow the template, record checks and credit AI assistance. The five revised upstream titles and bodies were verified after explicit approval for the metadata edits. The author, branch-only diffs and EngineConfig and operations documentation were checked. Neither offline candidate was submitted upstream.
+
+### Spark handoff
+
+The Spark runner pins the updated main, reruns both split-K baselines, records paired quick quality and speed, and uses the repository's head-to-head and lossy-gate tools where applicable. The all-arm dry run and a synthetic run covering stop-on-failure and PR Markdown generation passed in Cloud. The guided MTP arm also runs paired 128K quality and frozen-input 100K decode timing. The hardware measurements belong on the Spark. The raw CPU and dry-run logs are under `/tmp/hibana-main-r2` in Cloud. [Spark setup and output guide](https://github.com/prestonlogan/hibana/blob/tools/upstream-gb10/tools/port/UPSTREAM-GB10.md)

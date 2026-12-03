@@ -21,4 +21,4 @@ Run the GB10 suite, paired quick quality and speed, and head-to-head for short-c
 
 ## AI assistance
 
-Codex assisted with the update and CPU verification. A human must review the change and complete GB10 verification before marking it ready.
+Claude Code assisted with the original change. Codex assisted with the update and CPU verification. A human must review the change and complete GB10 verification before marking it ready.
