@@ -44,6 +44,11 @@ def pairs(values, flag="--env"):
     return [item for value in values for item in (flag, value)]
 
 
+def measurement_summary(directory):
+    summary = (directory / "SUMMARY.md").read_text().partition("\n")[2].strip()
+    return re.sub(r"^(#{1,4}) ", r"##\1 ", summary, flags=re.M)
+
+
 class CheckRun:
     def __init__(self, args):
         self.args = args
@@ -139,7 +144,7 @@ class CheckRun:
                 speed = json.loads((comparison / "speed" / "summary.json").read_text())
                 if not speed["completed"] or set(speed["comparison"]) != set(speed["cases"]):
                     raise RuntimeError(f"incomplete paired speed results in {comparison}")
-            measurements.extend((f"### {name}", "", (comparison / "SUMMARY.md").read_text().partition("\n")[2].strip(), ""))
+            measurements.extend((f"### {name}", "", measurement_summary(comparison), ""))
         checks.append(f"- `{cand}`" + ("." if self.dry else " completed with paired results."))
 
     @staticmethod
@@ -186,7 +191,7 @@ class CheckRun:
             result = self.record("lossy-gate", name)
             self.check_identity(result, git(tree, "rev-parse", "HEAD"))
             card = json.loads((result / "scorecard.json").read_text())
-            measurements.extend((f"### {name} lossy gate", "", (result / "SUMMARY.md").read_text().partition("\n")[2].strip(), ""))
+            measurements.extend((f"### {name} lossy gate", "", measurement_summary(result), ""))
             checks.append(f"- `{command}` reported **{card['verdict']}**.")
             if card["verdict"] not in ("exact", "fast"):
                 raise RuntimeError(f"lossy gate {card['verdict']}; see {result}")
