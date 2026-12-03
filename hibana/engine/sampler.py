@@ -46,9 +46,13 @@ class SamplingParams:
     # 64-token grid (`Executor._checkpoint_positions`): a conversation's next turn keeps the messages before its last.
     message_boundary: int = 0
 
+    thinking_budget: int | None = None  # explicit cap on generated reasoning tokens, separate from max_new_tokens
+
     def validate(self) -> None:
         if type(self.max_new_tokens) is not int or self.max_new_tokens < 1:
             raise InvalidRequest("max_new_tokens must be a positive integer")
+        if self.thinking_budget is not None and (type(self.thinking_budget) is not int or self.thinking_budget < 0):
+            raise InvalidRequest("thinking_budget must be a nonnegative integer")
         for name, value, valid in (
             ("temperature", self.temperature, lambda x: x >= 0),
             ("top_p", self.top_p, lambda x: 0 < x <= 1),

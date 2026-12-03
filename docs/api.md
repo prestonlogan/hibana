@@ -31,6 +31,7 @@ speculative scratch capacity.
 | `stop` | A nonempty string or list of nonempty stop strings |
 | `n` | 1 to 16 choices (non-streaming). The prompt is prefilled once by a one-token primer and published to the prefix cache; the n samples resume at its last chunk end (at most 64 tokens re-prefilled each) and decode side by side, up to the batch size at a time. With a `seed`, choice i uses seed + i; use a temperature above 0 for distinct choices |
 | `chat_template_kwargs.enable_thinking` | Thinking defaults to true; false disables it |
+| `thinking_budget` | Nonnegative reasoning-token cap for an open Qwen thinking block. The server selects the close token when the cap is reached, leaving the rest of the output budget for the answer. The top-level field takes precedence over `chat_template_kwargs.thinking_budget`. An omitted budget keeps the server guard defaults. |
 | `reasoning_effort` | `low`, `medium`, `high` select the template's reasoning instruction (`low`, `medium`, `xhigh`; `high` and `max` map to `xhigh`, the default); unknown values keep the default; `chat_template_kwargs.reasoning_effort` takes precedence |
 | `tools` | Tool schemas passed to the template; generated calls are parsed |
 | `tool_choice` omitted/null/`auto` | Unconstrained model choice |
@@ -151,7 +152,8 @@ prompt length as `{"input_tokens": N}`.
 | `messages` | `user`, `assistant` and `system` turns (see below). Text; in assistant turns `thinking` (rendered as reasoning; signatures are not checked), `redacted_thinking` (dropped) and `tool_use`; in user turns `tool_result` with string or text-block content, in order with the turn's text |
 | `tools` | Custom tools become the chat tool schemas; typed server tools (`web_search_*` and similar) are dropped |
 | `tool_choice` | `auto` or omitted: unconstrained. `none`: as in chat. `any` / `{"type":"tool","name":...}`: constrained, as chat's `required` / named function (one or more calls to any tool / exactly one call to that tool, [constrained output](#constrained-output)); they need `tools`, and the name must be one of them |
-| `thinking` | `enabled` or `adaptive` turn thinking on (`budget_tokens` is not enforced), `disabled` turns it off; omitted, `chat_template_kwargs.enable_thinking` decides, default on |
+| `thinking` | `enabled` or `adaptive` turn thinking on (with `enabled`, `budget_tokens` sets the reasoning cap), `disabled` turns it off; omitted, `chat_template_kwargs.enable_thinking` decides, default on |
+| `thinking_budget` | Same reasoning cap as Chat Completions. Top-level `thinking_budget` takes precedence over `thinking.budget_tokens`, which takes precedence over `chat_template_kwargs.thinking_budget`. |
 | `output_config.effort` | As chat `reasoning_effort`: Claude Code's default `high` is the template's `xhigh`, `/effort low` its `low` (the template's instruction only, not a token budget) |
 | `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream` | As the chat fields, except that an omitted `temperature` is Anthropic's 1.0 (with the chat defaults top_p 0.95 and top_k 20, the models' own generation config), not greedy. Claude Code sends no sampling fields, and greedy thinking looped until `max_tokens` in its sessions |
 | `trace`, `accept_top_k`, `accept_margin`, `accept_soft`, `chat_template_kwargs` | Hibana's extensions, as in chat |
