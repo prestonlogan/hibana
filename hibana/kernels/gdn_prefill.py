@@ -51,13 +51,22 @@ def prefill(*, q, k, v, g, beta, state, plan, triton_kernel=None):
             state[slot] = history[0, chunk].to(state.dtype)
         return core
 
+    slots = plan.cache_indices.long()
+    packed = state.index_select(0, slots).contiguous()
+    out, snapshots = _cute_packed(q, k, v, g, beta, packed, plan)
+    state.index_copy_(0, slots, packed)
+    if snapshots is not None:
+        state.index_copy_(0, plan.checkpoint_destinations,
+                          snapshots.index_select(0, plan.checkpoint_indices))
+    return out
+
+
+def _cute_packed(q, k, v, g, beta, packed, plan):
     from hibana.kernels.fla.l2norm import l2norm_fwd
     from hibana.kernels.cute.gdn.delta_rule_sm120 import delta_rule_prefill_dsl
 
-    slots = plan.cache_indices.long()
-    packed = state.index_select(0, slots).contiguous()
     snapshots = torch.empty(
-        (plan.checkpoint_count, *packed.shape[1:]), device=state.device,
+        (plan.checkpoint_count, *packed.shape[1:]), device=packed.device,
         dtype=torch.float32,
     ) if plan.checkpoint_count else None
     out = torch.empty_like(v[0])
@@ -72,8 +81,21 @@ def prefill(*, q, k, v, g, beta, state, plan, triton_kernel=None):
         chunk_size=32, coalesced_state_io=True,
         indexed_checkpoints=True,
     )
-    state.index_copy_(0, slots, packed)
+    return out.unsqueeze(0), snapshots
+
+
+def prefill_int8_window(*, q, k, v, g, beta, state, plan, layout, views):
+    """Prefill a materialized int8 window using packed sequence slots."""
+    if not current().gdn_cute_int8_prefill or layout.bits != 8 or q.shape[1] < 256:
+        return None
+    if backend(q, k, v, state) != "cute":
+        return None
+    from hibana.kernels.ssm_window import quantize
+
+    packed = state.contiguous()
+    core, snapshots = _cute_packed(q, k, v, g, beta, packed, plan)
+    quantize(layout, views, packed, plan.cache_indices)
     if snapshots is not None:
-        state.index_copy_(0, plan.checkpoint_destinations,
-                          snapshots.index_select(0, plan.checkpoint_indices))
-    return out.unsqueeze(0)
+        quantize(layout, views, snapshots.index_select(0, plan.checkpoint_indices),
+                 plan.checkpoint_destinations.to(torch.int32))
+    return core

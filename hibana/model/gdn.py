@@ -1,7 +1,7 @@
 """Gated DeltaNet linear-attention layer (48 of the 64 layers).
 
 FP32-pool prefill uses tuned CuTe chunk32 on SM12x (Triton fallback).
-Quantized-window pools retain the Triton materialize/quantize path:
+Quantized-window pools default to the Triton materialize/quantize path:
 FP8 qkv/z projection, bf16 b/a projection, causal Conv1D with state write-back,
 fused gating, chunked gated delta rule with state write-back, gated RMSNorm,
 FP8 output projection. Decode mirrors forward_decode: Conv1D state update and
@@ -26,7 +26,7 @@ from hibana.kernels.ssm_window import materialize, quantize, window_commit, wind
 from hibana.kernels.verify_conv import verify_convolve
 from hibana.cache.state_pool import CONV_STATE_LEN
 from hibana.model.gdn_plan import prepare_gdn_prefill
-from hibana.kernels.gdn_prefill import prefill as gdn_prefill
+from hibana.kernels.gdn_prefill import prefill as gdn_prefill, prefill_int8_window
 from hibana.engine.upload import upload
 from hibana.weights.modelopt import Fp8Linear, load_fp8_linear
 from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
@@ -172,9 +172,12 @@ class GatedDeltaNet:
                 q=q, k=k, v=v, g=g, beta=beta,
                 state=ssm_states, plan=plan, triton_kernel=chunk_gated_delta_rule,
             )
-        # The quantized window uses the Triton prefill: its packed
-        # FP32 scratch slots and entering-chunk snapshots have separate indices
-        # from the persistent pool; the CuTe dispatcher handles FP32 pools only.
+        views = window.layer[self.layer_id]
+        core = prefill_int8_window(
+            q=q, k=k, v=v, g=g, beta=beta, state=ssm_states, plan=plan, layout=window.layout, views=views,
+        )
+        if core is not None:
+            return core
         core, _, h = chunk_gated_delta_rule(
             q=q, k=k, v=v, g=g, beta=beta,
             initial_state=ssm_states,
@@ -185,7 +188,6 @@ class GatedDeltaNet:
             use_qk_l2norm_in_kernel=True,
         )
         # h[0, c] is the state entering chunk c, laid out per sequence.
-        views = window.layer[self.layer_id]
         quantize(window.layout, views, ssm_states, plan.cache_indices)
         if plan.checkpoints:
             quantize(window.layout, views, h[0, [chunk for _, _, chunk in plan.checkpoints]],
