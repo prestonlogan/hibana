@@ -1,11 +1,4 @@
-"""One unified-memory budget for the whole process.
-
-GB10 has a single physical pool shared by the OS, the host process and the
-GPU allocator, so the only true constraint is host MemAvailable minus a hard
-floor. The ledger records every large allocation category, plans the KV page
-and state slot counts from what is available at startup, and can re-check the
-floor at any time.
-"""
+"""Budget unified host DRAM on GB10 and device memory on discrete GPUs."""
 
 from __future__ import annotations
 
@@ -14,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from hibana.hardware import HardwareProfile, device_profile
 from hibana.target import DEFAULT_TARGET, Target
 
 GIB = 2**30
@@ -32,8 +26,7 @@ SHARED_REQUESTS = 4
 
 
 def host_floor_bytes() -> int:
-    """The host floor (HIBANA_HOST_FLOOR_GIB, default 6 GiB): the MemAvailable the pools leave for the OS and other
-    programs once everything Hibana allocates is counted."""
+    """Host MemAvailable reserved for the OS and other programs (HIBANA_HOST_FLOOR_GIB)."""
     from hibana.engine.config import current
     return int(current().host_floor_gib * GIB)
 
@@ -53,6 +46,7 @@ PLAN_SLACK_BYTES = GIB // 4
 # pool's 10.87 took 11.06, the workspaces' 0.53 took 0.92; 3.5% over the three). Planned at face value, the pools left
 # the drafter 1.1 GiB short of the headroom the plan had kept for it ("needs 12.6 GiB, have 11.7").
 POOL_COST = 1.04
+DEVICE_RESERVE_BYTES = GIB  # leave free VRAM for allocations beyond the planned working set
 
 
 def graph_bytes(max_batch: int) -> int:
@@ -80,19 +74,34 @@ def mem_available_bytes() -> int:
     raise RuntimeError("MemAvailable missing from /proc/meminfo")
 
 
-def check_load_headroom(peak_bytes: int) -> None:
-    """Reject a load (weights, pools) whose allocations would leave less than the floor."""
+def check_host_headroom(peak_bytes: int, allocation: str, *, floor: int | None = None) -> None:
     available = mem_available_bytes()
-    floor = host_floor_bytes()
+    floor = host_floor_bytes() if floor is None else floor
     if available < floor + peak_bytes:
-        raise MemoryError(f"model load needs {(floor + peak_bytes) / GIB:.1f} GiB MemAvailable including the host floor; have {available / GIB:.1f} GiB")
+        raise MemoryError(f"{allocation} needs {(floor + peak_bytes) / GIB:.1f} GiB MemAvailable including the host floor; have {available / GIB:.1f} GiB")
+
+
+def _check_device_headroom(peak_bytes: int, allocation: str, device) -> None:
+    available, _ = torch.cuda.mem_get_info(device)
+    if available < DEVICE_RESERVE_BYTES + peak_bytes:
+        raise MemoryError(f"{allocation} needs {(DEVICE_RESERVE_BYTES + peak_bytes) / GIB:.1f} GiB free device memory "
+                          f"including the {DEVICE_RESERVE_BYTES / GIB:.0f} GiB device reserve; have {available / GIB:.1f} GiB")
+
+
+def check_load_headroom(peak_bytes: int, device=None) -> None:
+    """Leave host RAM for staging and reserve the weight load's peak in the GPU allocator's memory domain."""
+    if device_profile(device).unified_memory:
+        check_host_headroom(peak_bytes, "model load")
+    else:
+        check_host_headroom(0, "host weight staging")
+        _check_device_headroom(peak_bytes, "model weights", device)
 
 
 @dataclass
 class Plan:
     kv_tokens: int
     state_slots: int
-    after_pools_bytes: int  # what Hibana allocates after the pools: drafter, SSD staging, workspaces, graphs, first use, activations
+    after_pools_bytes: int  # drafter, workspaces, graphs, first use, activations, and SSD staging on unified memory
 
 
 @dataclass
@@ -101,6 +110,17 @@ class Ledger:
     entries: dict[str, int] = field(default_factory=dict)
     start_available: int = field(default_factory=mem_available_bytes)
     target: Target = DEFAULT_TARGET
+    device: torch.device | None = None
+    hardware: HardwareProfile = field(init=False)
+
+    def __post_init__(self):
+        self.hardware = device_profile(self.device)
+
+    def check_pool_headroom(self, peak_bytes: int) -> None:
+        if self.hardware.unified_memory:
+            check_host_headroom(peak_bytes, "model load", floor=self.floor_bytes)
+        else:
+            _check_device_headroom(peak_bytes, "pools and runtime allocations", self.device)
 
     def record(self, name: str, nbytes: int) -> None:
         self.entries[name] = self.entries.get(name, 0) + int(nbytes)
@@ -128,9 +148,10 @@ class Ledger:
         cached_prompt_tokens: int = SHARED_CONTEXT,
         restore_slots: int = 0,
     ) -> Plan:
-        """Size the pools from what is available now: everything but the floor and `future_bytes`, what Hibana
-        allocates after the pools (the drafter, the SSD tier's staging, and `after_plan_bytes`: workspaces, CUDA
-        graphs, the first prefill's allocations outside PyTorch, cached activations).
+        """Size the pools from free memory in their domain, less the reserve and future allocations in that domain.
+
+        On GB10 that includes the host floor and SSD staging. On a discrete GPU the pool budget is free device
+        memory, less its own reserve. Both count the drafter and `after_plan_bytes` in the pool budget.
 
         Guarantees KV pages for one request at `context_len` or `max_running` requests at `SHARED_CONTEXT` (above
         `SHARED_REQUESTS` requests, the same total split between them), whichever is more, and the startup slot floor:
@@ -152,8 +173,12 @@ class Ledger:
         context_len = self.target.context_length if context_len is None else context_len
         kv_bytes_per_token = self.target.kv_bytes_per_token
         state_bytes_per_slot = state_bytes_per_slot or self.target.state_bytes_per_slot
-        available = mem_available_bytes()
-        budget = int((available - self.floor_bytes - future_bytes - PLAN_SLACK_BYTES) / POOL_COST)  # in pool bytes
+        if self.hardware.unified_memory:
+            available = mem_available_bytes()
+            budget = int((available - self.floor_bytes - future_bytes - PLAN_SLACK_BYTES) / POOL_COST)
+        else:
+            available, _ = torch.cuda.mem_get_info(self.device)
+            budget = available - DEVICE_RESERVE_BYTES - future_bytes - PLAN_SLACK_BYTES
         page_bytes = kv_bytes_per_token + extra_page_bytes
         shared = SHARED_CONTEXT * min(max_running, SHARED_REQUESTS) // max_running
         must_tokens = max(context_len, max_running * min(context_len, shared))
@@ -163,6 +188,11 @@ class Ledger:
         must_slots = 2 * max_running + 1 + restore_slots
         must_state = must_slots * state_bytes_per_slot
         if budget < must_kv + must_state:
+            if not self.hardware.unified_memory:
+                need = must_kv + must_state + future_bytes + DEVICE_RESERVE_BYTES + PLAN_SLACK_BYTES
+                raise MemoryError(f"only {available / GIB:.1f} GiB free device memory; need {need / GIB:.1f} GiB "
+                                  f"for pools for {max_running} requests, later allocations and device reserve; "
+                                  "lower HIBANA_MAX_BATCH or HIBANA_MAX_CONTEXT")
             raise MemoryError(
                 f"only {available / GIB:.1f} GiB available; need {(must_kv + must_state + future_bytes + self.floor_bytes) / GIB:.1f} GiB "
                 f"(pools for {max_running} requests, {future_bytes / GIB:.1f} GiB allocated after them, the "
@@ -180,10 +210,19 @@ class Ledger:
         return Plan(kv_tokens=kv_tokens, state_slots=state_slots, after_pools_bytes=future_bytes)
 
     def above_floor(self) -> bool:
-        """Whether host MemAvailable is above half the floor; under it admission holds (and the memory guard acts)."""
-        return mem_available_bytes() >= self.floor_bytes // 2
+        """Whether the pool memory domain can still admit work."""
+        if self.hardware.unified_memory:
+            return mem_available_bytes() >= self.floor_bytes // 2
+        available, _ = torch.cuda.mem_get_info(self.device)
+        return available >= DEVICE_RESERVE_BYTES
 
     def check_floor(self) -> int:
+        if not self.hardware.unified_memory:
+            available, _ = torch.cuda.mem_get_info(self.device)
+            if available < DEVICE_RESERVE_BYTES:
+                raise MemoryError(f"free device memory {available / GIB:.1f} GiB is below the "
+                                  f"{DEVICE_RESERVE_BYTES / GIB:.0f} GiB device reserve")
+            return available
         available = mem_available_bytes()
         if available < self.floor_bytes:
             raise MemoryError(f"MemAvailable {available / GIB:.1f} GiB is below the {self.floor_bytes / GIB:.0f} GiB floor")
@@ -193,4 +232,7 @@ class Ledger:
         lines = [f"  {name:<28}{nbytes / GIB:8.2f} GiB" for name, nbytes in self.entries.items()]
         lines.append(f"  {'total recorded':<28}{self.total / GIB:8.2f} GiB")
         lines.append(f"  {'MemAvailable now':<28}{mem_available_bytes() / GIB:8.2f} GiB  (floor {self.floor_bytes / GIB:.0f} GiB)")
+        if not self.hardware.unified_memory:
+            available, _ = torch.cuda.mem_get_info(self.device)
+            lines.append(f"  {'free device memory':<28}{available / GIB:8.2f} GiB  (reserve {DEVICE_RESERVE_BYTES / GIB:.0f} GiB)")
         return "\n".join(lines)

@@ -59,7 +59,7 @@ cache write, output gating and output projection remain outside these fusions.
 
 Both `auto` and `optimized` select fused index query/raw-key maintenance,
 key compression, tiled FP32 score fill/scale and radix top-512/page assembly
-on eligible SM121 TP1/TP2 eager sparse-prefill calls with <=32K context. TP2
+on eligible SM120 TP1 or SM121 TP1/TP2 eager sparse-prefill calls with <=32K context. TP2
 uses 12 query heads / 1 KV head per rank and the replicated 4-head indexer.
 Dense prefill, decode/verify/capture and replicated MTP attention are outside
 this setting and use the `original` path. With `auto`, stable numerics and

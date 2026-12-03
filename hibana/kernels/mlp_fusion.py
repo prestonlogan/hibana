@@ -21,6 +21,8 @@ from types import FunctionType
 
 import torch
 
+from hibana.kernels._compat import force_fallback, supports_sm12x
+
 PAIRS = 64  # gate/up interleave: one 128-column tile holds 64 gate columns and their 64 up columns
 # Fused against unfused (gate/up GEMM then SiLU-mul quantization), the 27B's I = 17408 on one Spark / 8704 per rank on two:
 # 32 rows x0.94 / x0.90, 128 x1.06 / x1.01, 512 x1.33 / x1.26, 2048 x1.20 / x1.30. Graph replays stay unfused.
@@ -29,7 +31,7 @@ MIN_ROWS = 128
 
 def available(device: torch.device) -> bool:
     """Whether the fused kernel runs on `device` (compiling it on first use: call at load, not in a request)."""
-    return device.type == "cuda" and _kernel(torch.cuda.current_device() if device.index is None else device.index) is not None
+    return device.type == "cuda" and not force_fallback("mlp_fusion") and _kernel(torch.cuda.current_device() if device.index is None else device.index) is not None
 
 
 def applies(rows: int, gate_up) -> bool:
@@ -233,8 +235,8 @@ def _quantize_four():
 
 @lru_cache(maxsize=None)
 def _kernel(device_index: int):
-    """The compiled kernel for this device, or None where it cannot run (not SM121, or the source edits fail)."""
-    if torch.cuda.get_device_capability(device_index) != (12, 1):
+    """The compiled kernel for this device, or None where it cannot run (outside SM120/SM121, or the source edits fail)."""
+    if not supports_sm12x(device_index):
         return None
     torch.zeros(1, device=f"cuda:{device_index}")  # a current CUDA context for FlashInfer's occupancy query
     try:

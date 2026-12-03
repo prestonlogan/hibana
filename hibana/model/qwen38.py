@@ -90,7 +90,7 @@ class Qwen38:
         if current().w3_checkpoint and not w3.enabled():
             raise ValueError("HIBANA_W3_CHECKPOINT requires HIBANA_W3_DECODE=1")
         tp = get_tp_info()
-        check_load_headroom(target.weight_load_peak_bytes)
+        check_load_headroom(target.weight_load_peak_bytes, device=device)
         self.device = torch.device(device)
         cfg = target.load_model_config(snap)
         types = target.layer_types_of(cfg)

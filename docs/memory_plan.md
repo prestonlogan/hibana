@@ -40,6 +40,16 @@ KV pool and the state pool, from what is available, so that everything it alloca
 - **Retired**: the prefill reserve (a flat 8 GiB) and the plan margin (a flat 4 GiB, or half of what was left): both
   stood in for the post-plan allocations, now counted. Also the 2^20-token KV cap and the hard-coded 16 GiB floor.
 
+## Discrete GPU
+
+On the RTX PRO 6000, the allocator gets free VRAM from `torch.cuda.mem_get_info()`. Weight load headroom, cache
+pool capacity and admission use free device memory. The planner leaves a 1 GiB device reserve and subtracts the later
+GPU allocations and planning slack. The GB10 pool cost multiplier applies only to unified memory.
+
+`HIBANA_HOST_FLOOR_GIB` still protects host RAM during model loading and serving. The SSD tier budgets its pinned
+staging against host `MemAvailable` when it starts. If the host staging cannot fit, the SSD tier stays disabled.
+The host guard still watches `MemAvailable`. A device pool that cannot fit reports the required free device memory.
+
 ## Measured
 
 One Spark (spark-ec65, 117 GiB available), Flash-Next, default `--throughput` (max batch 128, INT8 state, SSD tier

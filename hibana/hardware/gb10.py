@@ -1,4 +1,4 @@
-"""The only hardware target. Allocation strategies must share this host budget."""
+"""GB10 hardware constraints and its shared host budget."""
 
 GPU_NAME = "NVIDIA GB10"
 COMPUTE_CAPABILITY = (12, 1)
