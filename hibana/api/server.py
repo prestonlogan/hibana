@@ -35,7 +35,7 @@ from hibana.api.chat_template import ChatTemplate
 from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
-from hibana.api.validation import _configured_sampling_defaults, _output_spec, _sampling_from, _stops, _template_kwargs
+from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
 from hibana.engine import think_close
 from hibana.engine.grammar import Grammars
@@ -115,13 +115,13 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     input, else None."""
     MODEL_ID = describe.get("model_path", targets.DEFAULT_TARGET.model_id)  # the served checkpoint id, reported as the model name
     markers = media.Markers(tok, vision) if vision is not None else None
-    sampling_defaults = _configured_sampling_defaults()
+    cfg = current()
 
     def _sample(body: dict, max_default: int = 512, *, chat: bool = False):
         # Both chat APIs use the checkpoint defaults. Raw completion routes historically default to greedy.
         return _sampling_from(body, max_default=max_default,
-                              default_temperature=sampling_defaults.get("temperature", 1.0 if chat else 0.0),
-                              default_top_p=sampling_defaults.get("top_p", 0.95))
+                              default_temperature=cfg.default_temperature if cfg.default_temperature is not None else (1.0 if chat else 0.0),
+                              default_top_p=cfg.default_top_p if cfg.default_top_p is not None else 0.95)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -133,7 +133,6 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         await asyncio.to_thread(engine.thread.join, 6)
 
     app = FastAPI(title="hibana", lifespan=lifespan)
-    cfg = current()
     app.add_middleware(RequestLogMiddleware, ignore=cfg.log_ignore, enabled=cfg.log_requests)
     started = time.time()
     # Messages API requests this server declines or reduces, to see what harnesses send.

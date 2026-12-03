@@ -80,6 +80,21 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+def _sampling_default(env: Mapping[str, str], field: str) -> float | None:
+    name = f"HIBANA_DEFAULT_{field.upper()}"
+    raw = env.get(name)
+    if raw in (None, ""):
+        return None
+    from hibana.engine.sampler import SamplingParams
+
+    try:
+        value = float(raw)
+        SamplingParams(**{field: value}).validate()
+    except ValueError:
+        raise ValueError(f"Invalid {name}") from None
+    return value
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -160,6 +175,8 @@ class EngineConfig:
     warmup_prefill_tokens: int = 4096  # HIBANA_WARMUP_PREFILL_TOKENS
     log_requests: bool = True  # HIBANA_LOG_REQUESTS
     log_ignore: str = ""  # HIBANA_LOG_IGNORE
+    default_temperature: float | None = None  # HIBANA_DEFAULT_TEMPERATURE: override HTTP sampling default
+    default_top_p: float | None = None  # HIBANA_DEFAULT_TOP_P: override HTTP nucleus sampling default
     qsa_qkv_overlap: bool = True  # HIBANA_QSA_QKV_OVERLAP
     gdn_conv_overlap: bool = True  # HIBANA_GDN_CONV_OVERLAP
     moe_overlap: bool = True  # HIBANA_MOE_OVERLAP
@@ -310,6 +327,8 @@ class EngineConfig:
             warmup_prefill_tokens=int(e.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0"),
             log_requests=e.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in {"0", "false", "no", "off", ""},
             log_ignore=e.get("HIBANA_LOG_IGNORE", ""),
+            default_temperature=_sampling_default(e, "temperature"),
+            default_top_p=_sampling_default(e, "top_p"),
             qsa_qkv_overlap=e.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0",
             gdn_conv_overlap=e.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0",
             moe_overlap=e.get("HIBANA_MOE_OVERLAP", "1") != "0",

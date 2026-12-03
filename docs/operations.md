@@ -109,6 +109,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 | `HIBANA_VISION_MAX_PIXELS` | 4,194,304 | Pixel ceiling for the Flash-Next image encoder when enabled (256 squared to 4096 squared) |
 | `HIBANA_WARMUP_PREFILL_TOKENS` | 4096 | Long startup prefill chunk, when context permits (0 disables it) |
+| `HIBANA_DEFAULT_TEMPERATURE`, `HIBANA_DEFAULT_TOP_P` | unset | Override default HTTP request sampling values |
 | `HIBANA_LOG_REQUESTS`, `HIBANA_LOG_IGNORE` | on, empty | HTTP request logs and optional comma-separated paths to skip |
 | `HIBANA_THINK_GUARD`, `HIBANA_THINK_SOFT_BIAS` | off, 0 | Thinking guard and progressive close-token bias. The budget, token IDs and repetition thresholds are in [EngineConfig](../hibana/engine/config.py) |
 | `HIBANA_QSA_QKV_OVERLAP`, `HIBANA_GDN_CONV_OVERLAP`, `HIBANA_MOE_OVERLAP` | on | Overlap Flash-Next projections or shared work where eligible (0 disables each path) |

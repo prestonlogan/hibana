@@ -1,6 +1,5 @@
 """HTTP input normalization and supported output-control validation."""
 import math
-import os
 from hibana.engine.sampler import InvalidRequest, SamplingParams
 
 # The relaxed rules requests get when they do not set their own (set once by serve()): greedy requests that set
@@ -47,22 +46,6 @@ def parse_soft_gate(text: str | None) -> tuple[int, float]:
     if gate[0] < 1 or not math.isfinite(gate[1]) or gate[1] < 0:
         raise ValueError(SOFT_GATE_FORM)
     return gate
-
-
-def _configured_sampling_defaults() -> dict[str, float]:
-    settings = {}
-    for field in ("temperature", "top_p"):
-        name = f"HIBANA_DEFAULT_{field.upper()}"
-        raw = os.environ.get(name)
-        if raw is None or raw == "":
-            continue
-        try:
-            value = float(raw)
-            SamplingParams(**{field: value}).validate()
-        except ValueError:
-            raise ValueError(f"Invalid {name}") from None
-        settings[field] = value
-    return settings
 
 
 def _sampling_from(body: dict, max_default: int = 512, *,
