@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import subprocess
+import sys
 
 MAIN = "0c4417e09d23b04eeeb49e51d7bd64c12dae308f"
 
@@ -108,20 +110,21 @@ class CheckRun:
             raise RuntimeError(f"cached Flash-Next W3 checkpoint missing: {path}")
         return ()
 
-    def run_eval_pair(self, name, target, tree, options, common, candidate, logdir, checks, measurements):
+    def run_eval_pair(self, name, target, tree, options, common, candidate, logdir, checks, measurements, *, long_speed=False):
         args = ("--target", target, "--profile", "fast", "--port", str(self.args.port), *options)
+        evaluate = (str(Path(__file__).resolve()), "--long-evaluate") if long_speed else ("tools/evaluate.py",)
         base_name = f"{name}-main"
-        base = self.command(self.main_tree, logdir / f"{base_name}.log", self.python, "tools/evaluate.py", *args,
+        base = self.command(self.main_tree, logdir / f"{base_name}.log", self.python, *evaluate, *args,
                             "--name", base_name, *pairs(common))
         baseline = self.record("evaluate", base_name)
         if not self.dry:
             self.check_identity(baseline, MAIN)
             if "--speed" in options:
-                self.check_speed_baseline(baseline)
+                self.check_speed_baseline(baseline, expected_tokens=100000 if long_speed else None)
         checks.append(f"- `{base}`" + ("." if self.dry else " completed."))
 
         test_name = f"{name}-candidate"
-        cand = self.command(tree, logdir / f"{test_name}.log", self.python, "tools/evaluate.py", *args,
+        cand = self.command(tree, logdir / f"{test_name}.log", self.python, *evaluate, *args,
                             "--name", test_name, "--baseline", baseline, *pairs(common + candidate))
         comparison = self.record("evaluate", test_name)
         if not self.dry:
@@ -146,11 +149,13 @@ class CheckRun:
             raise RuntimeError(f"{directory} did not run on {commit}")
 
     @staticmethod
-    def check_speed_baseline(directory):
+    def check_speed_baseline(directory, expected_tokens=None):
         speed = directory / "speed"
         summary = json.loads((speed / "summary.json").read_text())
         if not summary["completed"] or not summary["cases"] or not (speed / "frozen-inputs.json").is_file():
             raise RuntimeError(f"incomplete speed baseline in {directory}")
+        if expected_tokens and any(row["input_tokens"] != expected_tokens for row in summary["cases"].values()):
+            raise RuntimeError(f"speed baseline in {directory} missed the long context")
 
     def run_h2h(self, name, arm, target, common, ref, head, logdir, checks, measurements):
         command = self.command(
@@ -229,8 +234,9 @@ class CheckRun:
                     self.run_eval_pair(label + suffix, target, tree, ("--speed", "--suite", "quick"),
                                        settings, arm.candidate, logdir, checks, measurements)
                 if name == "mtp-qsa":
-                    self.run_eval_pair(f"{label}-long", target, tree, ("--tasks", "ruler2-128k", "--limit", "12", "--concurrency", "1"),
-                                       common, arm.candidate, logdir, checks, measurements)
+                    options = ("--speed", "--tasks", "ruler2-128k", "--limit", "12", "--concurrency", "1")
+                    self.run_eval_pair(f"{label}-long", target, tree, options, common, arm.candidate,
+                                       logdir, checks, measurements, long_speed=True)
                 self.run_h2h(label, arm, target, profiles[-1][1], ref, head, logdir, checks, measurements)
                 if arm.lossy:
                     self.run_lossy(label, arm, target, tree, common, logdir, checks, measurements)
@@ -273,5 +279,21 @@ def main():
     return 0 if all(results.values()) else 1
 
 
+def long_evaluate(args):
+    """Use evaluate.py's own pairing and ask its speed driver for a guide-eligible input."""
+    evaluate = runpy.run_path("tools/evaluate.py")["main"]
+    evals_cmd = evaluate.__globals__["evals_cmd"]
+
+    def cmd(python, module, *options):
+        if module == "evals.speed":
+            options += ("--input-tokens", "100000")
+        return evals_cmd(python, module, *options)
+
+    evaluate.__globals__["evals_cmd"] = cmd
+    return evaluate(args)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--long-evaluate"]:
+        raise SystemExit(long_evaluate(sys.argv[2:]))
     raise SystemExit(main())

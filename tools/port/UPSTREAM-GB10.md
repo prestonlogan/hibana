@@ -35,7 +35,7 @@ runner continues the other selected branches and exits nonzero if any fail.
 | `qsa-split` | Flash-Next Fast and Fast with FP8 KV each get a new paired quick quality and speed run. The head-to-head table uses FP8 KV. |
 | `w3-decode` | Flash-Next Fast paired evaluation and head-to-head. |
 | `hyper-mix` | Flash-Next, CUDA mix enabled through 16 rows on the candidate, plus the lossy gate. |
-| `mtp-qsa` | Flash-Next with the guide enabled on the candidate. A paired 128K RULER v2 sample crosses the guide threshold. The standard speed and head-to-head workloads measure the short-context path. |
+| `mtp-qsa` | Flash-Next with the guide enabled on the candidate. The extra paired evaluation uses a 128K RULER v2 sample and times decode from a frozen 100K input. The standard speed and head-to-head workloads measure the short-context path. |
 | `smooth-streaming` | Flash-Next with smooth streaming enabled on the candidate. |
 | `cute-int8` | Flash-Next and Qwen 27B with int8 state in both arms. CuTe is enabled on the candidate, and both targets get the lossy gate. |
 
