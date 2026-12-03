@@ -240,9 +240,10 @@ def test_long_request_fits_and_pressure_retracts_newest():
     assert len(ex.kv_pool._free) == total
 
 
-def test_decode_never_waits_more_than_two_prefill_steps():
+@pytest.mark.parametrize("smooth_streaming, chunks", [(False, 2), (True, 1)])
+def test_decode_never_waits_more_than_two_prefill_steps(smooth_streaming, chunks):
     ex = FakeExecutor()
-    sched = Scheduler(ex, SchedulerConfig(chunk_size=1024, prefill_budget=1024))
+    sched = Scheduler(ex, SchedulerConfig(chunk_size=1024, prefill_budget=1024, smooth_streaming=smooth_streaming))
     a = submit(sched, ex, 64, 64)
     run_steps = 0
     while a.state != State.RUNNING:
@@ -256,18 +257,19 @@ def test_decode_never_waits_more_than_two_prefill_steps():
         # every step with prefilling work still advances a's decode by one token
         gaps.append(ex.clock - last)
         last = ex.clock
-    # one prefill step, plus one more for requests that arrived meanwhile
-    assert max(gaps) <= 2 * (1024 / PREFILL_TOKS_PER_S) + DECODE_STEP_S + 1e-9
+    assert max(gaps) == pytest.approx(chunks * (1024 / PREFILL_TOKS_PER_S) + DECODE_STEP_S)
 
 
-def test_solo_prefill_takes_the_solo_chunk_until_another_request_needs_the_gpu():
+@pytest.mark.parametrize("smooth_streaming", [False, True])
+def test_solo_prefill_takes_the_solo_chunk_until_another_request_needs_the_gpu(smooth_streaming):
     """A request prefilling alone with nothing decoding takes solo_chunk_size per step; once a second request is
     admitted (or anything decodes), steps go back to chunk_size so no decode waits on the longer chunk."""
     ex = FakeExecutor()
     sizes = []
     original = ex.prefill_batch
     ex.prefill_batch = lambda chunks: (sizes.append([n for _, n in chunks]), original(chunks))
-    sched = Scheduler(ex, SchedulerConfig(chunk_size=4096, prefill_budget=4096, solo_chunk_size=8192))
+    sched = Scheduler(ex, SchedulerConfig(chunk_size=4096, prefill_budget=4096, solo_chunk_size=8192,
+                                          smooth_streaming=smooth_streaming))
     first = submit(sched, ex, 20_000, 4)
     sched.step()  # a step runs up to two prefill chunks
     assert sizes == [[8192], [8192]]

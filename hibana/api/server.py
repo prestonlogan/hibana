@@ -869,7 +869,8 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     cfg = SchedulerConfig(max_running=ex.profile.max_batch,
                           max_queued=_queue_depth(ex.profile.max_queued, ex.profile.max_batch, current().max_queued),
                           chunk_size=ex.profile.chunk_size, prefill_budget=ex.profile.prefill_budget,
-                          solo_chunk_size=ex.profile.solo_chunk_size)
+                          solo_chunk_size=ex.profile.solo_chunk_size,
+                          smooth_streaming=current().smooth_streaming)
     sched = Scheduler(ex, cfg)
     if not get_tp_info().is_primary():
         log(f"tensor-parallel rank {get_tp_info().rank}: serving the primary rank's requests")

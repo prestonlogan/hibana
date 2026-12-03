@@ -35,6 +35,7 @@ class SchedulerConfig:
     prefill_max_waits: int = 4  # prefill steps a request may be passed over before it goes first (bounds its wait)
     decode_steps_per_chunk: int = 1  # decode steps run after each prefill step
     reserve_tokens: int = 64  # pages kept spare per admitted request for decoding
+    smooth_streaming: bool = False  # yield to decode after one chunk for a lone waiting prefill
 
     def __post_init__(self) -> None:
         for name in ("max_running", "max_queued", "chunk_size", "prefill_budget", "decode_steps_per_chunk"):
@@ -159,11 +160,13 @@ class Scheduler:
         self._reap()
         self._admit()
         if self.prefilling:
+            # Keep the second prefill opportunity if another request arrives during the first chunk.
+            yielding = self.prefilling[0] if self.cfg.smooth_streaming and self.running and len(self.prefilling) == 1 else None
             self._prefill_step()
             if self.on_progress:
                 self.on_progress()
             self._admit()
-            if self.prefilling:
+            if self.prefilling and not (self.running and len(self.prefilling) == 1 and self.prefilling[0] is yielding):
                 self._prefill_step()
                 if self.on_progress:
                     self.on_progress()

@@ -128,6 +128,7 @@ class EngineConfig:
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
     qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
     ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off
+    smooth_streaming: bool = False             # HIBANA_SMOOTH_STREAMING: yield sooner to an active decode
     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
     ssd: bool = False                         # HIBANA_SSD
     ssd_gib: float = 200.0                    # HIBANA_SSD_GIB: its capacity
@@ -220,6 +221,7 @@ class EngineConfig:
             qsa_sparse_graphs=e.get("HIBANA_QSA_SPARSE_GRAPHS", "1") != "0",
             qsa_prefill_backend=_str(e, "HIBANA_QSA_PREFILL_BACKEND", "original"),
             ple_resident=e.get("HIBANA_PLE_RESIDENT", "auto"),
+            smooth_streaming=_flag(e, "HIBANA_SMOOTH_STREAMING"),
             ssd=_flag(e, "HIBANA_SSD"),
             ssd_gib=float(e.get("HIBANA_SSD_GIB") or "200"),
             ssd_dir=_str(e, "HIBANA_SSD_DIR", SSD_DIR),
