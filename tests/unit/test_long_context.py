@@ -191,3 +191,33 @@ def test_discrete_weights_check_host_staging_and_device_peak_separately(monkeypa
     host = GIB
     with pytest.raises(MemoryError, match="host weight staging.*host floor"):
         ledger_mod.check_load_headroom(54 * GIB, device=device)
+
+
+@pytest.mark.parametrize("name, free, batch, context, future, floor, pages, slots", [
+    ("qwen38", 90, 4, 32768, 0, 6, 1858901, 166),
+    ("qwen38", 90, 4, 262144, 6, 6, 1763815, 146),
+    ("flashnext", 41, 4, 131072, 4, 12, 784994, 96),
+    ("flashnext", 58, 16, 262144, 5, 6, 1628927, 158),
+])
+def test_gb10_matches_recipe_pool_and_admission(monkeypatch, name, free, batch, context, future, floor, pages, slots):
+    from hibana.engine.executor import Executor
+    from hibana.target import FLASHNEXT
+
+    props = SimpleNamespace(name="NVIDIA GB10", major=12, minor=1, total_memory=128 * GIB)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: pytest.fail("GB10 must use host memory"))
+    monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: free * GIB)
+    target = DEFAULT_TARGET if name == "qwen38" else FLASHNEXT
+    book = Ledger(target=target, floor_bytes=floor * GIB, device=torch.device("cuda:0"))
+    assert book.plan(max_running=batch, context_len=context, future_bytes=future * GIB) == ledger_mod.Plan(
+        pages, slots, future * GIB
+    )
+    executor = Executor.__new__(Executor)
+    executor.ledger = book
+    executor.state = SimpleNamespace(can_admit=lambda ids, reserve: len(ids) + reserve <= 8)
+    decisions = []
+    for offset, reserve in ((-1, 0), (0, 1), (1, 7)):
+        monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: floor * GIB // 2 + offset)
+        decisions.append(executor.can_admit([1, 2], reserve))
+    assert decisions == [False, True, False]
+    assert executor.floor_holds == 1

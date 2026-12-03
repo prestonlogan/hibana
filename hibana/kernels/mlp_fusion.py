@@ -21,7 +21,7 @@ from types import FunctionType
 
 import torch
 
-from hibana.kernels._compat import supports_sm12x
+from hibana.kernels._compat import force_fallback, supports_sm12x
 
 PAIRS = 64  # gate/up interleave: one 128-column tile holds 64 gate columns and their 64 up columns
 # Fused against unfused (gate/up GEMM then SiLU-mul quantization), the 27B's I = 17408 on one Spark / 8704 per rank on two:
@@ -31,7 +31,7 @@ MIN_ROWS = 128
 
 def available(device: torch.device) -> bool:
     """Whether the fused kernel runs on `device` (compiling it on first use: call at load, not in a request)."""
-    return device.type == "cuda" and _kernel(torch.cuda.current_device() if device.index is None else device.index) is not None
+    return device.type == "cuda" and not force_fallback("mlp_fusion") and _kernel(torch.cuda.current_device() if device.index is None else device.index) is not None
 
 
 def applies(rows: int, gate_up) -> bool:

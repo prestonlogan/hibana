@@ -15,6 +15,11 @@ def supports_sm12x(device=None) -> bool:
     return torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
 
 
+def force_fallback(gate: str) -> bool:
+    from hibana.engine.config import current
+    return gate in current().force_fallback
+
+
 @lru_cache(maxsize=1)
 def is_arch_support_pdl() -> bool:
     # Programmatic dependent launch exists from Hopper on; GB10 is SM 12.1.

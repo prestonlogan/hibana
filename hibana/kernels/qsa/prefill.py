@@ -4,9 +4,13 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from hibana.kernels._compat import force_fallback
+from hibana.model.flashnext.reference import gemma_rms, rope_neox
+
 from .compression import load_compressor
 from .maintenance_plan import make_compression_plan
 from .query_prep import load_query_prep
+from .selection import assemble_pages
 from .topk_pages import load_topk_pages
 
 
@@ -21,9 +25,9 @@ class ScorePlan:
 class PrefillKernels:
     def __init__(self, cos_sin):
         # Constructed only for opt-in SM120/SM121. Native compilation is outside capture.
-        self.query = load_query_prep()
-        self.compress = load_compressor()
-        self.topk = load_topk_pages()
+        self.query = None if force_fallback("qsa/query_prep") else load_query_prep()
+        self.compress = None if force_fallback("qsa/compression") else load_compressor()
+        self.topk = None if force_fallback("qsa/topk_pages") else load_topk_pages()
         self.cos_sin = cos_sin
 
     @staticmethod
@@ -71,15 +75,31 @@ class PrefillKernels:
         aux=ctx.kv_pool.page_aux[indexer.name]
         projected=F.linear(x,indexer.qk)
         query=torch.empty(x.shape[0],4,128,device=x.device,dtype=torch.bfloat16)
-        self.query(projected,aux,token_pages.to(torch.int32).contiguous(),ctx.positions,
-                   indexer.q_norm,self.cos_sin,query,indexer.eps)
-        self.compress(aux,compression,indexer.k_norm,self.cos_sin,indexer.eps)
+        if force_fallback("qsa/query_prep"):
+            aux[token_pages.long(), 0] = projected[:, 512:]
+            normalized = gemma_rms(projected[:, :512].reshape_as(query), indexer.q_norm, indexer.eps)
+            query = rope_neox(normalized, ctx.positions, indexer.rotary_dim, indexer.theta)
+        else:
+            (self.query or load_query_prep())(projected, aux, token_pages.to(torch.int32).contiguous(),
+                                            ctx.positions, indexer.q_norm, self.cos_sin, query, indexer.eps)
+        if force_fallback("qsa/compression"):
+            indexer._compress(aux, seqs, x.device, x.dtype)
+        else:
+            (self.compress or load_compressor())(aux, compression, indexer.k_norm, self.cos_sin, indexer.eps)
         pages=torch.empty(x.shape[0],2051,device=x.device,dtype=torch.int32)
         counts=torch.empty(x.shape[0],device=x.device,dtype=torch.int32)
         chunk=1024 if plan.table.shape[1] <= 2048 else 256
         for start in range(0,x.shape[0],chunk):
             end=min(start+chunk,x.shape[0])
             scores=score(query,aux,plan,start,end-start,config=(64,4,4))
-            self.topk(scores,flat,base[start:end],ctx.positions[start:end],out=(pages[start:end],counts[start:end]))
+            out = pages[start:end], counts[start:end]
+            if force_fallback("qsa/topk_pages"):
+                # Native top-k excludes nonfinite scores and breaks ties by logical group index.
+                ranked = scores.masked_fill(~scores.isfinite(), -torch.inf)
+                keys = ranked.argsort(dim=1, descending=True, stable=True)[:, :512].contiguous()
+                values = ranked.gather(1, keys)
+                assemble_pages(values, keys, ctx.positions[start:end], base[start:end], flat, 4, 2051, out)
+            else:
+                (self.topk or load_topk_pages())(scores, flat, base[start:end], ctx.positions[start:end], out=out)
         side.qsa_optimized_prefill=True
         return pages,counts

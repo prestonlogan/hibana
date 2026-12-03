@@ -143,3 +143,23 @@ def test_the_ssd_tier_stores_in_the_users_data_directory_unless_moved():
     assert EngineConfig.from_env({}).ssd_dir == EngineConfig().ssd_dir == default
     cfg = EngineConfig.from_env({"HIBANA_SSD_DIR": "/nvme/ssd", "HIBANA_SSD_GIB": "50"})
     assert cfg.ssd_dir == "/nvme/ssd" and cfg.ssd_gib == 50.0
+
+
+def test_force_fallback_parsing_and_safe_serialization():
+    import json
+    from hibana.engine.config import EngineConfig, FALLBACK_GATES
+
+    assert EngineConfig.from_env({}).force_fallback == ()
+    assert EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "   "}).force_fallback == ()
+    config = EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "qsa/topk_pages, mlp_fusion, mlp_fusion"})
+    assert config.force_fallback == ("mlp_fusion", "qsa/topk_pages")
+    assert json.loads(json.dumps(config.describe()))["force_fallback"] == ["mlp_fusion", "qsa/topk_pages"]
+    assert EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": "all"}).force_fallback == FALLBACK_GATES
+
+
+@pytest.mark.parametrize("value", ["missing", "all,mlp_fusion", "mlp_fusion,"])
+def test_force_fallback_rejects_invalid_gates(value):
+    from hibana.engine.config import EngineConfig
+
+    with pytest.raises(ValueError, match="HIBANA_FORCE_FALLBACK"):
+        EngineConfig.from_env({"HIBANA_FORCE_FALLBACK": value})

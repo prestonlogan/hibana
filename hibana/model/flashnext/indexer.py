@@ -23,7 +23,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from hibana.kernels._compat import supports_sm12x
+from hibana.kernels._compat import force_fallback, supports_sm12x
 
 from hibana.model.flashnext.reference import gemma_rms, rope_neox
 
@@ -52,7 +52,7 @@ class FlashNextIndexer:
         self.cos_sin = cos_sin
         # Replicated MTP attention is outside the target prefill setting.
         self._prefill_backend = cfg.qsa_prefill_backend if sharded else "original"
-        if self._prefill_backend == "original":
+        if self._prefill_backend == "original" or force_fallback("flashnext/indexer"):
             return
         tp_size = get_tp_info().size
         geometry = (target.num_attention_heads, target.num_kv_heads, target.head_dim)
@@ -86,10 +86,12 @@ class FlashNextIndexer:
         or None when every row sees at most the budget (dense attention)."""
         if ctx.extras is not None:
             ctx.extras.qsa_optimized_prefill=False
-        optimized=getattr(self,"_prefill",None)
+        fallback = force_fallback("flashnext/indexer")
+        optimized = None if fallback else getattr(self, "_prefill", None)
         if getattr(ctx, "mrope_positions", None) is None and optimized is not None and optimized.eligible(x,ctx,self):
             return optimized.run(self,x,ctx,token_pages)
-        if getattr(ctx, "mrope_positions", None) is None and getattr(self, "_prefill_backend", "original") == "optimized" and ctx.mode == "prefill":
+        if (not fallback and getattr(ctx, "mrope_positions", None) is None
+                and getattr(self, "_prefill_backend", "original") == "optimized" and ctx.mode == "prefill"):
             from hibana.kernels.qsa.prefill import PrefillKernels
             if PrefillKernels.in_scope(x, ctx, self):
                 raise ValueError("HIBANA_QSA_PREFILL_BACKEND=optimized: unsupported sparse eager prefill; "
