@@ -187,3 +187,39 @@ The [GB10 kit instructions](https://github.com/prestonlogan/hibana/blob/port/v15
 The exact reporter URL list and modular-chain prompt are unavailable in the public issues. The fixtures follow the token widths and repeating schedule in the diagnoses. Tokenization changes at the edge of a source span can affect the guard exemption. The Chat Completions finish reason `repetition` is a Hibana extension. Clients that validate a closed finish-reason list need compatibility checks. The 512-token floor is a tunable choice and needs GB10 confirmation.
 
 The image builds, GPU execution and measured GPU minutes remain pending. MoE warning changes, arithmetic parity, end-to-end guard behavior and decode performance remain unverified on hardware. The CPU logs, JUnit XML, dry-run transcript and patch verification receipt are under the Codex Cloud task's `/tmp/hibana-v15-fixes`.
+
+## Follow-up. v1.5 stack, port and GPU prep
+
+### Recipe stack and port
+
+`release/v15-patches` carries five recipe-format patches. 0029 packages the RC CPU fixes, 0030 the visible copy guard with opt-in repetition reporting, 0031 the thinking restatement guard, 0032 explicit budgets and 0033 the MoE pair threshold. [Copy and build instructions](https://github.com/prestonlogan/hibana/tree/release/v15-patches/tools/recipe-v15)
+
+I applied the original 28 patches and recipe grep checks over `d474b74`. The five new patches passed `git apply --check` in Dockerfile order and reconstructed tree `061092372f33f7a8708216ee9329b30b82725bb8`, identical to the combined fixes before packaging files. One intermediate conflict-resolution commit, `4ffe26a`, dropped file content. Follow-up `17f24df` restored it before the stack was generated and tested. The visible and thinking guards share the exact token-span match in the combined implementation.
+
+Patch 0034 adds the existing discrete port on the fixed release. It reconstructs the port engine and dependency tree on the fixed recipe. The port passed 63 targeted ledger and QSA dispatch checks. Four GB10 CPU-probed memory plans, admission decisions, and the recorded GB10 dispatch choices matched the fixed release exactly. [Port draft](https://github.com/prestonlogan/hibana/pull/9)
+
+### CPU and script checks
+
+| Branch or tree | Passed | Failed | Skipped | Other checks |
+|---|---:|---:|---:|---|
+| `release/v15-patches` reconstructed source | 1,226 | 0 | 19 | Original and new recipe patch apply, tree identity |
+| `port/sm120-on-v15` | 1,257 | 0 | 19 | 63 focused checks and the matching GB10 receipts |
+| `port/sm120-v15-retune` | 1,258 | 0 | 19 | 38 focused CPU checks and the RTX sweep dry run |
+| `tools/tc87-bisect` | 16 dry-run steps | 0 | 0 | Five historical runtime steps, eleven patch stages, and CPU patch applicability at two historical tips |
+| `upstream/smooth-streaming` | 1,282 | 0 | 19 | 16 focused scheduler checks |
+| `upstream/cute-int8-prefill` | 1,281 | 0 | 19 | 25 focused GDN, plan and state-format checks |
+| `tools/upstream-gb10` | 7 dry-run pairs | 0 | 0 | Five existing upstream candidates and two fork-only candidates |
+
+The five engine suites ran with `bash tools/check.sh cpu -rs`. There were no xfails. The skip sets are model-cache cases and one CUDA-only case. Logs and verification receipts are under the task's `/tmp/hibana-release-v15/`.
+
+### Retune and Spark history
+
+The retune draft is stacked on the verified port so the original port diff remains reviewable by itself. GB10 keeps its W3 splits, QSA splits, verify-attention search and norm launch choices. The RTX values scale with the reported SM count and can be overridden by JSON. The sweep checks greedy parity against the untuned port, pairs three decode and synthetic NVFP4 verify-attention repetitions, and saves the winner and a loadable kernel JSON. It stops after three sweeps with gains below 3%. Timing stability, real GPU numerical parity and coverage of alternate RTX editions remain unverified. [Retune draft](https://github.com/prestonlogan/hibana/pull/10)
+
+The Spark history script walks every distinct runtime snapshot and separates the W3 trunk entry from the surrounding CUDA geometry. It also checks the full bundle with only that entry removed. The reporter's modified `3.1.1.dev5+g3dde22497` executable was unavailable in this environment. The harness parser was checked against the reporter's public JSON. The prior diagnosis reproduced the case in a warm matrix and cold isolated runs passed. The script records an unbracketed run as inconclusive and supports the warm matrix separately. [TC-87 draft](https://github.com/prestonlogan/hibana/pull/11)
+
+### Upstream readiness and handoff
+
+Fetched upstream main stayed at `739ee71`, the base of all four existing rebased branches. No second rebase was needed. The audit covers 28 recipe patches against upstream main and the five draft heads. Smooth streaming and CuTe int8-window prefill were the two model-generic candidates. They were pushed to the fork with offline PR bodies. [Patch audit](notes/upstream-drafts/AUDIT.md)
+
+The upstream GB10 kit compares each candidate with a fresh, unpatched main process and records greedy output, steady decode, first long prefill and mixed-load gaps where relevant. The browser, GPU runs, image builds and public TC-87 diagnosis were outside the CPU verification. [Fork index and run order](notes/INDEX.md)
