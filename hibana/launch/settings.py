@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hibana.engine.config import REASONING_EFFORTS
+
 
 CHECKOUT = Path(__file__).resolve().parents[2]  # the repository root when hibana is installed editable
 
@@ -32,7 +34,8 @@ SERVE_HINT = "hibana serve " + ", ".join(SERVED[:-1]) + " or " + SERVED[-1]  # w
 # knows of it: `recurrence` (`Target.recurrence`, the formats of SSM_STATES; default gdn), `w3_missing` (the warning
 # when the 3-bit profiles serve without a calibrated checkpoint: what they serve instead; none for a target that
 # publishes no copies, as Bolt, whose own calibration is optional), `w3_calibrated_only` (no nearest-rounded copies then),
-# `w3_required` (no fallback: the 3-bit profiles refuse to start without one) and `fp8_kv_only` (its attention writes
+# `w3_required` (no fallback: the 3-bit profiles refuse to start without one; `w3_fallback`, the setting that asks for the
+# target's fallback on purpose, is named in the refusal) and `fp8_kv_only` (its attention writes
 # the FP8 pool only).
 TARGET_SETTINGS = {
     "qwen38": {"HIBANA_SERVICE": "hibana-qwen38", "HIBANA_PORT": "30001", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "15",
@@ -41,7 +44,11 @@ TARGET_SETTINGS = {
     "flashnext": {"HIBANA_SERVICE": "hibana-flashnext", "HIBANA_PORT": "30004", "HIBANA_PROPOSER": "mtp",
                   "HIBANA_VERIFY_STATE": "reconstruct", "HIBANA_DRAFT_PRECISION": "fp8", "HIBANA_DRAFT": "pinned",
                   "HIBANA_DRAFT_HEAD": "w2", "HIBANA_FLASHNEXT_TRUNK": "fp8", "w3_calibrated_only": True,
-                  "w3_missing": "serving the FP8 trunk, about 24% slower single-stream than {profile} with it"},
+                  # without the copies `fast` would serve another model: FP8 trunk and NVFP4 experts, about 24% slower
+                  # single-stream, a path its measurements never covered; serving it takes asking for it
+                  "w3_required": True,
+                  "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk with the checkpoint's NVFP4 experts instead "
+                                 "(about 24% slower single-stream)"},
     # its own MTP head (the depth is the profile's), one Spark only; the draft steps read a 2-bit copy of the FP8
     # lm_head, its top 16 rescored by the FP8 rows (lossless: acceptance checks every draft against the target)
     # Both Nemotron checkpoints serve their vision encoder (image input; HIBANA_VISION=0 leaves its 1.7 GiB to the pools)
@@ -54,8 +61,10 @@ TARGET_SETTINGS = {
     # incoai's DFlash2 draft (a block of seven; HIBANA_PROPOSER=dspark drafts with the checkpoint's bundled DSpark),
     # text only. No layer is recurrent, so there is nothing to reconstruct: verification keeps each row's convolution
     # windows (snapshots)
+    # HIBANA_W3_DECODE=1 (fast, throughput) serves the published calibrated 3-bit checkpoint; there are no nearest-rounded copies
     "inkling": {"HIBANA_SERVICE": "hibana-inkling", "HIBANA_PORT": "30007", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "7",
-                "HIBANA_VERIFY_STATE": "snapshots"},
+                "HIBANA_VERIFY_STATE": "snapshots", "w3_calibrated_only": True, "w3_required": True,
+                "w3_fallback": "HIBANA_W3_DECODE=0 HIBANA_INKLING_TRUNK=fp8 to serve the FP8 trunk and the checkpoint's packed experts"},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on both, Mamba-2's FP16 with stochastic rounding.
@@ -140,6 +149,10 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # token streams 3.6 GB of weights instead of 5.4. GSM8K-200, four at a time: 95.5% against exact's 96.0%.
         # tools/lossy_gate.py --target inkling judges it, its first layer on the decode step.
         p["HIBANA_INKLING_TRUNK"] = "fp8"
+        # and the calibrated 3-bit checkpoint (docs/inkling.md#3-bit-checkpoint): the routed experts on every call, the
+        # attention projections in decode (k and v up to 32 rows). A decode token reads 2.27 GB instead of 3.59; h2h
+        # (18 prompts, greedy) 1 / 4 / 8 / 16 requests 98.3 -> 137.2, 191.3 -> 269.0, 267.5 -> 369.6, 403.4 -> 535.2.
+        p.update(HIBANA_W3_DECODE="1", HIBANA_INKLING_TRUNK="w3")
         # and expert sharing in decode and verification (lossy, Nemotron's selection): each row keeps its top 4 of 8
         # experts, and a call reads at most 12 a request and 48 in all. LiveCodeBench v6 (454 problems, sampled with
         # thinking on, 256K cap, 16 requests, 3 seeds) paired against exact: DSpark -0.66 points (95% -2.42 to +0.95),
@@ -428,6 +441,8 @@ class Settings:
             env["HIBANA_W3_WARNING"] = "; ".join(self.warnings)
         if self.ssd is not None:
             env["HIBANA_SSD_DIR"] = str(self.ssd)
+        elif self.parallel_draft and env.get("HIBANA_DRAFT_PAGES") != "0":  # the draft pages' file sits there with the tier off too: this target's own
+            env["HIBANA_SSD_DIR"] = str(Path(self.values.get("HIBANA_SSD_DIR") or self.results / "ssd" / self.target))
         return env
 
     def engine_args(self, tp: int = 1) -> list[str]:
@@ -545,6 +560,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(kv_format == "fp8" or not TARGET_SETTINGS[name].get("fp8_kv_only"), f"{name} serves an FP8 KV cache only (HIBANA_KV_FORMAT=fp8): NVFP4 KV is not supported for it yet")
     _check(values.get("HIBANA_DRAFT_VOCAB", "0").isdigit(), "HIBANA_DRAFT_VOCAB must be a row count (0 = the full lm_head)")
     _check(values.get("HIBANA_SSD", "0") in ("0", "1"), "HIBANA_SSD must be 0 or 1")
+    _check(values.get("HIBANA_REASONING_EFFORT", "").lower() in ("", *REASONING_EFFORTS),
+           "HIBANA_REASONING_EFFORT must be " + ", ".join(REASONING_EFFORTS) + ", or unset")
     _check(values.get("HIBANA_MAX_QUEUED", "0").isdigit(), "HIBANA_MAX_QUEUED must be a request count (0 = the profile's)")
     block = values.get("HIBANA_SSD_BLOCK_TOKENS", "256")
     _check(block.isdigit() and int(block) > 0 and 2048 % int(block) == 0, "HIBANA_SSD_BLOCK_TOKENS must divide 2048")
@@ -574,7 +591,9 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "or HIBANA_SPEC=0")
         _check(values.get("HIBANA_VERIFY_STATE", "snapshots") == "snapshots", "Inkling verifies with HIBANA_VERIFY_STATE=snapshots (it has no recurrent state to reconstruct)")
         _check(kv_format in ("fp8", "sim-bf16"), "Inkling supports FP8 KV, or sim-bf16 for parity")
-        _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "fp8"), "HIBANA_INKLING_TRUNK must be bf16 or fp8")
+        _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "nf12", "fp8", "w3"), "HIBANA_INKLING_TRUNK must be bf16, nf12, fp8 or w3")
+        _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
+               "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")
