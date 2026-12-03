@@ -31,6 +31,19 @@ def test_environment_names_are_unchanged():
     assert EngineConfig.from_env({"HIBANA_HF_CACHE": "/a", "HF_HOME": "/b"}).hf_cache == "/a"
 
 
+def test_recipe_settings_keep_blank_defaults_and_visible_window_fallbacks():
+    defaults = EngineConfig.from_env({})
+    assert (defaults.vision_max_pixels, defaults.warmup_prefill_tokens) == (4194304, 4096)
+    assert (defaults.tg_long_n, defaults.tg_long_vis_n, defaults.tg_short_win, defaults.tg_short_vis_win) == (24, 64, 512, 256)
+    cfg = EngineConfig.from_env({
+        "HIBANA_VISION_MAX_PIXELS": "1048576", "HIBANA_WARMUP_PREFILL_TOKENS": "",
+        "HIBANA_LOG_REQUESTS": " Off ", "HIBANA_THINK_SOFT_FIRM_BIAS": "",
+        "HIBANA_TG_LONG_N": "32", "HIBANA_TG_SHORT_WIN": "128", "HIBANA_TG_SHORT_VIS_WIN": "72",
+    })
+    assert (cfg.vision_max_pixels, cfg.warmup_prefill_tokens, cfg.log_requests) == (1048576, 0, False)
+    assert (cfg.think_soft_firm_bias, cfg.tg_long_vis_n, cfg.tg_short_vis_win) == (16.0, 32, 72)
+
+
 def test_install_and_using_scope_the_process_value(monkeypatch):
     monkeypatch.setenv("HIBANA_W3_DECODE", "1")
     assert config.current().w3_decode

@@ -11,7 +11,7 @@ import pytest
 
 from hibana.api import messages as messages_api
 from hibana.api.server import create_app
-from hibana.engine.think_close import CLOSE_ID
+from hibana.engine.config import EngineConfig
 from hibana.engine.loop import EngineUnavailable
 from hibana.engine.scheduler import QueueFull
 
@@ -21,7 +21,7 @@ CALL = '<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</paramete
 
 
 # One ID per character, with distinct IDs for the special tags.
-TAGS = {0x110000: '<tool_call>', 0x110001: '</tool_call>', 0x110002: '<think>', CLOSE_ID: '</think>'}
+TAGS = {0x110000: '<tool_call>', 0x110001: '</tool_call>', 0x110002: '<think>', EngineConfig().think_close_id: '</think>'}
 TAG_IDS = {tag: token_id for token_id, tag in TAGS.items()}
 TAG_SPLIT = re.compile('(' + '|'.join(map(re.escape, TAG_IDS)) + ')')
 

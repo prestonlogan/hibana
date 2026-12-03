@@ -16,12 +16,12 @@ VRAM and ~29 MB/draft step with zero target distribution change.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
+from hibana.engine.config import current
 from hibana.model.flashnext.hyper import HyperConnection
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.mtp_layer import MtpLayer
@@ -104,7 +104,7 @@ class FlashNextMtpHead(MtpLayer):
     def __init__(self, w, device: torch.device, model, num_pages: int, precision: str | None = None, padding_rows: int = 0):
         # Tensor parallel: the draft layer is replicated, whole on every rank (built from the whole geometry), and
         # drafts through the target's vocabulary-parallel lm_head (`VocabParallelHead`: each rank reads its rows).
-        mtp_weights_path = os.environ.get("HIBANA_MTP_WEIGHTS", "").strip()
+        mtp_weights_path = current().mtp_weights
         if mtp_weights_path:
             sd = torch.load(mtp_weights_path, map_location="cpu", weights_only=True)
             w = _OverlayWeights(w, sd)
@@ -132,7 +132,7 @@ class FlashNextMtpHead(MtpLayer):
         self.router = w.get(f"{p}.mlp.gate.weight").to(device).contiguous()
         self.experts, self.topk, self.inter = t.num_experts, t.experts_per_token, t.moe_intermediate_size
         self.w3_experts = None
-        if os.environ.get("HIBANA_MTP_W3_EXPERTS", "0") == "1":
+        if current().mtp_w3_experts:
             self.w3_experts = self._load_or_pack_w3_experts(w, p, device, t)
             self.gate_up = self.gate_up_scale = self.down = self.down_scale = None
         else:
@@ -150,9 +150,9 @@ class FlashNextMtpHead(MtpLayer):
         from safetensors import safe_open
         from hibana.kernels import w3, w3_moe
 
-        results_root = Path(os.environ.get("HIBANA_RESULTS", "/data"))
+        results_root = Path(current().results_dir)
         cache_dir = results_root / "w3-checkpoints"
-        custom_w3 = os.environ.get("HIBANA_MTP_W3_EXPERTS_PATH", "").strip()
+        custom_w3 = current().mtp_w3_experts_path
         cache_path = Path(custom_w3) if custom_w3 else (cache_dir / f"mtp-experts-w3-{t.model_revision[:12]}-v1.pt")
         if custom_w3:
             print(f"  mtp: loading custom W3 routed experts from {cache_path}", flush=True)

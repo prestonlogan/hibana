@@ -6,7 +6,6 @@ row attends over the pages its indexer selected (`kernels/qsa/attention.py`)."""
 
 from __future__ import annotations
 
-import os
 import torch
 
 _QKV_STREAM = None
@@ -40,6 +39,7 @@ def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
 class FlashNextAttention(Attention):
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, rope, ragged: ops.RaggedAttention, target, precision: str,
                  sharded: bool = True):  # noqa: D107
+        self.qkv_overlap = current().qsa_qkv_overlap
         self.layer_id = layer_id
         self.eps = target.rms_norm_eps
         self.num_heads = target.num_attention_heads
@@ -75,7 +75,7 @@ class FlashNextAttention(Attention):
         if side is None or side.qsa_seqs is None:  # graph replay (or no indexer bookkeeping)
             if side is None or side.qsa_members is None:
                 return super().forward(x, ctx, x_q)
-            if x.is_cuda and os.environ.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0":
+            if x.is_cuda and self.qkv_overlap:
                 main = torch.cuda.current_stream(x.device)
                 side = _get_qkv_stream(x.device)
                 side.wait_stream(main)

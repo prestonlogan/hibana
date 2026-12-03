@@ -10,7 +10,6 @@ capture-safe (static shapes, no host syncs).
 
 from __future__ import annotations
 
-import os
 import torch
 import triton
 import triton.language as tl
@@ -53,7 +52,8 @@ def grouped_gemma_rms(x: torch.Tensor, weight: torch.Tensor, eps: float, group: 
 def quant_fp8_parts(x: torch.Tensor, parts: torch.Tensor):
     """Per-tensor dynamic FP8 of a contiguous x whose block maxima of |x| its producer already wrote: the bits of
     `quant_fp8_small` / `draft_fp8.quant_dynamic` from one parallel launch. -> (fp8 like x, scale [1, 1])."""
-    from hibana.kernels.draft_fp8 import _pack
+    from hibana.engine.config import current
+from hibana.kernels.draft_fp8 import _pack
     n = x.numel()
     out = torch.empty(x.shape, device=x.device, dtype=torch.float8_e4m3fn)
     scale = torch.empty((1, 1), device=x.device, dtype=torch.float32)
@@ -523,9 +523,8 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     is the dummy padded graph rows use); without `slots` every row is. Weights: the fp32 softmax over E at the chosen
     experts, renormalized over them. No atomics or host sync: graph-capturable."""
     r, e = logits.shape
-    cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES)
-    parseval = os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
-    beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0")
+    cfg = current()
+    cands, parseval, beta = cfg.route_candidates, cfg.route_parseval, cfg.route_beta
     block, cp = triton.next_power_of_2(e), triton.next_power_of_2(cands)
     nw = block // 32
     dev = logits.device

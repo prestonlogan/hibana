@@ -787,6 +787,7 @@ class Executor:
     def warmup(self, log=None) -> None:
         """Run every prefill path once so first requests do not pay backend
         initialization (b12x module load, cuDNN handles, Triton compiles)."""
+        from hibana.engine.config import current
         from hibana.engine.prompts import random_ids
 
         text = (self.target.first_text_token, self.target.vocab_size)  # the ids random prompts draw from
@@ -799,7 +800,7 @@ class Executor:
         self.prefill_batch([(b, 40), (c, 70)])
         for r in (a, b, c):
             self.release(r)
-        _warm_chunk = int(os.environ.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0")
+        _warm_chunk = current().warmup_prefill_tokens
         if _warm_chunk >= 2048 and self.max_context >= _warm_chunk + 64:
             self.flush_cache()
             for _wc in (2048, _warm_chunk) if _warm_chunk > 2048 else (_warm_chunk,):

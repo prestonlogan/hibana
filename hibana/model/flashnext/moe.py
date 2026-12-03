@@ -13,7 +13,6 @@ Two expert formats, never both resident:
 
 from __future__ import annotations
 
-import os
 import torch
 
 _SHARED_STREAM = None
@@ -93,6 +92,7 @@ class MoeLayer:
                                               ColumnParallel((shared_inter, shared_inter)))
         self.shared_down = linear_cls.load(w, [f"{prefix}.shared_expert.down_proj.weight"], device, precision, ROW_PARALLEL)
         cfg = current()
+        self.overlap = cfg.moe_overlap
         # Expert selection in decode and verify forwards (HIBANA_MOE_KEEP / HIBANA_MOE_BUDGET, route_budget): the call
         # reads at most a budget of distinct experts, chosen for all its tokens; each token keeps its own top experts
         # (`guarantee`, at most `keep`), then takes others from the set, up to topk. Slots left over name no expert,
@@ -192,7 +192,7 @@ class MoeLayer:
             from hibana.kernels.w3_moe import w3_moe
             from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
-            if x.is_cuda and x.shape[0] < WIDE_ROWS and os.environ.get("HIBANA_MOE_OVERLAP", "1") != "0":
+            if x.is_cuda and x.shape[0] < WIDE_ROWS and self.overlap:
                 main = torch.cuda.current_stream(x.device)
                 side = _get_shared_stream(x.device)
                 side.wait_stream(main)

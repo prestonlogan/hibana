@@ -6,17 +6,17 @@ Decoder M-RoPE integration is required before this can be enabled in a server.
 """
 from __future__ import annotations
 import json
-import os
 import torch
 from PIL import Image
 from transformers import Qwen2VLImageProcessorPil
 from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import smart_resize
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionConfig, Qwen3_5VisionModel
 
+from hibana.engine.config import current
+
 PATCH=16
 MERGE=2
 MIN_PIXELS=256*256
-DEFAULT_MAX_PIXELS=2048*2048
 CHECKPOINT_MAX_PIXELS=4096*4096
 IMAGE_TOKEN=248056
 IMAGE_START=248053
@@ -28,7 +28,7 @@ class QwenVision:
     uses_mrope = True
 
     def __init__(self, weights, snap, device):
-        self.max_pixels = int(os.environ.get('HIBANA_VISION_MAX_PIXELS', DEFAULT_MAX_PIXELS))
+        self.max_pixels = current().vision_max_pixels
         if not MIN_PIXELS <= self.max_pixels <= CHECKPOINT_MAX_PIXELS:
             raise ValueError(f'HIBANA_VISION_MAX_PIXELS must be {MIN_PIXELS} to {CHECKPOINT_MAX_PIXELS}')
         self.identity = f'qwen4-exp-vision:v1:patch16:merge2:pil-bicubic:{MIN_PIXELS}-{self.max_pixels}\n'.encode('ascii')

@@ -33,7 +33,6 @@ the round takes the host path.
 from __future__ import annotations
 
 from hibana.engine.think_guard import (
-    _CLOSE_ID as _TG_CLOSE_ID,
     apply_think_guard as _apply_think_guard,
     think_close_bias as _think_close_bias,
 )
@@ -135,7 +134,7 @@ class AcceptGraphs:
         s = self.s
         logits = vst["logits"][:b * s].view(b, s, -1)
         with torch.inference_mode():
-            logits[:, :, _TG_CLOSE_ID].add_(st["think_bias"])
+            logits[:, :, self.spec.think_close_id].add_(st["think_bias"])
         values, index = logits.topk(SAMPLED_CANDIDATES, dim=-1)
         y = st["y"]
         accepted, correction, flags, fit = verify_candidates(values, index, y, st["params"], st["rng"], st["q"], st["support"])

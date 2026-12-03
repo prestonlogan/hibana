@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import torch
 
-from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
+from hibana.engine.config import current
 
 # The turn-ending stop tokens (im_end, endoftext): never legal inside thinking.
 # Masking only the close id routes quote-intent into EOS, which the think
@@ -71,13 +71,14 @@ def think_open(r, decode=None) -> bool:
 
 
 def _detect(r, decode) -> bool:
+    cfg = current()
     prompt = getattr(r, "prompt_ids", None) or ()
     tail = prompt[-32:]
     last_open = last_close = -1
     for i, t in enumerate(tail):
-        if t == OPEN_ID:
+        if t == cfg.think_open_id:
             last_open = i
-        elif t == CLOSE_ID:
+        elif t == cfg.think_close_id:
             last_close = i
     if last_open > last_close:
         return True
@@ -86,14 +87,15 @@ def _detect(r, decode) -> bool:
         return False
     if decode is not None:
         return decode(list(out[:8])).startswith("<think>")
-    return out[0] == OPEN_ID
+    return out[0] == cfg.think_open_id
 
 
 def note(r, token: int) -> None:
     """Track thinking state from each emitted token (Request.push)."""
-    if token == CLOSE_ID:
+    cfg = current()
+    if token == cfg.think_close_id:
         r._think_open = False
-    elif token == OPEN_ID and len(getattr(r, "output_ids", ())) <= 1:
+    elif token == cfg.think_open_id and len(getattr(r, "output_ids", ())) <= 1:
         r._think_open = True
     if _FENCE_HOST and token < len(_FENCE_HOST) and _FENCE_HOST[token]:
         r._fence_par = (getattr(r, "_fence_par", 0) + _FENCE_HOST[token]) & 1
@@ -127,14 +129,15 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
     is each row's input token, the token the row's prediction follows. Rows past
     a drafted close are already out of thinking. A close is legal only after a
     newline-ending token outside an open code fence. Returns True when applied."""
-    if nl is None or CLOSE_ID >= logits.shape[-1]:
+    close_id = current().think_close_id
+    if nl is None or close_id >= logits.shape[-1]:
         return False
     flags = _flags(requests, decode)
     if flags is None:
         return False
     device = logits.device
     committed = torch.tensor(flags, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
-    saw = (drafts == CLOSE_ID).to(torch.int64).cumsum(1)  # [b, k] closes through each draft
+    saw = (drafts == close_id).to(torch.int64).cumsum(1)  # [b, k] closes through each draft
     before = torch.nn.functional.pad(saw, (1, 0))  # [b, k + 1]: closes in drafts[:, :j]
     open_rows = committed.unsqueeze(1) & (before == 0)  # [b, s]
     prev_t = prev.to(device, non_blocking=True) if prev.device != device else prev
@@ -158,7 +161,7 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
             odd = ((lp[:, bit].unsqueeze(1) + cc) % 2).reshape(-1).bool()
             legal = legal & ~odd
     cond = open_rows.reshape(-1) & ~legal
-    logits[:, CLOSE_ID].masked_fill_(cond, float("-inf"))
+    logits[:, close_id].masked_fill_(cond, float("-inf"))
     open_flat = open_rows.reshape(-1)
     for eos in EOS_IDS:
         if eos < logits.shape[-1]:
@@ -170,7 +173,8 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
     """Mask CLOSE_ID in logits [b, V] for one position per request; `prev_ids`
     are the host-side tokens each prediction follows (last output or prompt id).
     `fence_par_flags` are the requests' fence parities (1: inside an open fence)."""
-    if nl is None or CLOSE_ID >= logits.shape[-1]:
+    close_id = current().think_close_id
+    if nl is None or close_id >= logits.shape[-1]:
         return False
     flags = _flags(requests, decode)
     if flags is None:
@@ -187,7 +191,7 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
         lp = torch.tensor(line_host, dtype=torch.bool, pin_memory=device.type == "cuda").to(device, non_blocking=True)
         legal = legal & ~lp.any(1)
     cond = committed & ~legal
-    logits[:, CLOSE_ID].masked_fill_(cond, float("-inf"))
+    logits[:, close_id].masked_fill_(cond, float("-inf"))
     for eos in EOS_IDS:
         if eos < logits.shape[-1]:
             logits[:, eos].masked_fill_(committed, float("-inf"))

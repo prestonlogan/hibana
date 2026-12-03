@@ -107,6 +107,14 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_GDN_PREFILL` | `auto` | GDN prefill kernels: `auto` (CuTe on SM12x where supported), `cute` or `triton` |
 | `HIBANA_SMOOTH_STREAMING` | off | With one prefill and an active decode, yield after the first chunk unless another prefill arrives |
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
+| `HIBANA_VISION_MAX_PIXELS` | 4,194,304 | Pixel ceiling for the Flash-Next image encoder when enabled (256 squared to 4096 squared) |
+| `HIBANA_WARMUP_PREFILL_TOKENS` | 4096 | Long startup prefill chunk, when context permits (0 disables it) |
+| `HIBANA_LOG_REQUESTS`, `HIBANA_LOG_IGNORE` | on, empty | HTTP request logs and optional comma-separated paths to skip |
+| `HIBANA_THINK_GUARD`, `HIBANA_THINK_SOFT_BIAS` | off, 0 | Thinking guard and progressive close-token bias. The budget, token IDs and repetition thresholds are in [EngineConfig](../hibana/engine/config.py) |
+| `HIBANA_QSA_QKV_OVERLAP`, `HIBANA_GDN_CONV_OVERLAP`, `HIBANA_MOE_OVERLAP` | on | Overlap Flash-Next projections or shared work where eligible (0 disables each path) |
+| `HIBANA_HYPER_MIX_CUDA`, `HIBANA_W3_SKIP_REGEX` | 0, empty | Opt-in CUDA mixer row limit and regex of Flash-Next projections to keep out of W3 |
+| `HIBANA_MTP_WEIGHTS`, `HIBANA_MTP_W3_EXPERTS`, `HIBANA_MTP_W3_EXPERTS_PATH` | empty, off, empty | Flash-Next MTP head weight override, opt-in W3 experts, and optional packed expert directory |
+| `HIBANA_ROUTE_CANDIDATES`, `HIBANA_ROUTE_PARSEVAL`, `HIBANA_ROUTE_BETA` | 20, off, 0 | Flash-Next budgeted expert routing candidates and experimental scoring controls |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
 | `HIBANA_CUDA_ARCH` | `12.1a` | The architecture the CUDA kernels built on first use target |
 | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |

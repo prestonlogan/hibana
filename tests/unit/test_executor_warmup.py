@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hibana.engine.config import current, using
 from hibana.engine.executor import Executor
 
 
@@ -57,10 +58,10 @@ class WarmupExecutor:
 def test_warmup_respects_decode_capacity_and_releases_all_requests(monkeypatch, max_batch, speculative):
     synchronized = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: synchronized.append(True))
-    monkeypatch.setenv("HIBANA_WARMUP_PREFILL_TOKENS", "4096")
     ex = WarmupExecutor(max_batch, speculative)
 
-    Executor.warmup(ex)
+    with using(current().replace(warmup_prefill_tokens=4096)):
+        Executor.warmup(ex)
 
     assert not ex.live
     assert {id(req) for req in ex.admitted} == {id(req) for req in ex.released}
