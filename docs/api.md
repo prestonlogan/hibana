@@ -42,6 +42,8 @@ speculative scratch capacity.
 | `accept_top_k`, `accept_margin` | Relaxed speculative acceptance for greedy requests: a drafted token is also accepted when the target ranks it within its top `accept_top_k` and within `accept_margin` logits of the argmax (a log-probability ratio; 1.0 means at least 37% of the top probability). Faster, and no longer the target's exact continuation; the per-request `spec_relaxed_tokens` counts such tokens. **A greedy request that sets neither field gets the server's default**, which the serving profile chooses ([operations](operations.md#serving-profiles); `fast`: top-3 within 2.0, Flash-Next with DFlash2 top-2 within 1.0; `exact`: off). Send `accept_top_k: 1` for the exact continuation on one request. Sampled requests ignore both fields. Accepted on every generation route |
 | `accept_soft` | Relaxed speculative acceptance for sampled requests, s ≥ 0: a drafted token y (MTP or DFlash2) keeps its acceptance draw u and is also accepted when u · q(y) < e^s · p(y), q the draft's law and p the request's. No token then comes out more than e^s times as often as the target's law gives it (KL to the target ≤ s); `0` is exact sampling. Unset: the server's `--accept-soft` (`HIBANA_ACCEPT_SOFT`; `fast` 0.5 on Flash-Next, 0 elsewhere). Greedy requests ignore it |
 
+Chat Completions reports `finish_reason: "repetition"` when the visible repetition guard ends generation.
+
 `GET /get_server_info` reports `speculative.draft` (the served draft
 directory), `speculative.accept_default`, `spec_stats` (rounds, proposed, accepted, emitted, `relaxed_accepts`) and, when
 tracing is on, `scheduler.traces` (records, bytes, `dropped`).

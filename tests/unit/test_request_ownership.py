@@ -204,3 +204,27 @@ def test_flush_preserves_active_prefix_until_last_release():
     cache.unlock(second)
     assert len(kv._free) == 999 and len(st._free) == 19
     assert cache.cached_tokens == 0
+
+
+@pytest.mark.parametrize("copy_source", [True, False])
+def test_visible_guard_distinguishes_a_shared_prefix_copy_from_a_loop(copy_source):
+    from hibana.engine.think_guard import apply_think_guard
+
+    # The shared URL stem repeats every 31 tokens and fills the short window.
+    stem = list(range(100, 128))
+    lines = [stem + [400 + i, 198, 271] for i in range(50)]
+    source = [token for line in lines for token in line]
+    output = source if copy_source else lines[0] * 50
+    stop = 248046
+    req = Request([9, *source, 8], SamplingParams(max_new_tokens=2400, stop_token_ids=(stop,)))
+    for token in [*output, stop]:
+        for emitted in apply_think_guard(req, [token], enabled_override=True):
+            req.push(emitted)
+        if req.finished:
+            break
+    if copy_source:
+        assert req.output_ids == [*source, stop]
+        assert req.finish_reason == "stop"
+    else:
+        assert req.finish_reason == "repetition"
+        assert req.output_ids[-1] == stop and len(req.output_ids) < len(output)

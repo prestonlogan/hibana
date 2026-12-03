@@ -75,7 +75,7 @@ class _PhaseWindow:
                 return p
         return 0
 
-    def push_and_check(self, tokens: list[int], mode: str) -> str | None:
+    def push_and_check(self, tokens: list[int], mode: str, copy_source: list[int] | None = None) -> str | None:
         if not tokens:
             return None
         if mode == "code":
@@ -131,10 +131,13 @@ class _PhaseWindow:
                     dq.append(t)
                     cnt = len(dq)
                     if triggered is None:
+                        short_reason = None
                         if cnt >= short_hard_k and self._novelty_ratio() < cfg.tg_short_hard_nov_max:
-                            triggered = f"short_hard_n{cfg.tg_short_n}_k{cnt}"
+                            short_reason = f"short_hard_n{cfg.tg_short_n}_k{cnt}"
                         elif cnt >= short_k and self._novelty_ratio() < cfg.tg_novelty_max:
-                            triggered = f"short_lownov_n{cfg.tg_short_n}_k{cnt}"
+                            short_reason = f"short_lownov_n{cfg.tg_short_n}_k{cnt}"
+                        if short_reason and not self._copied_span(copy_source, t - dq[0] + cfg.tg_short_n):
+                            triggered = short_reason
 
         if len(self.buf) > cfg.tg_long_win + 512:
             self.buf = self.buf[-cfg.tg_long_win:]
@@ -149,6 +152,23 @@ class _PhaseWindow:
             if p:
                 triggered = f"periodic_p{p}"
         return triggered
+
+    def _copied_span(self, source: list[int] | None, length: int) -> bool:
+        # The repeated prefix alone could also belong to a loop. Match the
+        # entire span between repeats, including the distinct line endings.
+        if not source or length > min(len(source), len(self.buf)):
+            return False
+        span = self.buf[-length:]
+        start, end = 0, len(source) - length + 1
+        while start < end:
+            try:
+                at = source.index(span[0], start, end)
+            except ValueError:
+                return False
+            if source[at:at + length] == span:
+                return True
+            start = at + 1
+        return False
 
     def _push_and_check_code(self, tokens: list[int]) -> str | None:
         cfg = current()
@@ -291,7 +311,7 @@ def think_close_bias(r) -> float:
     return cfg.think_soft_bias + frac2 * (firm - cfg.think_soft_bias)
 
 
-def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None, str]:
+def _push_visible_tokens(st: _GuardState, tokens: list[int], source: list[int] | None) -> tuple[str | None, str]:
     cfg = current()
     seg: list[int] = []
 
@@ -304,7 +324,7 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
         if tok in cfg.code_fence_ids:
             if seg:
                 mode, ctx = _cur_ctx()
-                rep = st.win.push_and_check(seg, mode=mode)
+                rep = st.win.push_and_check(seg, mode=mode, copy_source=source)
                 seg.clear()
                 if rep is not None:
                     return rep, ctx
@@ -316,7 +336,7 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
 
     if seg:
         mode, ctx = _cur_ctx()
-        rep = st.win.push_and_check(seg, mode=mode)
+        rep = st.win.push_and_check(seg, mode=mode, copy_source=source)
         if rep is not None:
             return rep, ctx
     _, ctx = _cur_ctx()
@@ -379,7 +399,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
         tail_vis = emitted[idx + 1 :]
         if tail_vis:
             st.vis_tokens += len(tail_vis)
-            _push_visible_tokens(st, tail_vis)
+            _push_visible_tokens(st, tail_vis, getattr(r, "prompt_ids", None))
         return emitted
 
     if st.phase == "think":
@@ -453,12 +473,13 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
         return emitted
 
     st.vis_tokens += len(emitted)
-    rep_reason, ctx = _push_visible_tokens(st, emitted)
+    rep_reason, ctx = _push_visible_tokens(st, emitted, getattr(r, "prompt_ids", None))
     if rep_reason is not None:
         if not ignore_eos:
             eos_id = int(stops[0]) if stops else cfg.think_eos_id
             out = list(emitted)
             out[-1] = eos_id
+            r._repetition_stop_token = eos_id
             st.stopped = True
             _log(r, f"type=visible_rep ctx={ctx} stopped visible repetition loop on {rep_reason} at out_len={out_len}")
             return out
