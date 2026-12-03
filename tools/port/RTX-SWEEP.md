@@ -2,6 +2,22 @@
 
 Use an exclusively reserved RTX PRO 6000 with both Linux amd64 images built from the same recipe and populated model caches. Use the fixed SM120 port as the untuned image and the retune branch as the candidate. The kit handles only the containers it creates. Keep the serving port private and free.
 
+Build the untuned image using the v1.5 fixes and SM120 recipe snippets in `tools/recipe-v15`. Once it is tagged `hibana:v15-port`, create the candidate from the same image with the added runtime changes.
+
+```sh
+git fetch origin port/sm120-on-v15 port/sm120-v15-retune
+mkdir -p "$OUT/rtx-retune-image"
+git diff --binary origin/port/sm120-on-v15 origin/port/sm120-v15-retune -- hibana/ \
+  > "$OUT/rtx-retune-image/retune.patch"
+test -s "$OUT/rtx-retune-image/retune.patch" || exit 1
+cat > "$OUT/rtx-retune-image/Dockerfile" <<'DOCKER'
+FROM hibana:v15-port
+COPY retune.patch /tmp/retune.patch
+RUN git apply --check /tmp/retune.patch && git apply /tmp/retune.patch
+DOCKER
+docker build --platform linux/amd64 -t hibana:v15-retune "$OUT/rtx-retune-image"
+```
+
 The candidate starts from its detected SM count. The JSON applied via `HIBANA_RTX_TUNING_FILE` can override `w3_scale`, per-shape `w3_splits` (keys are `N,K,rows`), `verify_attention` as `[minimum, maximum]` splits, `verify_norm_blocks`, and `qsa_splits`. The sweep also tries the draft step cost, draft length and MoE budget.
 
 Use `--kit-dir` from a checkout of the GB10 fixes kit, which supplies the shared recipe server and fixed prompts.
