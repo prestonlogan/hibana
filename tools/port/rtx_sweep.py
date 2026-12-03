@@ -168,7 +168,8 @@ def main():
                         record(label, "FAIL")
                         continue
                     paired = ratios(best, candidate)
-                    if matches(untuned, candidate) and min(paired) > 1:
+                    against_untuned = ratios(untuned, candidate)
+                    if matches(untuned, candidate) and min(paired) > 1 and min(against_untuned) > 1:
                         best = candidate
                         record(label, "KEEP", paired)
                     else:

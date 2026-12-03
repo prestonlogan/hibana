@@ -28,7 +28,7 @@ tools/port/rtx_sweep.sh --kit-dir "$KIT" --recipe "$RECIPE" --hf-cache "$HF_CACH
   --port 18889 --out "$OUT/rtx-sweep"
 ```
 
-Add `--dry-run` and a fresh output directory to print the baseline, initial candidate and coordinate grid. The timed run captures short and 30K-context greedy streams plus the fixed code and tool fixtures. A separate NVFP4 verify-attention probe exercises the 27B layout without loading a second model. A candidate must match all untuned greedy tokens and outputs and improve the geometric mean of the two decode rates and inverse verify time on all three paired repetitions. Repetitions run in each arm's server boot. The sweep stops after three passes in a row gain less than 3%. The latest winner is saved as `winning.json` and the loadable `winning-kernel-tuning.json`.
+Add `--dry-run` and a fresh output directory to print the baseline, initial candidate and coordinate grid. The timed run captures short and 30K-context greedy streams plus the fixed code and tool fixtures. A separate NVFP4 verify-attention probe exercises the 27B layout without loading a second model. A candidate must match all untuned greedy tokens and outputs and improve the geometric mean of the two decode rates and inverse verify time against both the untuned image and the current winner on all three paired repetitions. Repetitions run in each arm's server boot. The sweep stops after three passes in a row gain less than 3%. The latest winner is saved as `winning.json` and the loadable `winning-kernel-tuning.json`.
 
 | Step | Estimated GPU minutes |
 |---|---:|
