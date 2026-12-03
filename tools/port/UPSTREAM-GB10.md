@@ -1,23 +1,43 @@
-# GB10 checks for upstream candidates
+# GB10 checks for Hibana drafts
 
-Run on an exclusively reserved Spark. The script starts each branch and the pinned upstream main in separate, foreground-owned processes. It uses populated caches and a private port. All source trees, launch logs, fixture replies and summaries are under one output directory.
+Free the Spark's GPU before running the script. Hibana's evaluation tools start
+and stop their own servers on the supplied port range. Use populated model and
+W3 checkpoint caches.
 
 ```sh
+git -C "$HIBANA" fetch upstream main
 git -C "$HIBANA" fetch origin
 tools/port/upstream_gb10.sh --hibana "$HIBANA" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" \
-  --port 18889 --out "$OUT/upstream"
+  --port 30200 --out "$OUT/upstream"
 ```
 
-The baseline is upstream main at `739ee71003863c0bb927e60b49ac0497a46136a9`. Use `--arm` to run individual pairs or `--dry-run` to print all commands. The source archive for each variant is from the fork ref, then `uv sync --frozen` installs its dependencies. Each pair compares the fixture outputs and all timed greedy token IDs, then reports median decode speed for short and long contexts and the initial long prefill. A slowdown over 5% fails by default. The CUDA HyperConnection candidate is opt-in and its arithmetic can change greedy results. Any such difference is saved for review.
+`HIBANA` is the checkout with the fetched refs, `HF_CACHE` contains the pinned
+checkpoints and drafters, and `DATA_DIR` contains `w3-checkpoints/*-current`.
+Use a new output directory for each run. It contains detached source trees,
+configuration, logs, review artifacts, and each arm's ready-to-paste `PR.md`.
+The virtual environment is also there unless `--venv` points to an existing
+GB10 environment. The checkout's branch can be used independently while the
+script runs. The runner uses the existing shared GPU lock for the tools and
+the caller controls the gateway.
 
-| Arm | Workload and settings | Estimated GPU minutes per pair |
-|---|---|---:|
-| `stale-lock` | Flash-Next short, tool and 30K context, including server startup logs | 15 to 40 |
-| `qsa-split` | Flash-Next 30K context decode | 15 to 40 |
-| `w3-decode` | Flash-Next with its fast W3 geometry and exact greedy acceptance | 15 to 40 |
-| `hyper-mix` | Flash-Next with the candidate mix enabled through 16 rows | 15 to 40 |
-| `mtp-qsa` | 100K context on Flash-Next to cross the guided MTP threshold | 20 to 60 |
-| `smooth-streaming` | Flash-Next mixed load with a new long prefill during active decode, with per-stream output parity and longest gap | 20 to 50 |
-| `cute-int8` | Qwen 27B with int8 state in both arms and CuTe prefill on the candidate | 15 to 40 |
+The pinned baseline is `0c4417e09d23b04eeeb49e51d7bd64c12dae308f`. For each
+selected branch, the runner starts with `HIBANA_RUN_GPU=1 pytest tests/unit tests/gpu`.
+Speed and arithmetic branches then run the paired quick quality and speed
+evaluation, followed by the head-to-head table. The two optional numerical
+paths also run the lossy gate on their candidate checkout, with the option off
+in its own baseline arm. The paired evaluation and head-to-head baseline
+always run on pinned upstream main. A failed check stops that branch. The
+runner continues the other selected branches and exits nonzero if any fail.
 
-The estimates depend on caches and first-use compilation. The media and tool harnesses in the release kit serve separate tests.
+| Arm | Checks beyond the GPU suite |
+|---|---|
+| `stale-lock` | The suite uses a fresh Torch extension cache. |
+| `qsa-split` | Flash-Next Fast and Fast with FP8 KV each get a new paired quick quality and speed run. The head-to-head table uses FP8 KV. |
+| `w3-decode` | Flash-Next Fast paired evaluation and head-to-head. |
+| `hyper-mix` | Flash-Next, CUDA mix enabled through 16 rows on the candidate, plus the lossy gate. |
+| `mtp-qsa` | Flash-Next with the guide enabled on the candidate. A paired 128K RULER v2 sample crosses the guide threshold. The standard speed and head-to-head workloads measure the short-context path. |
+| `smooth-streaming` | Flash-Next with smooth streaming enabled on the candidate. |
+| `cute-int8` | Flash-Next and Qwen 27B with int8 state in both arms. CuTe is enabled on the candidate, and both targets get the lossy gate. |
+
+Use `--arm qsa-split`, or repeat `--arm` to select several branches. Add
+`--dry-run` to print the commands and write a plan without starting them.
