@@ -202,3 +202,33 @@ def test_keep_alone_takes_route_topk_and_prefill_the_served_route(kernels):
     served = kernels.topk[-2:]
     assert [(c.k, c.steps, c.repeat) for c in served] == [(K, 1, False), (K, 5, False)]
     assert served[0].slots is decode_slots and served[1].slots is verify_slots
+
+
+@pytest.mark.parametrize("override,expected", [
+    ({}, [False, True, True, True, True]),
+    ({"HIBANA_MOE_PAIR_BF16_ROWS": "1024"}, [False, False, False, False, True]),
+])
+def test_flashnext_moe_controls_pair_rounding_separately_from_w3_dispatch(monkeypatch, override, expected):
+    from hibana.kernels import flashnext_fused, w3_moe
+
+    choices = []
+
+    def record_pairs(experts, x, ids, weights, *, pairs, pairs_bf16):
+        assert pairs
+        choices.append(pairs_bf16)
+        return x
+
+    monkeypatch.setattr(w3_moe, "w3_moe", record_pairs)
+    monkeypatch.setattr(flashnext_fused, "moe_combine_pairs", lambda pairs, *_: pairs)
+    weights = SimpleNamespace(get=lambda name: torch.zeros(E, 4, dtype=torch.bfloat16))
+    target = SimpleNamespace(num_experts=E, experts_per_token=K, hidden_size=4, moe_intermediate_size=8,
+                             shared_expert_intermediate_size=8)
+    linear = SimpleNamespace(load=lambda *args: lambda x, **kwargs: x)
+    with config.using(config.EngineConfig.from_env(override)):
+        layer = MoeLayer(weights, "mlp", torch.device("cpu"), target, linear, "fp8",
+                         w3=SimpleNamespace(base=0, experts=E))
+    layer.route = lambda x, ctx: (torch.zeros(x.shape[0], K, dtype=torch.int32), torch.ones(x.shape[0], K))
+    for rows in (255, 256, 300, 1023, 1024):
+        layer(torch.zeros(rows, 4, dtype=torch.bfloat16), None)
+    assert choices == expected
+    assert w3_moe.WIDE_ROWS == 256

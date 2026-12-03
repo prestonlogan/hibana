@@ -180,6 +180,7 @@ class EngineConfig:
     qsa_qkv_overlap: bool = True  # HIBANA_QSA_QKV_OVERLAP
     gdn_conv_overlap: bool = True  # HIBANA_GDN_CONV_OVERLAP
     moe_overlap: bool = True  # HIBANA_MOE_OVERLAP
+    moe_pair_bf16_rows: int = 256  # HIBANA_MOE_PAIR_BF16_ROWS: Flash-Next pair rounding and shared-overlap cutoff
     hyper_mix_cuda: int = 0  # HIBANA_HYPER_MIX_CUDA
     w3_skip_regex: str = ""  # HIBANA_W3_SKIP_REGEX
     mtp_weights: str = ""  # HIBANA_MTP_WEIGHTS
@@ -234,6 +235,8 @@ class EngineConfig:
     tg_code_periodic_p1_reps: int = 64  # HIBANA_TG_CODE_PERIODIC_P1_REPS
 
     def __post_init__(self) -> None:
+        if self.moe_pair_bf16_rows < 1:
+            raise ValueError("HIBANA_MOE_PAIR_BF16_ROWS must be at least 1")
         if self.bolt_experts not in ("bf16", "fp8", "b12x"):
             raise ValueError(f"HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x; got {self.bolt_experts!r}")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
@@ -332,6 +335,7 @@ class EngineConfig:
             qsa_qkv_overlap=e.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0",
             gdn_conv_overlap=e.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0",
             moe_overlap=e.get("HIBANA_MOE_OVERLAP", "1") != "0",
+            moe_pair_bf16_rows=_positive(e, "HIBANA_MOE_PAIR_BF16_ROWS", 256),
             hyper_mix_cuda=int(e.get("HIBANA_HYPER_MIX_CUDA", "0")),
             w3_skip_regex=e.get("HIBANA_W3_SKIP_REGEX", "").strip(),
             mtp_weights=e.get("HIBANA_MTP_WEIGHTS", "").strip(),

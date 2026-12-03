@@ -93,6 +93,7 @@ class MoeLayer:
         self.shared_down = linear_cls.load(w, [f"{prefix}.shared_expert.down_proj.weight"], device, precision, ROW_PARALLEL)
         cfg = current()
         self.overlap = cfg.moe_overlap
+        self.pair_bf16_rows = cfg.moe_pair_bf16_rows
         # Expert selection in decode and verify forwards (HIBANA_MOE_KEEP / HIBANA_MOE_BUDGET, route_budget): the call
         # reads at most a budget of distinct experts, chosen for all its tokens; each token keeps its own top experts
         # (`guarantee`, at most `keep`), then takes others from the set, up to topk. Slots left over name no expert,
@@ -190,9 +191,8 @@ class MoeLayer:
         if self.w3 is not None:
             # the 3-bit experts' per-pair outputs, summed by the combine itself: the same bits without the routed sum's round trip
             from hibana.kernels.w3_moe import w3_moe
-            from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
-            if x.is_cuda and x.shape[0] < WIDE_ROWS and self.overlap:
+            if x.is_cuda and x.shape[0] < self.pair_bf16_rows and self.overlap:
                 main = torch.cuda.current_stream(x.device)
                 side = _get_shared_stream(x.device)
                 side.wait_stream(main)
@@ -203,7 +203,7 @@ class MoeLayer:
                 main.wait_stream(side)
             else:
                 ids, weights = self.route(x, ctx)
-                pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
+                pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= self.pair_bf16_rows)
                 shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
