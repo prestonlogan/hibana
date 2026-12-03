@@ -21,14 +21,12 @@ def _get_qkv_stream(device: torch.device) -> torch.cuda.Stream:
 from hibana.engine.config import current
 from hibana.kernels import ops
 from hibana.model.attention import Attention
+from hibana.model.flashnext.extras import QSA_GUIDE
 from hibana.model.flashnext.indexer import FlashNextIndexer
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.norm import GemmaRMSNorm
 from hibana.weights.sharding import REPLICATED, ROW_PARALLEL, ColumnParallel
 
-
-
-QSA_GUIDE = {}
 
 
 def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
