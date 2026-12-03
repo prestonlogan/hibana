@@ -1,0 +1,210 @@
+diff --git a/docs/api.md b/docs/api.md
+index bba7ab6..1fd5f61 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -42,6 +42,10 @@ speculative scratch capacity.
+ | `accept_top_k`, `accept_margin` | Relaxed speculative acceptance for greedy requests: a drafted token is also accepted when the target ranks it within its top `accept_top_k` and within `accept_margin` logits of the argmax (a log-probability ratio; 1.0 means at least 37% of the top probability). Faster, and no longer the target's exact continuation; the per-request `spec_relaxed_tokens` counts such tokens. **A greedy request that sets neither field gets the server's default**, which the serving profile chooses ([operations](operations.md#serving-profiles); `fast`: top-3 within 2.0, Flash-Next with DFlash2 top-2 within 1.0; `exact`: off). Send `accept_top_k: 1` for the exact continuation on one request. Sampled requests ignore both fields. Accepted on every generation route |
+ | `accept_soft` | Relaxed speculative acceptance for sampled requests, s ≥ 0: a drafted token y (MTP or DFlash2) keeps its acceptance draw u and is also accepted when u · q(y) < e^s · p(y), q the draft's law and p the request's. No token then comes out more than e^s times as often as the target's law gives it (KL to the target ≤ s); `0` is exact sampling. Unset: the server's `--accept-soft` (`HIBANA_ACCEPT_SOFT`; `fast` 0.5 on Flash-Next, 0 elsewhere). Greedy requests ignore it |
+
++Chat Completions reports `finish_reason: "stop"` by default when the visible repetition guard ends generation.
++Set `HIBANA_REPORT_REPETITION_STOP=1` on the server to report `finish_reason: "repetition"` for these stops.
++The shared-prefix copy protection applies with either setting.
++
+ `GET /get_server_info` reports `speculative.draft` (the served draft
+ directory), `speculative.accept_default`, `spec_stats` (rounds, proposed, accepted, emitted, `relaxed_accepts`) and, when
+ tracing is on, `scheduler.traces` (records, bytes, `dropped`).
+diff --git a/docs/operations.md b/docs/operations.md
+index fd27552..3fe469f 100644
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -112,6 +112,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
+ | `HIBANA_DEFAULT_TEMPERATURE`, `HIBANA_DEFAULT_TOP_P` | unset | Override default HTTP request sampling values |
+ | `HIBANA_LOG_REQUESTS`, `HIBANA_LOG_IGNORE` | on, empty | HTTP request logs and optional comma-separated paths to skip |
+ | `HIBANA_THINK_GUARD`, `HIBANA_THINK_SOFT_BIAS` | off, 0 | Thinking guard and progressive close-token bias. The budget, token IDs and repetition thresholds are in [EngineConfig](../hibana/engine/config.py) |
++| `HIBANA_REPORT_REPETITION_STOP` | off | Set to `1` to report `repetition` for visible guard stops. The default finish reason is `stop`. |
+ | `HIBANA_QSA_QKV_OVERLAP`, `HIBANA_GDN_CONV_OVERLAP`, `HIBANA_MOE_OVERLAP` | on | Overlap Flash-Next projections or shared work where eligible (0 disables each path) |
+ | `HIBANA_HYPER_MIX_CUDA`, `HIBANA_W3_SKIP_REGEX` | 0, empty | Opt-in CUDA mixer row limit and regex of Flash-Next projections to keep out of W3 |
+ | `HIBANA_MTP_WEIGHTS`, `HIBANA_MTP_W3_EXPERTS`, `HIBANA_MTP_W3_EXPERTS_PATH` | empty, off, empty | Flash-Next MTP head weight override, opt-in W3 experts, and optional packed expert directory |
+diff --git a/hibana/engine/config.py b/hibana/engine/config.py
+index f300131..bb9bafd 100644
+--- a/hibana/engine/config.py
++++ b/hibana/engine/config.py
+@@ -191,6 +191,7 @@ class EngineConfig:
+     route_beta: float = 0.0  # HIBANA_ROUTE_BETA
+     # --- Reasoning budget, token IDs and repetition thresholds
+     think_guard: bool = False  # HIBANA_THINK_GUARD
++    report_repetition_stop: bool = False  # HIBANA_REPORT_REPETITION_STOP: distinguish visible guard stops
+     think_open_id: int = 248068  # HIBANA_THINK_OPEN_ID
+     think_close_id: int = 248069  # HIBANA_THINK_CLOSE_ID
+     think_eos_id: int = 248046  # HIBANA_THINK_EOS_ID
+@@ -342,6 +343,7 @@ class EngineConfig:
+             route_parseval=e.get("HIBANA_ROUTE_PARSEVAL", "0") == "1",
+             route_beta=float(e.get("HIBANA_ROUTE_BETA") or "0.0"),
+             think_guard=e.get("HIBANA_THINK_GUARD", "0") == "1",
++            report_repetition_stop=_flag(e, "HIBANA_REPORT_REPETITION_STOP"),
+             think_open_id=int(e.get("HIBANA_THINK_OPEN_ID", "248068")),
+             think_close_id=int(e.get("HIBANA_THINK_CLOSE_ID", "248069")),
+             think_eos_id=int(e.get("HIBANA_THINK_EOS_ID", "248046")),
+diff --git a/hibana/engine/request.py b/hibana/engine/request.py
+index c039202..ba8b688 100644
+--- a/hibana/engine/request.py
++++ b/hibana/engine/request.py
+@@ -10,6 +10,7 @@ import torch
+
+ from hibana.engine.sampler import SamplingParams
+ from hibana.engine import think_close
++from hibana.engine.config import current
+ from hibana.cache.request_state import RequestState
+
+
+@@ -91,6 +92,8 @@ class Request(RequestState):
+         think_close.note(self, token)
+         if self.grammar is not None and not self.grammar.accept(token):
+             self._finish("grammar")  # every path masks by the grammar, so this means a bug, not model output
++        elif token == getattr(self, "_repetition_stop_token", None):
++            self._finish("repetition" if current().report_repetition_stop else "stop")
+         elif not self.params.ignore_eos and token in self.params.stop_token_ids:
+             self._finish("stop")
+         elif len(self.output_ids) >= self.params.max_new_tokens:
+diff --git a/hibana/engine/think_guard.py b/hibana/engine/think_guard.py
+index 50bdcc4..01562c9 100644
+--- a/hibana/engine/think_guard.py
++++ b/hibana/engine/think_guard.py
+@@ -75,7 +75,7 @@ class _PhaseWindow:
+                 return p
+         return 0
+
+-    def push_and_check(self, tokens: list[int], mode: str) -> str | None:
++    def push_and_check(self, tokens: list[int], mode: str, copy_source: list[int] | None = None) -> str | None:
+         if not tokens:
+             return None
+         if mode == "code":
+@@ -131,10 +131,13 @@ class _PhaseWindow:
+                     dq.append(t)
+                     cnt = len(dq)
+                     if triggered is None:
++                        short_reason = None
+                         if cnt >= short_hard_k and self._novelty_ratio() < cfg.tg_short_hard_nov_max:
+-                            triggered = f"short_hard_n{cfg.tg_short_n}_k{cnt}"
++                            short_reason = f"short_hard_n{cfg.tg_short_n}_k{cnt}"
+                         elif cnt >= short_k and self._novelty_ratio() < cfg.tg_novelty_max:
+-                            triggered = f"short_lownov_n{cfg.tg_short_n}_k{cnt}"
++                            short_reason = f"short_lownov_n{cfg.tg_short_n}_k{cnt}"
++                        if short_reason and not self._copied_span(copy_source, t - dq[0] + cfg.tg_short_n):
++                            triggered = short_reason
+
+         if len(self.buf) > cfg.tg_long_win + 512:
+             self.buf = self.buf[-cfg.tg_long_win:]
+@@ -150,6 +153,23 @@ class _PhaseWindow:
+                 triggered = f"periodic_p{p}"
+         return triggered
+
++    def _copied_span(self, source: list[int] | None, length: int) -> bool:
++        # The repeated prefix alone could also belong to a loop. Match the
++        # entire span between repeats, including the distinct line endings.
++        if not source or length > min(len(source), len(self.buf)):
++            return False
++        span = self.buf[-length:]
++        start, end = 0, len(source) - length + 1
++        while start < end:
++            try:
++                at = source.index(span[0], start, end)
++            except ValueError:
++                return False
++            if source[at:at + length] == span:
++                return True
++            start = at + 1
++        return False
++
+     def _push_and_check_code(self, tokens: list[int]) -> str | None:
+         cfg = current()
+         triggered: str | None = None
+@@ -291,7 +311,7 @@ def think_close_bias(r) -> float:
+     return cfg.think_soft_bias + frac2 * (firm - cfg.think_soft_bias)
+
+
+-def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None, str]:
++def _push_visible_tokens(st: _GuardState, tokens: list[int], source: list[int] | None) -> tuple[str | None, str]:
+     cfg = current()
+     seg: list[int] = []
+
+@@ -304,7 +324,7 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
+         if tok in cfg.code_fence_ids:
+             if seg:
+                 mode, ctx = _cur_ctx()
+-                rep = st.win.push_and_check(seg, mode=mode)
++                rep = st.win.push_and_check(seg, mode=mode, copy_source=source)
+                 seg.clear()
+                 if rep is not None:
+                     return rep, ctx
+@@ -316,7 +336,7 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
+
+     if seg:
+         mode, ctx = _cur_ctx()
+-        rep = st.win.push_and_check(seg, mode=mode)
++        rep = st.win.push_and_check(seg, mode=mode, copy_source=source)
+         if rep is not None:
+             return rep, ctx
+     _, ctx = _cur_ctx()
+@@ -379,7 +399,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+         tail_vis = emitted[idx + 1 :]
+         if tail_vis:
+             st.vis_tokens += len(tail_vis)
+-            _push_visible_tokens(st, tail_vis)
++            _push_visible_tokens(st, tail_vis, getattr(r, "prompt_ids", None))
+         return emitted
+
+     if st.phase == "think":
+@@ -453,12 +473,13 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+         return emitted
+
+     st.vis_tokens += len(emitted)
+-    rep_reason, ctx = _push_visible_tokens(st, emitted)
++    rep_reason, ctx = _push_visible_tokens(st, emitted, getattr(r, "prompt_ids", None))
+     if rep_reason is not None:
+         if not ignore_eos:
+             eos_id = int(stops[0]) if stops else cfg.think_eos_id
+             out = list(emitted)
+             out[-1] = eos_id
++            r._repetition_stop_token = eos_id
+             st.stopped = True
+             _log(r, f"type=visible_rep ctx={ctx} stopped visible repetition loop on {rep_reason} at out_len={out_len}")
+             return out
+diff --git a/tests/unit/test_request_ownership.py b/tests/unit/test_request_ownership.py
+index 91285ed..2cc4724 100644
+--- a/tests/unit/test_request_ownership.py
++++ b/tests/unit/test_request_ownership.py
+@@ -204,3 +204,33 @@ def test_flush_preserves_active_prefix_until_last_release():
+     cache.unlock(second)
+     assert len(kv._free) == 999 and len(st._free) == 19
+     assert cache.cached_tokens == 0
++
++
++@pytest.mark.parametrize("copy_source", [True, False])
++@pytest.mark.parametrize("env,guard_reason", [
++    pytest.param({}, "stop", id="default"),
++    pytest.param({"HIBANA_REPORT_REPETITION_STOP": "1"}, "repetition", id="opt-in"),
++])
++def test_visible_guard_distinguishes_a_shared_prefix_copy_from_a_loop(copy_source, env, guard_reason):
++    from hibana.engine.config import EngineConfig, using
++    from hibana.engine.think_guard import apply_think_guard
++
++    # The shared URL stem repeats every 31 tokens and fills the short window.
++    stem = list(range(100, 128))
++    lines = [stem + [400 + i, 198, 271] for i in range(50)]
++    source = [token for line in lines for token in line]
++    output = source if copy_source else lines[0] * 50
++    stop = 248046
++    req = Request([9, *source, 8], SamplingParams(max_new_tokens=2400, stop_token_ids=(stop,)))
++    with using(EngineConfig.from_env(env)):
++        for token in [*output, stop]:
++            for emitted in apply_think_guard(req, [token], enabled_override=True):
++                req.push(emitted)
++            if req.finished:
++                break
++    if copy_source:
++        assert req.output_ids == [*source, stop]
++        assert req.finish_reason == "stop"
++    else:
++        assert req.finish_reason == guard_reason
++        assert req.output_ids[-1] == stop and len(req.output_ids) < len(output)

@@ -1,0 +1,276 @@
+diff --git a/docs/api.md b/docs/api.md
+index 1fd5f61..872b0af 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -31,6 +31,7 @@ speculative scratch capacity.
+ | `stop` | A nonempty string or list of nonempty stop strings |
+ | `n` | 1 to 16 choices (non-streaming). The prompt is prefilled once by a one-token primer and published to the prefix cache; the n samples resume at its last chunk end (at most 64 tokens re-prefilled each) and decode side by side, up to the batch size at a time. With a `seed`, choice i uses seed + i; use a temperature above 0 for distinct choices |
+ | `chat_template_kwargs.enable_thinking` | Thinking defaults to true; false disables it |
++| `thinking_budget` | Nonnegative reasoning-token cap for an open Qwen thinking block. The server selects the close token when the cap is reached, leaving the rest of the output budget for the answer. The top-level field takes precedence over `chat_template_kwargs.thinking_budget`. An omitted budget keeps the server guard defaults. |
+ | `reasoning_effort` | `low`, `medium`, `high` select the template's reasoning instruction (`low`, `medium`, `xhigh`; `high` and `max` map to `xhigh`, the default); unknown values keep the default; `chat_template_kwargs.reasoning_effort` takes precedence |
+ | `tools` | Tool schemas passed to the template; generated calls are parsed |
+ | `tool_choice` omitted/null/`auto` | Unconstrained model choice |
+@@ -155,7 +156,8 @@ prompt length as `{"input_tokens": N}`.
+ | `messages` | `user`, `assistant` and `system` turns (see below). Text; in assistant turns `thinking` (rendered as reasoning; signatures are not checked), `redacted_thinking` (dropped) and `tool_use`; in user turns `tool_result` with string or text-block content, in order with the turn's text |
+ | `tools` | Custom tools become the chat tool schemas; typed server tools (`web_search_*` and similar) are dropped |
+ | `tool_choice` | `auto` or omitted: unconstrained. `none`: as in chat. `any` / `{"type":"tool","name":...}`: constrained, as chat's `required` / named function (one or more calls to any tool / exactly one call to that tool, [constrained output](#constrained-output)); they need `tools`, and the name must be one of them |
+-| `thinking` | `enabled` or `adaptive` turn thinking on (`budget_tokens` is not enforced), `disabled` turns it off; omitted, `chat_template_kwargs.enable_thinking` decides, default on |
++| `thinking` | `enabled` or `adaptive` turn thinking on (with `enabled`, `budget_tokens` sets the reasoning cap), `disabled` turns it off; omitted, `chat_template_kwargs.enable_thinking` decides, default on |
++| `thinking_budget` | Same reasoning cap as Chat Completions. Top-level `thinking_budget` takes precedence over `thinking.budget_tokens`, which takes precedence over `chat_template_kwargs.thinking_budget`. |
+ | `output_config.effort` | As chat `reasoning_effort`: Claude Code's default `high` is the template's `xhigh`, `/effort low` its `low` (the template's instruction only, not a token budget) |
+ | `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream` | As the chat fields, except that an omitted `temperature` is Anthropic's 1.0 (with the chat defaults top_p 0.95 and top_k 20, the models' own generation config), not greedy. Claude Code sends no sampling fields, and greedy thinking looped until `max_tokens` in its sessions |
+ | `trace`, `accept_top_k`, `accept_margin`, `accept_soft`, `chat_template_kwargs` | Hibana's extensions, as in chat |
+diff --git a/hibana/api/messages.py b/hibana/api/messages.py
+index 25b05d1..72db7b7 100644
+--- a/hibana/api/messages.py
++++ b/hibana/api/messages.py
+@@ -121,7 +121,7 @@ def _thinking(value) -> bool | None:
+     if value is None:
+         return None
+     kind = value.get("type") if isinstance(value, dict) else None
+-    if kind in ("enabled", "adaptive"):  # budget_tokens is accepted, not enforced
++    if kind in ("enabled", "adaptive"):
+         return True
+     if kind == "disabled":
+         return False
+diff --git a/hibana/api/server.py b/hibana/api/server.py
+index 52da310..99c29c0 100644
+--- a/hibana/api/server.py
++++ b/hibana/api/server.py
+@@ -35,7 +35,7 @@ from hibana.api.chat_template import ChatTemplate
+ from hibana.api.detok import Detokenizer
+ from hibana.api.parsers.reasoning import ReasoningParser
+ from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
+-from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
++from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs, _thinking_budget
+ from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
+ from hibana.engine import think_close
+ from hibana.engine.grammar import Grammars
+@@ -517,6 +517,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
+         # OpenAI API, vLLM and SGLang: a fixed default cut off clients that leave it unset (Aider) mid-thought.
+         limit = describe.get("context_length", targets.DEFAULT_TARGET.context_length)
+         params = _sample(body, max_default=max(1, limit - len(ids)), chat=True)
++        params.thinking_budget = _thinking_budget(body, in_reasoning)
+         params.message_boundary = boundary
+         if spec is not None:
+             params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning)
+@@ -686,6 +687,9 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
+             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
+         sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
+         params = _sample({**sampling, "max_tokens": max_tokens}, chat=True)
++        thinking = body.get("thinking") or {}
++        native_budget = thinking.get("budget_tokens") if thinking.get("type") == "enabled" else None
++        params.thinking_budget = _thinking_budget(body, in_reasoning, native=native_budget)
+         params.message_boundary = boundary
+         if forced is not None:
+             if not tools:
+diff --git a/hibana/api/validation.py b/hibana/api/validation.py
+index 45d39f6..998633e 100644
+--- a/hibana/api/validation.py
++++ b/hibana/api/validation.py
+@@ -101,6 +101,17 @@ def _stops(body: dict) -> list[str]:
+ _EFFORT = {"low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
+
+
++def _thinking_budget(body: dict, in_reasoning: bool, native=None) -> int | None:
++    kwargs = body.get("chat_template_kwargs") or {}
++    value = next((item for item in (body.get("thinking_budget"), native, kwargs.get("thinking_budget"))
++                  if item is not None), None)
++    if type(value) is float and math.isfinite(value) and value.is_integer():
++        value = int(value)
++    if value is not None and (type(value) is not int or value < 0):
++        raise InvalidRequest("thinking_budget must be a nonnegative integer")
++    return value if in_reasoning else None
++
++
+ def _template_kwargs(body: dict) -> tuple[dict, bool]:
+     """chat_template_kwargs without enable_thinking, and the thinking switch (default on).
+
+@@ -108,6 +119,7 @@ def _template_kwargs(body: dict) -> tuple[dict, bool]:
+     `output_config.effort`) selects the template's reasoning effort unless
+     chat_template_kwargs sets it; unknown levels keep the template default."""
+     kwargs = dict(body.get("chat_template_kwargs") or {})
++    kwargs.pop("thinking_budget", None)
+     config = body.get("output_config")
+     effort = body.get("reasoning_effort") or (config.get("effort") if isinstance(config, dict) else None)
+     if "reasoning_effort" not in kwargs and isinstance(effort, str) and effort.lower() in _EFFORT:
+diff --git a/hibana/engine/sampler.py b/hibana/engine/sampler.py
+index 651a2c0..0a0f1cd 100644
+--- a/hibana/engine/sampler.py
++++ b/hibana/engine/sampler.py
+@@ -46,9 +46,13 @@ class SamplingParams:
+     # 64-token grid (`Executor._checkpoint_positions`): a conversation's next turn keeps the messages before its last.
+     message_boundary: int = 0
+
++    thinking_budget: int | None = None  # explicit cap on generated reasoning tokens, separate from max_new_tokens
++
+     def validate(self) -> None:
+         if type(self.max_new_tokens) is not int or self.max_new_tokens < 1:
+             raise InvalidRequest("max_new_tokens must be a positive integer")
++        if self.thinking_budget is not None and (type(self.thinking_budget) is not int or self.thinking_budget < 0):
++            raise InvalidRequest("thinking_budget must be a nonnegative integer")
+         for name, value, valid in (
+             ("temperature", self.temperature, lambda x: x >= 0),
+             ("top_p", self.top_p, lambda x: 0 < x <= 1),
+diff --git a/hibana/engine/think_close.py b/hibana/engine/think_close.py
+index b5e4e9f..9492814 100644
+--- a/hibana/engine/think_close.py
++++ b/hibana/engine/think_close.py
+@@ -123,6 +123,24 @@ def _flags(requests, decode) -> list[bool] | None:
+     return flags if any(flags) else None
+
+
++def _force_budget_close(logits, requests, flags, open_rows, close_id: int, width: int) -> None:
++    rows = []
++    for i, (req, active) in enumerate(zip(requests, flags)):
++        budget = getattr(req.params, "thinking_budget", None)
++        if active and budget is not None:
++            remaining = max(0, budget - len(req.output_ids))
++            if remaining < width:
++                rows.append(i * width + remaining)
++    if rows:
++        # A close already in the accepted draft prefix takes precedence. When
++        # the forced token differs from the draft, acceptance ends at that row.
++        forced = torch.zeros_like(open_rows)
++        forced[rows] = True
++        forced &= open_rows
++        logits.masked_fill_(forced.unsqueeze(-1), float("-inf"))
++        logits[:, close_id].masked_fill_(forced, 0.0)
++
++
+ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None, dq=None) -> bool:
+     """Mask CLOSE_ID in verify logits [b * s, V] where a real close cannot
+     happen. `drafts` [b, k] are the round's proposals (s = k + 1); `prev` [b * s]
+@@ -166,6 +184,7 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
+     for eos in EOS_IDS:
+         if eos < logits.shape[-1]:
+             logits[:, eos].masked_fill_(open_flat, float("-inf"))
++    _force_budget_close(logits, requests, flags, open_flat, close_id, drafts.shape[1] + 1)
+     return True
+
+
+@@ -195,4 +214,5 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
+     for eos in EOS_IDS:
+         if eos < logits.shape[-1]:
+             logits[:, eos].masked_fill_(committed, float("-inf"))
++    _force_budget_close(logits, requests, flags, committed, close_id, 1)
+     return True
+diff --git a/hibana/engine/think_guard.py b/hibana/engine/think_guard.py
+index 74bd56e..d8a00e4 100644
+--- a/hibana/engine/think_guard.py
++++ b/hibana/engine/think_guard.py
+@@ -428,15 +428,16 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+
+         # 2. Thinking budget cap (last line of defense, waits up to cfg.think_budget_grace tokens for newline/sentence end)
+         budget_hit = False
+-        budget = cfg.think_max_tokens
+-        if max_tok >= 64:
+-            budget = min(max(32, int(cfg.think_budget_frac * max_tok)), cfg.think_max_tokens)
+-            if out_len >= budget:
+-                if (emitted[-1] in _BOUNDARY_IDS) or (out_len >= budget + cfg.think_budget_grace) or (max_tok - out_len <= 64):
++        if getattr(params, "thinking_budget", None) is None:
++            budget = cfg.think_max_tokens
++            if max_tok >= 64:
++                budget = min(max(32, int(cfg.think_budget_frac * max_tok)), cfg.think_max_tokens)
++                if out_len >= budget:
++                    if (emitted[-1] in _BOUNDARY_IDS) or (out_len >= budget + cfg.think_budget_grace) or (max_tok - out_len <= 64):
++                        budget_hit = True
++            elif st.think_tokens >= cfg.think_max_tokens:
++                if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= cfg.think_max_tokens + cfg.think_budget_grace):
+                     budget_hit = True
+-        elif st.think_tokens >= cfg.think_max_tokens:
+-            if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= cfg.think_max_tokens + cfg.think_budget_grace):
+-                budget_hit = True
+
+         # 3. Multi-scale repetition check inside <think>
+         rep_reason = st.win.push_and_check(emitted, mode="think", copy_source=getattr(r, "prompt_ids", None))
+diff --git a/tests/unit/test_messages_api.py b/tests/unit/test_messages_api.py
+index 599212a..cb7ddbc 100644
+--- a/tests/unit/test_messages_api.py
++++ b/tests/unit/test_messages_api.py
+@@ -724,3 +724,28 @@ def test_chat_tool_call_in_unclosed_reasoning_is_a_tool_call(stream):
+         assert choice['finish_reason'] == 'tool_calls' and not (choice['message']['content'] or '').strip()
+         assert json.loads(choice['message']['tool_calls'][0]['function']['arguments']) == {'city': 'Paris', 'days': 2}
+         assert choice['message']['reasoning_content'].strip() == 'Let me check.'
++
++
++@pytest.mark.parametrize("path,fields,expected", [
++    ("/v1/chat/completions", {"thinking_budget": 1500, "max_tokens": 24000}, 1500),
++    ("/v1/chat/completions", {"chat_template_kwargs": {"thinking_budget": 300}}, 300),
++    ("/v1/messages", {"thinking_budget": 1500, "max_tokens": 24000}, 1500),
++    ("/v1/messages", {"thinking": {"type": "enabled", "budget_tokens": 300}}, 300),
++    ("/v1/messages", {"thinking_budget": 0, "thinking": {"type": "enabled", "budget_tokens": 300}}, 0),
++    ("/v1/messages", {"thinking_budget": 300, "thinking": {"type": "disabled"}}, None),
++])
++def test_explicit_thinking_budget_reaches_the_engine(path, fields, expected):
++    response, engine, _ = post(body(**fields), path=path)
++    assert response.status_code == 200, response.text
++    params = engine.submit.await_args.args[1]
++    assert params.thinking_budget == expected
++    assert params.max_new_tokens == fields.get("max_tokens", 256)
++
++
++@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
++@pytest.mark.parametrize("budget", [-1, True, 1.5])
++def test_invalid_thinking_budget_is_rejected_before_admission(path, budget):
++    response, engine, _ = post(body(thinking_budget=budget), path=path)
++    assert response.status_code == 400
++    assert "thinking_budget" in response.text
++    engine.submit.assert_not_awaited()
+diff --git a/tests/unit/test_request_ownership.py b/tests/unit/test_request_ownership.py
+index 634b796..ab129cb 100644
+--- a/tests/unit/test_request_ownership.py
++++ b/tests/unit/test_request_ownership.py
+@@ -262,3 +262,52 @@ def test_thinking_guard_allows_early_and_restated_multiplier_schedules(start, re
+         assert start < len(req.output_ids) <= len(trace)
+     else:
+         assert req.output_ids == trace
++
++
++def test_explicit_thinking_budget_forces_close_on_the_plain_path_without_a_newline():
++    from hibana.engine import think_close
++    from hibana.engine.config import current, using
++
++    with using(current().replace(think_open_id=62, think_close_id=63)):
++        req = Request([62, 7], SamplingParams(max_new_tokens=10, stop_token_ids=(), thinking_budget=0))
++        logits = torch.zeros((1, 64))
++        logits[0, 5] = 10
++        think_close.sample(logits, [req], [7], torch.zeros(64, dtype=torch.bool))
++        assert logits.argmax(-1).tolist() == [63]
++        req.push(63)
++        logits.zero_()
++        logits[0, 5] = 10
++        think_close.sample(logits, [req], [63], torch.zeros(64, dtype=torch.bool))
++        assert logits.argmax(-1).tolist() == [5]
++
++
++def test_explicit_budget_forces_the_right_verify_row_and_respects_an_earlier_close():
++    from hibana.engine import think_close
++    from hibana.engine.config import current, using
++
++    with using(current().replace(think_open_id=62, think_close_id=63)):
++        reqs = [Request([62], SamplingParams(max_new_tokens=20, stop_token_ids=())) for _ in range(2)]
++        for req in reqs:
++            req.params.thinking_budget = 5
++            for token in [2, 3, 4]:
++                req.push(token)
++        logits = torch.zeros((8, 64))
++        logits[:, 5] = 10
++        logits[4, 63] = 20
++        drafts = torch.tensor([[5, 6, 7], [63, 6, 7]])
++        prev = torch.tensor([4, 5, 6, 7, 4, 63, 6, 7])
++        newline = torch.zeros(64, dtype=torch.bool)
++        newline[4] = True
++        think_close.verify(logits, reqs, drafts, prev, newline)
++        assert logits.argmax(-1).view(2, 4).tolist() == [[5, 5, 63, 5], [63, 5, 5, 5]]
++
++
++def test_explicit_budget_replaces_the_legacy_fractional_cap():
++    from hibana.engine.config import current
++    from hibana.engine.think_guard import apply_think_guard
++
++    cfg = current()
++    req = Request([cfg.think_open_id], SamplingParams(max_new_tokens=1800, stop_token_ids=(cfg.think_eos_id,)))
++    req.params.thinking_budget = 1500
++    req.output_ids = list(range(3000, 4400))
++    assert apply_think_guard(req, [198], enabled_override=True) == [198]

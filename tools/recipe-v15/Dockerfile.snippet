@@ -1,0 +1,12 @@
+# Apply after 0028. The recipe already copies patches/ to /opt/patches/.
+RUN git apply /opt/patches/0029-rc-cpu-tests.patch \
+    && grep -q 'class EngineConfig' hibana/engine/config.py \
+    && git apply /opt/patches/0030-visible-copy-guard.patch \
+    && grep -q 'HIBANA_REPORT_REPETITION_STOP' hibana/engine/config.py \
+    && git apply /opt/patches/0031-thinking-restatement-guard.patch \
+    && grep -q 'HIBANA_TG_LONG_THINK_MIN_TOKENS' hibana/engine/config.py \
+    && git apply /opt/patches/0032-explicit-thinking-budget.patch \
+    && grep -q 'def _thinking_budget' hibana/api/validation.py \
+    && git apply /opt/patches/0033-moe-pair-rounding.patch \
+    && grep -q 'HIBANA_MOE_PAIR_BF16_ROWS' hibana/engine/config.py \
+    && .venv/bin/python -m compileall -q hibana

@@ -1,0 +1,95 @@
+diff --git a/docs/operations.md b/docs/operations.md
+index 3fe469f..7cd665c 100644
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -113,6 +113,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
+ | `HIBANA_LOG_REQUESTS`, `HIBANA_LOG_IGNORE` | on, empty | HTTP request logs and optional comma-separated paths to skip |
+ | `HIBANA_THINK_GUARD`, `HIBANA_THINK_SOFT_BIAS` | off, 0 | Thinking guard and progressive close-token bias. The budget, token IDs and repetition thresholds are in [EngineConfig](../hibana/engine/config.py) |
+ | `HIBANA_REPORT_REPETITION_STOP` | off | Set to `1` to report `repetition` for visible guard stops. The default finish reason is `stop`. |
++| `HIBANA_TG_LONG_THINK_MIN_TOKENS` | 512 | Earliest activation of the thinking guard's long low-novelty detector. A matching restatement of the prompt is exempt from this detector. |
+ | `HIBANA_QSA_QKV_OVERLAP`, `HIBANA_GDN_CONV_OVERLAP`, `HIBANA_MOE_OVERLAP` | on | Overlap Flash-Next projections or shared work where eligible (0 disables each path) |
+ | `HIBANA_HYPER_MIX_CUDA`, `HIBANA_W3_SKIP_REGEX` | 0, empty | Opt-in CUDA mixer row limit and regex of Flash-Next projections to keep out of W3 |
+ | `HIBANA_MTP_WEIGHTS`, `HIBANA_MTP_W3_EXPERTS`, `HIBANA_MTP_W3_EXPERTS_PATH` | empty, off, empty | Flash-Next MTP head weight override, opt-in W3 experts, and optional packed expert directory |
+diff --git a/hibana/engine/config.py b/hibana/engine/config.py
+index bb9bafd..8685197 100644
+--- a/hibana/engine/config.py
++++ b/hibana/engine/config.py
+@@ -212,6 +212,7 @@ class EngineConfig:
+     think_soft_firm_frac: float = 0.68  # HIBANA_THINK_SOFT_FIRM_FRAC
+     tg_long_n: int = 24  # HIBANA_TG_LONG_N
+     tg_long_win: int = 4096  # HIBANA_TG_LONG_WIN
++    tg_long_think_min_tokens: int = 512  # HIBANA_TG_LONG_THINK_MIN_TOKENS: floor for the long low-novelty check
+     tg_long_think_k: int = 4  # HIBANA_TG_LONG_THINK_K
+     tg_long_think_hard_k: int = 6  # HIBANA_TG_LONG_THINK_HARD_K
+     tg_long_think_nov_max: float = 0.58  # HIBANA_TG_LONG_THINK_NOV_MAX
+@@ -364,6 +365,7 @@ class EngineConfig:
+             think_soft_firm_frac=float(e.get("HIBANA_THINK_SOFT_FIRM_FRAC", "0.68") or "0.68"),
+             tg_long_n=int(e.get("HIBANA_TG_LONG_N", "24")),
+             tg_long_win=int(e.get("HIBANA_TG_LONG_WIN", "4096")),
++            tg_long_think_min_tokens=int(e.get("HIBANA_TG_LONG_THINK_MIN_TOKENS", "512")),
+             tg_long_think_k=int(e.get("HIBANA_TG_LONG_THINK_K", "4")),
+             tg_long_think_hard_k=int(e.get("HIBANA_TG_LONG_THINK_HARD_K", "6")),
+             tg_long_think_nov_max=float(e.get("HIBANA_TG_LONG_THINK_NOV_MAX", "0.58")),
+diff --git a/hibana/engine/think_guard.py b/hibana/engine/think_guard.py
+index 01562c9..74bd56e 100644
+--- a/hibana/engine/think_guard.py
++++ b/hibana/engine/think_guard.py
+@@ -115,8 +115,11 @@ class _PhaseWindow:
+                     if triggered is None:
+                         if cnt >= long_hard_k:
+                             triggered = f"long_n{long_n}_k{cnt}"
+-                        elif cnt >= long_k and self._novelty_ratio() < long_nov_max:
+-                            triggered = f"long_lownov_n{long_n}_k{cnt}"
++                        elif cnt >= long_k and (not is_think or self.pos >= cfg.tg_long_think_min_tokens):
++                            if self._novelty_ratio() < long_nov_max and (
++                                not is_think or not self._copied_span(copy_source, t - dq[0] + long_n)
++                            ):
++                                triggered = f"long_lownov_n{long_n}_k{cnt}"
+
+             if blen >= cfg.tg_short_n:
+                 gram = tuple(self.buf[-cfg.tg_short_n:])
+@@ -436,7 +439,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
+                 budget_hit = True
+
+         # 3. Multi-scale repetition check inside <think>
+-        rep_reason = st.win.push_and_check(emitted, mode="think")
++        rep_reason = st.win.push_and_check(emitted, mode="think", copy_source=getattr(r, "prompt_ids", None))
+
+         if budget_hit or rep_reason is not None:
+             out = list(emitted)
+diff --git a/tests/unit/test_request_ownership.py b/tests/unit/test_request_ownership.py
+index 2cc4724..634b796 100644
+--- a/tests/unit/test_request_ownership.py
++++ b/tests/unit/test_request_ownership.py
+@@ -234,3 +234,31 @@ def test_visible_guard_distinguishes_a_shared_prefix_copy_from_a_loop(copy_sourc
+     else:
+         assert req.finish_reason == guard_reason
+         assert req.output_ids[-1] == stop and len(req.output_ids) < len(output)
++
++
++@pytest.mark.parametrize("start,restated,closes", [
++    (81, False, False),
++    (640, True, False),
++    (640, False, True),
++])
++def test_thinking_guard_allows_early_and_restated_multiplier_schedules(start, restated, closes):
++    from hibana.engine.config import current
++    from hibana.engine.think_guard import apply_think_guard
++
++    cfg = current()
++    # The diagnosed long gram repeats four times, 43 tokens apart, as the
++    # model writes a periodic multiplier schedule for a 60-step chain.
++    schedule = list(range(100, 143)) * 4
++    prompt = [9, *schedule, 8] if restated else [9, 8]
++    req = Request([*prompt, cfg.think_open_id, 198], SamplingParams(max_new_tokens=24000, stop_token_ids=(cfg.think_eos_id,)))
++    trace = [*range(1000, 1000 + start), *schedule]
++    for token in trace:
++        next_token, = apply_think_guard(req, [token], enabled_override=True)
++        req.push(next_token)
++        if next_token == cfg.think_close_id:
++            break
++    if closes:
++        assert req.output_ids[-1] == cfg.think_close_id
++        assert start < len(req.output_ids) <= len(trace)
++    else:
++        assert req.output_ids == trace
