@@ -147,3 +147,43 @@ The targeted suite traced all 50 existing cases across all 29 recipe prefixes. T
 | 0010 | Streaming request mocks lack the real request's finish reason | 25 | Tests out of date after an intended change |
 
 The total is one real bug, 49 stale tests, and zero CPU-environment-only failures among the 50. Two CPU-only blockers outside that count required the prior scratch compatibility shims to reach the 50 cases. No fixes to those 50 were made.
+
+## Follow-up. RC CPU fixes and GB10 comparisons
+
+The notebook entries from the rebase and port-hardening sessions were saved as eight Markdown files under [notes](notes/README.md) in commit `43f7a9a`. The notebook indexes in that snapshot contain the Hibana entries from those sessions.
+
+### Drafts and CPU results
+
+Each engine row ran `bash tools/check.sh cpu -rs` with CPU PyTorch and CUDA hidden. All five had zero failures or errors. There were no xfails on any branch. The 19 skips on each were 18 model-cache cases and one CUDA-only unit case.
+
+| Branch | Tested tip | Passed | Failed | Skipped | Xfailed | Draft |
+|---|---|---:|---:|---:|---:|---|
+| `fix/rc-cpu-tests` | `b0194f5` | 1,202 | 0 | 19 | 0 | [RC CPU tests](https://github.com/prestonlogan/hibana/pull/3) |
+| `fix/visible-copy-guard` | `80198ab` | 1,204 | 0 | 19 | 0 | [Visible copy guard](https://github.com/prestonlogan/hibana/pull/4) |
+| `fix/thinking-restatement-guard` | `2196a9a` | 1,205 | 0 | 19 | 0 | [Thinking restatement guard](https://github.com/prestonlogan/hibana/pull/5) |
+| `fix/explicit-thinking-budget` | `9a7099b` | 1,217 | 0 | 19 | 0 | [Explicit thinking budget](https://github.com/prestonlogan/hibana/pull/6) |
+| `fix/moe-pair-rounding` | `8d6ddbd` | 1,204 | 0 | 19 | 0 | [MoE pair rounding](https://github.com/prestonlogan/hibana/pull/7) |
+| `port/v15-fixes-gb10` | `b0d8318` | 7 dry-run arms | 0 | 0 | 0 | [GB10 verification kit](https://github.com/prestonlogan/hibana/pull/8) |
+
+All 50 cases from [RC CPU failures](RC-CPU-FAILURES.md) passed the focused rerun. Patches 0004, 0006, 0009 and 0010 each have a fixture commit describing its assertions. The branch also includes the two CPU compatibility shims and centralizes the recipe settings in EngineConfig, including the dynamically constructed HTTP sampling defaults. The first full run exposed two import failures from the config migration. The Flash-Next import was corrected and the complete suite passed at the published tip.
+
+The [RC CPU patch](https://github.com/prestonlogan/hibana/blob/port/v15-fixes-gb10/tools/port/rc-cpu-tests.patch) has SHA-256 `6616f29cdbcee9c19214f184ec9749776606adb33bd6a63c6245684494a35635`. Starting from the pinned Hibana source, I reapplied recipe patches 0001 through 0028 in Dockerfile order and checked the grep guards. The result matched `base/recipe-v1.5-rc`. The export passed `git apply --check` and applying it yielded exactly the published fixed tree.
+
+### Issue reproductions
+
+| Recipe issue | On the RC CPU test branch | With the fix |
+|---|---|---|
+| [34, visible list](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast/issues/34#issuecomment-7359953312) | Two failures. The shared-prefix fixture stopped at visible token 196 and a true loop returned `stop`. | Both passed. A contiguous copied span survives. A guard stop returns `repetition` and natural EOS returns `stop`. |
+| [43, reasoning restatement](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast/issues/43#issuecomment-7359953784) | Two failures and one passing control. A 43-token period closed both the early chain and a late copy of the prompt. | All three passed. The long low-novelty check starts at 512 tokens by default and exempts a matching restatement. A late unquoted loop still closes. |
+| [35, thinking budget](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast/issues/35#issuecomment-7358009913) | Fifteen failures across request admission, ordinary and speculative close selection, and the inherited fractional cap. | All fifteen passed. Chat Completions and Messages carry the explicit budget into Qwen token selection and enforce it independently of the total completion cap. |
+| [40, MoE pair precision](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast/issues/40#issuecomment-7367384988) | The 256-row control passed. The 1024-row override failed at the boundary. | Both passed. The default is 256. An explicit setting of 1024 selects FP32 pair outputs from 256 to 1023 rows and raises the associated eligible overlap cutoff. Kernel dispatch stays at 256. |
+
+Issues 24, 25, 33, 36, 37, 38, 39 and 42 were outside this set of fixes and were skipped as requested.
+
+### GB10 verification and open items
+
+The [GB10 kit instructions](https://github.com/prestonlogan/hibana/blob/port/v15-fixes-gb10/tools/port/README.md#gb10-recipe-rc-fixes) cover seven arms, estimated GPU minutes and separate output folders within one results directory. All seven dry-run arms passed. The previous GB10 script also passed its dry run. Bash syntax checks, Python compilation, documentation link checks, and offline checks of request-log grouping and the acceptance gates passed. The pinned tool-eval-bench CLI dry run listed all 104 scenarios. The default maximum decode slowdown is 5% per fixed prompt. The opt-in 1024-row arm records greedy differences for review because its rounding can change outputs.
+
+The exact reporter URL list and modular-chain prompt are unavailable in the public issues. The fixtures follow the token widths and repeating schedule in the diagnoses. Tokenization changes at the edge of a source span can affect the guard exemption. The Chat Completions finish reason `repetition` is a Hibana extension. Clients that validate a closed finish-reason list need compatibility checks. The 512-token floor is a tunable choice and needs GB10 confirmation.
+
+The image builds, GPU execution and measured GPU minutes remain pending. MoE warning changes, arithmetic parity, end-to-end guard behavior and decode performance remain unverified on hardware. The CPU logs, JUnit XML, dry-run transcript and patch verification receipt are under the Codex Cloud task's `/tmp/hibana-v15-fixes`.
