@@ -124,6 +124,7 @@ class EngineConfig:
     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
+    rtx_tuning_file: str | None = None         # HIBANA_RTX_TUNING_FILE: RTX-only launch geometry JSON
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
@@ -291,6 +292,7 @@ class EngineConfig:
             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
             force_fallback=_fallback_gates(e.get("HIBANA_FORCE_FALLBACK", "")),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
+            rtx_tuning_file=_str(e, "HIBANA_RTX_TUNING_FILE"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
             w3_warning=_str(e, "HIBANA_W3_WARNING"),

@@ -125,3 +125,46 @@ def test_splits_reach_the_block_target_when_k_allows():
     assert w3.splits_for(248320, 5120) == 1
     assert w3.splits_for(5120, 17408, 17) == w3.splits_for(5120, 17408, 32)
     assert w3.splits_for(7168, 5120, 16) == 4 and w3.splits_for(7168, 5120, 64) == 1  # an untabulated shape follows the target
+
+
+def test_rtx_launch_tuning_preserves_gb10_and_exercises_geometry_overrides(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    import pytest
+
+    from hibana.engine.config import EngineConfig, using
+    from hibana.hardware.tuning import rtx_tuning, tuning_for
+    from hibana.kernels.verify_attn_cuda import verify_splits
+    from hibana.kernels.verify_norm import verify_norm_block
+
+    settings = tmp_path / "tuning.json"
+    settings.write_text(json.dumps({
+        "w3_splits": {"13312,2560,16": 2},
+        "w3_scale": 2.0,
+        "verify_attention": [4, 8],
+        "verify_norm_blocks": 192,
+        "qsa_splits": 12,
+    }))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: (
+        SimpleNamespace(name="NVIDIA GB10", major=12, minor=1, multi_processor_count=48) if device.index == 0 else
+        SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell", major=12, minor=0, multi_processor_count=188)
+    ))
+    with using(EngineConfig.from_env({"HIBANA_RTX_TUNING_FILE": str(settings)})):
+        spark = tuning_for(torch.device("cuda:0"))
+        rtx = tuning_for(torch.device("cuda:1"))
+    assert {shape: w3.splits_for(*shape, tuning=spark) for shape in w3.SPLITS} == w3.SPLITS
+    assert w3.splits_for(7168, 5120, 16, tuning=spark) == 4
+    assert [verify_splits(b, 4, 48, spark.verify_attention) for b in (1, 2, 4, 8, 16)] == [12, 6, 3, 3, 3]
+    assert [verify_norm_block(n, spark) for n in (96, 97, 193, 1024)] == [1, 2, 4, 4]
+    assert spark.qsa_splits == 8
+
+    assert w3.splits_for(13312, 2560, 16, tuning=rtx) == 2
+    assert verify_splits(1, 4, 188, rtx.verify_attention) == 8
+    assert verify_norm_block(150, rtx) == 1
+    assert rtx.qsa_splits == 12
+    scaled = rtx_tuning(188)
+    assert scaled.verify_attention == (2, 32)
+    assert scaled.verify_norm_blocks == 376 and scaled.qsa_splits == 32
+    with pytest.raises(ValueError, match="invalid W3 split override"):
+        rtx_tuning(188, {"w3_splits": {"13312,2560,16": 8}})

@@ -35,8 +35,10 @@ def _verify_attention(ex, st: dict, b: int, rows: int):
             or not getattr(pool, "nvfp4", False)
             or (pool.num_kv_heads, pool.head_dim) != (4, 256) or ex.target.num_attention_heads != 24):
         return None
+    from hibana.hardware.tuning import tuning_for
     from hibana.kernels.verify_attn_cuda import verify_splits
-    splits = verify_splits(b, pool.num_kv_heads, torch.cuda.get_device_properties(ex.device).multi_processor_count)
+    sms = torch.cuda.get_device_properties(ex.device).multi_processor_count
+    splits = verify_splits(b, pool.num_kv_heads, sms, tuning_for(ex.device).verify_attention)
     return st["qo_indptr"], st["kv_indptr"], st["kv_indices"], splits
 
 

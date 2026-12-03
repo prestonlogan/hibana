@@ -23,6 +23,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hibana.hardware.tuning import tuning_for
+
 
 # sglang's launch configurations by query rows (its non-H20 table); BLOCK_N sets the summation order.
 _MAX_GRID_Y = 65535  # CUDA's limit on a grid's second dimension, rows x KV heads here
@@ -319,7 +321,7 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
         )
         return out
     if 1 <= rows <= 16 and pages.shape[-1] >= 256:
-        num_splits = 8
+        num_splits = tuning_for(q.device).qsa_splits
         part_o, part_lse = _splitk_ws(q.device, heads, dim, num_splits, 16)
         _sparse_gqa_splitk_kernel[(num_splits, rows * kv_heads)](
             q, k_pool, v_pool, part_o, part_lse, pages, counts, scale, pages.shape[-1],

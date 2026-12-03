@@ -14,6 +14,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hibana.hardware.tuning import GB10_TUNING, KernelTuning, tuning_for
+
 
 @triton.jit
 def _input_norm(X, W, Y, M, N: tl.constexpr, EPS: tl.constexpr,
@@ -103,13 +105,16 @@ def _gated_norm(X, Z, W, Y, M: tl.constexpr, N: tl.constexpr,
     tl.store(Y + row[:, None] * N + col[None, :], y, mask)
 
 
+def verify_norm_block(rows: int, tuning: KernelTuning = GB10_TUNING) -> int:
+    return min(triton.next_power_of_2(triton.cdiv(rows, tuning.verify_norm_blocks)), 4)
+
+
 def verify_gated_norm(core, z, weight, eps, head_dim=128):
     """GDN norm with the compiled reference's FP64 scalar promotion."""
     assert core.is_contiguous() and z.is_contiguous()
     rows = core.numel() // head_dim
     out = torch.empty_like(core)
-    # 48 SMs on GB10; this is also the reference's per-head launch layout.
-    block = min(triton.next_power_of_2(triton.cdiv(rows, 96)), 4)
+    block = verify_norm_block(rows, tuning_for(core.device))
     _gated_norm[(triton.cdiv(rows, block),)](
         core, z, weight, out, rows, head_dim, eps, block, num_warps=1, num_stages=3,
     )
