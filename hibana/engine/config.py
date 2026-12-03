@@ -191,6 +191,7 @@ class EngineConfig:
     route_beta: float = 0.0  # HIBANA_ROUTE_BETA
     # --- Reasoning budget, token IDs and repetition thresholds
     think_guard: bool = False  # HIBANA_THINK_GUARD
+    report_repetition_stop: bool = False  # HIBANA_REPORT_REPETITION_STOP: distinguish visible guard stops
     think_open_id: int = 248068  # HIBANA_THINK_OPEN_ID
     think_close_id: int = 248069  # HIBANA_THINK_CLOSE_ID
     think_eos_id: int = 248046  # HIBANA_THINK_EOS_ID
@@ -342,6 +343,7 @@ class EngineConfig:
             route_parseval=e.get("HIBANA_ROUTE_PARSEVAL", "0") == "1",
             route_beta=float(e.get("HIBANA_ROUTE_BETA") or "0.0"),
             think_guard=e.get("HIBANA_THINK_GUARD", "0") == "1",
+            report_repetition_stop=_flag(e, "HIBANA_REPORT_REPETITION_STOP"),
             think_open_id=int(e.get("HIBANA_THINK_OPEN_ID", "248068")),
             think_close_id=int(e.get("HIBANA_THINK_CLOSE_ID", "248069")),
             think_eos_id=int(e.get("HIBANA_THINK_EOS_ID", "248046")),

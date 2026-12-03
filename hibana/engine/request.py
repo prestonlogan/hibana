@@ -10,6 +10,7 @@ import torch
 
 from hibana.engine.sampler import SamplingParams
 from hibana.engine import think_close
+from hibana.engine.config import current
 from hibana.cache.request_state import RequestState
 
 
@@ -92,7 +93,7 @@ class Request(RequestState):
         if self.grammar is not None and not self.grammar.accept(token):
             self._finish("grammar")  # every path masks by the grammar, so this means a bug, not model output
         elif token == getattr(self, "_repetition_stop_token", None):
-            self._finish("repetition")
+            self._finish("repetition" if current().report_repetition_stop else "stop")
         elif not self.params.ignore_eos and token in self.params.stop_token_ids:
             self._finish("stop")
         elif len(self.output_ids) >= self.params.max_new_tokens:
