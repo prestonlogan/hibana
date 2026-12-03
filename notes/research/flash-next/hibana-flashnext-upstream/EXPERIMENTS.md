@@ -1,0 +1,10 @@
+# Experiment log
+
+## 2026-12-03
+
+- Rebased split-K QSA, W3 gated decode, CUDA HyperConnection and QSA-guided MTP against upstream `739ee71`. It was already their base. The original and rebased diffs matched and all four CPU suites passed. [Upstream drafts and test counts](https://github.com/prestonlogan/hibana/blob/rebase-report/REPORT.md#part-a-upstream-drafts)
+- Reapplied the v1.5.0 RC recipe's 28 patches in Dockerfile order to `d474b74`. The RTX PRO 6000 port selected the new hardware profile, sized its pools from free device memory, and widened nine capability gates. The x86_64 relock preserved the 106 aarch64 package pins and their existing artifact records. [Port and package checks](https://github.com/prestonlogan/hibana/blob/rebase-report/REPORT.md#part-b-discrete-gpu-engine-port)
+- The recipe base's CPU suite initially could not collect because MTP imported FlashInfer. After detaching that import, CPU decode also tried to use pinned CUDA memory. The port contains both CPU compatibility fixes. The port suite had 1,172 passes, 50 failures and 19 skips. The recipe comparator had 1,150 passes, the same 50 failures and 19 skips. All 22 new CPU cases passed. Raw logs for the rebase, port and CPU comparator are in the Codex Cloud task's `/tmp/hibana-rebase-port` folder. [CPU results and hardware checks](https://github.com/prestonlogan/hibana/blob/rebase-report/REPORT.md#cpu-and-hardware-checks)
+
+- Hardened the fork port and added the test kit. The exact recipe base and port produced the same four unified pool plans and admission decisions on CPU. The full port suite had 1,181 passes, the same 50 failed IDs and 19 skips. The patch export and all dry runs passed. [Follow-up report](https://github.com/prestonlogan/hibana/blob/rebase-report/REPORT.md#follow-up-port-hardening-gpu-kit-and-rc-triage)
+- Traced the 50 RC failures across 29 recipe prefixes. Patches 0002, 0004, 0006, 0009 and 0010 introduced the failing cases. The report records one setting-contract violation and 49 stale tests. [RC CPU failures](https://github.com/prestonlogan/hibana/blob/rebase-report/RC-CPU-FAILURES.md)
