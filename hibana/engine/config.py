@@ -80,6 +80,8 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")  # a request's or the server's effort; none: thinking off
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -88,13 +90,15 @@ class EngineConfig:
     model_alias: str = ""                     # HIBANA_MODEL_ALIAS: the served model name (the id in /v1/models and in responses); root stays the checkpoint id
     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
+    results: str | None = None                # HIBANA_RESULTS: the launcher's results; startup values are kept in <it>/startup (engine/startup_cache.py; unset: none)
     max_context: int | None = None            # HIBANA_MAX_CONTEXT (0/unset: the target's)
     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
+    reasoning_effort: str = ""                # HIBANA_REASONING_EFFORT: none (thinking off) | minimal | low | medium | high | xhigh | max for chat and Messages requests that set neither thinking nor an effort ("": on, the template's default)
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
-    w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64)
+    w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
     w3_warning: str | None = None             # HIBANA_W3_WARNING: why the launcher serves without the profile's calibrated copies
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
@@ -104,7 +108,7 @@ class EngineConfig:
     ssm_compensators: int | None = None       # HIBANA_SSM_COMPENSATORS: FP16 rank-one outlier terms kept beside the quantized state (0-16; unset: 4, or 8 for int4)
     flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
-    inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | fp8 (attention projections and head at load)
+    inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
@@ -116,6 +120,15 @@ class EngineConfig:
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
     draft_dir: str | None = None              # HIBANA_DRAFT
+    draft_pages: bool | None = None           # HIBANA_DRAFT_PAGES: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_DRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
+    draft_budget: int = 0                     # HIBANA_DRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
+    draft_recent: int = 512                   # HIBANA_DRAFT_RECENT: the latest context tokens it always reads, at their own positions
+    draft_queries: int = 8                    # HIBANA_DRAFT_QUERIES: the last committed tokens whose target queries rank the pages
+    draft_pick_layer: int = -1                # HIBANA_DRAFT_PICK_LAYER: the target full-attention layer (Inkling: visit) those queries come from (-1: the middle one)
+    draft_pool_gib: float = 0.0               # HIBANA_DRAFT_POOL_GIB: the draft's K/V in memory, a pool of 64-token pages (0: a window of them a request of the batch and room for two picks); every page is on the SSD (proposers/draft_pages.py)
+    draft_ssd_gib: float = 32.0               # HIBANA_DRAFT_SSD_GIB: the pages' file under HIBANA_SSD_DIR, least recently used first
+    draft_pick_early: bool = True             # HIBANA_DRAFT_PICK_EARLY: pick during the verification forward, on a second CUDA stream, as soon as the pick layer has run, so missing pages are read back while the rest of the forward runs (on one Spark; with tensor parallelism, and with 0, the pick is made after the forward)
+    draft_pages_wait: bool = False            # HIBANA_DRAFT_PAGES_WAIT: a draft waits for its pages' reads instead of drafting on the previous pick meanwhile (repeatable runs)
     host_floor_gib: float = HOST_FLOOR_KIB / 2**20  # HIBANA_HOST_FLOOR_GIB: MemAvailable the pools leave for the OS and other programs; admission holds and the guard acts under half of it
     draft_vocab: int = 0                      # HIBANA_DRAFT_VOCAB: reduced MTP draft vocabulary rows (0: full)
     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
@@ -172,8 +185,13 @@ class EngineConfig:
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
             if v < 0:
                 raise ValueError(f"{name}={v}: a count of experts, or 0 (off)")
+        if self.reasoning_effort not in ("", *REASONING_EFFORTS):
+            raise ValueError(f"HIBANA_REASONING_EFFORT={self.reasoning_effort}: one of {', '.join(REASONING_EFFORTS)}, or unset")
         if self.max_queued < 0:
             raise ValueError(f"HIBANA_MAX_QUEUED={self.max_queued}: must be a non-negative integer")
+        for name, v in (("HIBANA_DRAFT_POOL_GIB", self.draft_pool_gib), ("HIBANA_DRAFT_SSD_GIB", self.draft_ssd_gib)):
+            if v < 0:
+                raise ValueError(f"{name}={v}: must be non-negative")
 
     @property
     def ssd_buffers(self) -> dict[str, int]:
@@ -190,9 +208,11 @@ class EngineConfig:
             model_alias=_str(e, "HIBANA_MODEL_ALIAS", ""),
             hf_cache=_str(e, "HIBANA_HF_CACHE") or _str(e, "HF_HOME"),
             flashnext_cache=_str(e, "HIBANA_FLASHNEXT_CACHE"),
+            results=_str(e, "HIBANA_RESULTS"),
             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
             max_queued=_int(e, "HIBANA_MAX_QUEUED", 0),
+            reasoning_effort=_str(e, "HIBANA_REASONING_EFFORT", "").lower(),
             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
@@ -216,6 +236,15 @@ class EngineConfig:
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
             draft_dir=_str(e, "HIBANA_DRAFT"),
+            draft_pages=None if _str(e, "HIBANA_DRAFT_PAGES") is None else _flag(e, "HIBANA_DRAFT_PAGES"),
+            draft_budget=_int(e, "HIBANA_DRAFT_BUDGET", 0),
+            draft_recent=_positive(e, "HIBANA_DRAFT_RECENT", 512),
+            draft_queries=_positive(e, "HIBANA_DRAFT_QUERIES", 8),
+            draft_pick_layer=_int(e, "HIBANA_DRAFT_PICK_LAYER", -1),
+            draft_pool_gib=float(_str(e, "HIBANA_DRAFT_POOL_GIB") or 0.0),
+            draft_ssd_gib=float(_str(e, "HIBANA_DRAFT_SSD_GIB") or 32.0),
+            draft_pick_early=_flag(e, "HIBANA_DRAFT_PICK_EARLY", True),
+            draft_pages_wait=_flag(e, "HIBANA_DRAFT_PAGES_WAIT"),
             host_floor_gib=floor_kib(e) / 2**20,
             draft_vocab=_int(e, "HIBANA_DRAFT_VOCAB", 0),
             draft_head=_str(e, "HIBANA_DRAFT_HEAD", "fp8"),

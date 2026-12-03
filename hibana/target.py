@@ -62,6 +62,9 @@ class Target:
     prefill_chunk: int = 2048
     # The chunk when one request prefills and nothing decodes (`SchedulerConfig.solo_chunk_size`; 0: prefill_chunk).
     solo_prefill_chunk: int = 0
+    # The activation blocks PyTorch keeps cached after the pools, which the pool plan leaves room for (0:
+    # `ledger.ACTIVATION_BYTES`); a target whose largest prefill chunk caches more sets its own.
+    activation_bytes: int = 0
     # Mixture of experts (0 = dense MLP of `intermediate_size`).
     num_experts: int = 0
     experts_per_token: int = 0
@@ -112,6 +115,10 @@ class Target:
     # How the chat API frames a conversation: "qwen" (<think> and <tool_call> text tags) or "inkling" (message and
     # content tokens; api/parsers/inkling.py).
     chat_format: str = "qwen"
+    # Attention layers that attend only the last `sliding_window` keys (the query's own included): their K/V live in a
+    # pool of their own that keeps only the windows still needed (`KvPool`).
+    window_layer_ids: tuple[int, ...] = ()
+    sliding_window: int = 0
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -148,6 +155,13 @@ class Target:
     def kv_bytes_per_token(self) -> int:
         kv = 2 * self.num_kv_heads * self.head_dim * self.kv_bytes_per_element * len(self.attention_layer_ids)
         return kv + self.index_bytes_per_token
+
+    def split_kv_bytes(self, element_bytes: int | None = None) -> tuple[int, int]:
+        """(full, window) K/V bytes a token holds with the window layers in their own pool: the full layers' with the
+        index keys, and the window layers'. `element_bytes` defaults to the FP8 pool's."""
+        per_layer = 2 * self.num_kv_heads * self.head_dim * (element_bytes or self.kv_bytes_per_element)
+        window = per_layer * len(self.window_layer_ids)
+        return per_layer * len(self.attention_layer_ids) - window + self.index_bytes_per_token, window
 
     @property
     def nvfp4_kv_bytes_per_token(self) -> int:
@@ -409,12 +423,14 @@ def _inkling() -> Target:
         linear_num_key_heads=0, linear_num_value_heads=0, linear_key_head_dim=0, linear_value_head_dim=0,
         linear_conv_kernel=c.CONV_KERNEL, vocab_size=c.VOCAB_SIZE, rms_norm_eps=c.RMS_NORM_EPS,
         max_position_embeddings=c.MAX_POSITION_EMBEDDINGS, nvfp4_group_size=c.NVFP4_GROUP_SIZE,
-        weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES, prefill_chunk=c.PREFILL_CHUNK,
+        weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES, prefill_chunk=c.PREFILL_CHUNK, solo_prefill_chunk=c.SOLO_PREFILL_CHUNK,
+        activation_bytes=c.ACTIVATION_BYTES,
         num_experts=c.NUM_EXPERTS, experts_per_token=c.EXPERTS_PER_TOKEN, moe_intermediate_size=c.MOE_INTERMEDIATE_SIZE,
         routed_scaling_factor=c.ROUTE_SCALE, stop_token_ids=c.STOP_TOKEN_IDS,
         kv_formats=("fp8", "sim-bf16"),  # sim-bf16: the checkpoint's own unquantized cache
-        slot_state_bytes=c.CONV_STATE_BYTES, chat_format="inkling",
+        slot_state_bytes=c.CONV_STATE_BYTES, chat_format="inkling", w3_repo=c.W3_REPO, w3_revision=c.W3_REVISION,
         draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()),
+        window_layer_ids=tuple(v for v, (layer, _) in enumerate(c.VISITS) if layer in c.LOCAL_LAYERS), sliding_window=c.SLIDING_WINDOW,
     )
 
 
@@ -446,6 +462,10 @@ def load_model(target: Target, snap: Path, **kwargs):
         from hibana.model.inkling.model import Inkling as cls
     else:
         raise ValueError(f"no loader for target {target.name!r}")
+    from hibana.distributed import get_tp_info
+    from hibana.engine.config import current
+    from hibana.kernels import builds
+    builds.start(target, current(), get_tp_info().size)  # compile the first-use kernels while the weights load
     from hibana.weights.safetensors import snapshot_identity
     model = cls(snap, target=target, **kwargs)
     model.weights_identity = snapshot_identity(snap)

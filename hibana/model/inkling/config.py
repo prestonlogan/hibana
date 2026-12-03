@@ -22,6 +22,11 @@ PREFIX = "model.llm"
 # Block drafters trained on this checkpoint's features besides its bundled DSpark (`mtp.safetensors`)
 DRAFT_PINS = {"dflash2": ("incoai/Inkling-2-Mini-DFlash2", "4f9088ea66c21f2b99ed657d1941c306b03e84d2")}
 
+# Calibrated 3-bit routed experts for HIBANA_W3_DECODE=1 (model/inkling/moe.py): loop-aware GPTQ, then distilled
+# against this checkpoint. The repository's 3-bit attention copies are not read.
+W3_REPO = "yemara/Inkling-2-Mini-hibana-w3"
+W3_REVISION = "3060ccc5518f2fd3ebba7d5e8dca105368da01cd"
+
 STOP_TOKEN_IDS = (200006,)  # <|content_model_end_sampling|> (generation_config.json)
 
 HIDDEN_SIZE = 2304
@@ -71,7 +76,15 @@ CONV_STATE_BYTES = math.prod(CONV_STATE_SHAPE) * 2
 # Resident weights: the packed experts (12.4 GiB), the BF16 trunk, embeddings and head (3.6 GiB), the routers and
 # gates, the drafter; the load stages one layer's experts at a time.
 WEIGHT_LOAD_PEAK_BYTES = 22 * 2**30
-PREFILL_CHUNK = 2048
+PREFILL_CHUNK = 2048  # prompt tokens a request prefills per step (target.py)
+# A request prefilling alone, with nothing decoding: a chunk routes 8 rows a token over 128 experts, so 8K chunks give each
+# expert ~512 rows a launch against ~128 at 2K. spark-bench longctx cold prefill (`fast`, one Spark) 8K / 32K / 128K:
+# 3,899 / 3,611 / 2,637 tok/s at 2K, 4,225 / 4,015 / 2,954 at 8K; 16K was no faster than 8K on a 32K prompt.
+SOLO_PREFILL_CHUNK = 8192
+# What PyTorch's cached blocks grow by over the forwards (served spark-bench longctx, 8K / 32K / 128K prompts, one Spark):
+# 0.73 / 0.75 GiB (`exact` / `fast`) in 2,048-token chunks, 2.04 / 2.26 in solo chunks of 8,192 (a forward's peak 1.71
+# / 1.78 GiB above its start, against 0.43 / 0.45), past the pool plan's 1 GiB for other targets.
+ACTIVATION_BYTES = int(2.5 * 2**30)
 
 # config.json `text_config` -> the value this target was built for.
 EXPECTED = {

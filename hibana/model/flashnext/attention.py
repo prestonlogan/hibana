@@ -15,6 +15,7 @@ from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.norm import GemmaRMSNorm
 from hibana.weights.sharding import REPLICATED, ROW_PARALLEL, ColumnParallel
 
+
 class FlashNextAttention(Attention):
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, rope, ragged: ops.RaggedAttention, target, precision: str,
                  sharded: bool = True):  # noqa: D107

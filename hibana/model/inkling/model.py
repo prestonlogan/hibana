@@ -42,17 +42,23 @@ def attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Ten
     return torch.einsum("tnq,tnh->tqh", weights, stacked)
 
 
-# The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context)
-KERNEL_SOURCES = tuple(Path(kernels.__file__).parent / name for name in
-                       ("csrc/inkling.cu", "inkling.py", "inkling_prefill.py", "inkling_dspark.py"))
+# The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context): the
+# kernels, and the modules that dispatch them (call shapes, thresholds, the FP8 trunk's products)
+KERNEL_SOURCES = (tuple(Path(kernels.__file__).parent / name for name in
+                        ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
+                  + tuple(Path(__file__).parent / name for name in ("model.py", "attention.py", "moe.py", "dspark.py"))
+                  + (Path(__file__).parents[1] / "flashnext" / "linear.py",))
+W3_SOURCES = tuple(Path(kernels.__file__).parent / name for name in ("csrc/w3_gemm.cu", "w3.py", "w3_moe.py"))
 
 
 def arithmetic_identity(cfg) -> dict:
     """What the SSD store keys an Inkling server's stored prefixes by beyond the checkpoint: the trunk's format, expert
     sharing and the kernels' sources, each of which changes the K/V, convolution windows and drafter context a prefix
     leaves, so a server never restores another's."""
-    identity = {"trunk": cfg.inkling_trunk,
+    identity = {"trunk": "bf16" if cfg.inkling_trunk == "nf12" else cfg.inkling_trunk,  # nf12 computes what bf16 does
                 "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
+    if cfg.w3_decode:  # the 3-bit experts' kernel (the checkpoint itself is `w3_identity`)
+        identity["w3_kernels"] = hashlib.sha256(b"".join(p.read_bytes() for p in W3_SOURCES)).hexdigest()[:16]
     if 0 < cfg.moe_keep < c.EXPERTS_PER_TOKEN:  # Moe.keep: sharing on
         identity["moe_sharing"] = f"{cfg.moe_keep}:{cfg.moe_budget_per_request}:{cfg.moe_budget}"
     return identity
@@ -75,7 +81,7 @@ class MessageGate:
 
 
 class Layer:
-    def __init__(self, w, index: int, device: torch.device, precision: str):
+    def __init__(self, w, index: int, device: torch.device, precision: str, experts3=None, attention3=None):
         p = f"{c.PREFIX}.layers.{index}"
         self.index = index
         self.local = index in c.LOCAL_LAYERS
@@ -84,8 +90,8 @@ class Layer:
         # a sliding layer normalizes one attention input; a full-attention layer its query, key and value inputs apart
         self.attn_norms = torch.stack([norm("attn_norm")] * 3 if self.local else [norm(f"{n}_input_norm") for n in "qkv"]).contiguous()
         self.mlp_norm = norm("mlp_norm").view(1, c.HIDDEN_SIZE).contiguous()
-        self.attn = Attention(w, f"{p}.attn", self.local, device, precision)
-        self.moe = Moe(w, f"{p}.mlp", device)
+        self.attn = Attention(w, f"{p}.attn", self.local, device, precision, attention3)
+        self.moe = Moe(w, f"{p}.mlp", device, experts3)
         self.attn_taps = w.get(f"{p}.attn_sconv.weight").to(device).float().view(c.HIDDEN_SIZE, c.CONV_KERNEL).contiguous()
         self.mlp_taps = w.get(f"{p}.mlp_sconv.weight").to(device).float().view(c.HIDDEN_SIZE, c.CONV_KERNEL).contiguous()
         queries = f"{c.PREFIX}.attn_res"
@@ -101,11 +107,12 @@ class Layer:
                 for name, stacked in zip(names, self.gate_stack):
                     setattr(g, name, stacked[i])
 
-    def gate(self, x: torch.Tensor, message: torch.Tensor, first: int, weight: torch.Tensor) -> torch.Tensor:
+    def gate(self, x: torch.Tensor, message: torch.Tensor, first: int, weight: torch.Tensor, peaks: torch.Tensor | None = None) -> torch.Tensor:
         """Prefill's message gates `first` .. `first + G` on FP32 inputs: message [G, T, H]; x [G, T, H], or [1, T, H]
-        when the gates share an input. -> BF16 [G, T, H], each merge through its row of `weight`'s RMS norm, one launch."""
+        when the gates share an input. -> BF16 [G, T, H], each merge through its row of `weight`'s RMS norm, one launch
+        (with each output row's largest |value| in `peaks` [G, T] when given)."""
         gates = slice(first, first + message.shape[0])
-        return prefill.gate(x, message, *(t[gates] for t in self.gate_stack), weight, c.RMS_NORM_EPS)
+        return prefill.gate(x, message, *(t[gates] for t in self.gate_stack), weight, c.RMS_NORM_EPS, peaks)
 
     def forward(self, hidden: torch.Tensor, blocks: list[torch.Tensor], messages: torch.Tensor | None, positions: torch.Tensor,
                 layout: Layout, visit: int, kv_pool) -> torch.Tensor:
@@ -160,34 +167,49 @@ def decode_visit(layer: Layer, hidden: torch.Tensor, states: torch.Tensor, count
     return kernels.conv(layer.moe(x, layout.rows, layout.steps), layer.mlp_taps, offset=c.CONV_STREAMS["mlp"][0], residual=residual, **conv)
 
 
-def conv_mix(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None, states: torch.Tensor,
+def with_peaks(x: torch.Tensor, peaks: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+    """x [Q, T, H] unbound, each part carrying its rows' largest |values| (peaks [Q, T]) for `TrunkLinear`."""
+    parts = x.unbind(0)
+    if peaks is not None:
+        for part, peak in zip(parts, peaks):
+            part._hibana_amax_parts = peak
+    return parts
+
+
+def conv_mix(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None, states: prefill.States,
              count: int, queries: torch.Tensor, weight: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
     """A hidden stream's convolution joined to its residual and, in the same launch, the mix that reads it
     (`prefill.mix`), sequence by sequence -> (the mixes [Q, T, H], the residual [T, H] FP32)."""
     parts = []
-    for full, seq in zip(stream_rows(x, layout, visit, stream), layout.seqs):
-        rows = slice(seq.row, seq.row + seq.count)
-        parts.append(prefill.mix(states[rows], count, queries, weight, full=full, taps=taps, add=None if add is None else add[rows]))
+    for (prev, rows), seq in zip(stream_rows(x, layout, visit, stream), layout.seqs):
+        at = slice(seq.row, seq.row + seq.count)
+        parts.append(prefill.mix(states.rows(at), count, queries, weight, rows=rows, prev=prev, taps=taps, add=None if add is None else add[at]))
     if len(parts) == 1:
         return parts[0]
     return torch.cat([mixed for mixed, _ in parts], dim=1), torch.cat([residual for _, residual in parts])
 
 
-def prefill_visit(layer: Layer, hidden: torch.Tensor, states: torch.Tensor, count: int, message: torch.Tensor | None, positions: torch.Tensor,
+def prefill_visit(layer: Layer, hidden: torch.Tensor, states: prefill.States, count: int, message: torch.Tensor | None, positions: torch.Tensor,
                   layout: Layout, visit: int, kv_pool) -> torch.Tensor:
     """`Layer.forward` for prefill rows with its sublayer inputs, convolutions and residuals on kernels. `states` as
     `decode_visit`'s; `message` [4, T, H] FP32, the layer's four messages, in the passes after the first."""
+    # with an FP8 trunk the sublayer inputs' producers also store each row's largest |value|: the projections quantize
+    # from them without a pass of their own, and a sliding layer's three read one E4M3 copy (`TrunkLinear`)
+    fp8 = layer.attn.query.scale is not None
     if layer.attn_query is None:
         x = kernels.rms(hidden, layer.attn_norms[0])
         inputs = (x, x, x)
     elif message is None:
-        mixed = prefill.mix(states, count, layer.attn_query, layer.attn_norms, own=hidden)
-        inputs = (mixed[0],) * 3 if layer.local else mixed.unbind(0)
+        peaks = torch.empty((layer.attn_query.shape[0], hidden.shape[0]), dtype=torch.float32, device=hidden.device) if fp8 else None
+        inputs = with_peaks(prefill.mix(states, count, layer.attn_query, layer.attn_norms, own=hidden, peaks=peaks), peaks)
+        inputs = (inputs[0],) * 3 if layer.local else inputs
     else:
-        inputs = layer.gate(prefill.mix(states, count, layer.attn_query, None, own=hidden), message[:3], 0, layer.attn_norms).unbind(0)
+        peaks = torch.empty((3, hidden.shape[0]), dtype=torch.float32, device=hidden.device) if fp8 else None
+        mixed = prefill.mix(states, count, layer.attn_query, None, own=hidden)
+        inputs = with_peaks(layer.gate(mixed, message[:3], 0, layer.attn_norms, peaks), peaks)
     attn = layer.attn.forward(*inputs, positions, layout, visit, kv_pool)
     if layer.boundary:
-        kernels.rms(hidden, into=states, slot=count)
+        kernels.state(hidden, *states, count)
         count += 1
     # the attention stream's convolution, its residual and the MLP's input in one launch
     x, residual = conv_mix(attn, layer.attn_taps, layout, visit, "attn", None if layer.boundary else hidden, states, count,
@@ -232,7 +254,21 @@ class Inkling:
         self.target = target
         self.eos = int(target.load_model_config(snap)["eos_token_id"])
         self.w3_identity = None
-        self.precision = cfg.inkling_trunk  # bf16 | fp8: the attention projections and the head
+        # bf16 | fp8: the attention projections and the head; nf12: bf16, decode calls on its lossless 12-bit copies;
+        # w3: fp8, decode calls on the 3-bit attention copies
+        self.precision = "fp8" if cfg.inkling_trunk == "w3" else cfg.inkling_trunk
+        # HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT: the calibrated 3-bit routed experts serve every call (moe.py)
+        calibrated = None
+        if cfg.inkling_trunk == "w3" and not cfg.w3_decode:
+            raise ValueError("HIBANA_INKLING_TRUNK=w3 serves the W3 checkpoint's attention copies: it needs HIBANA_W3_DECODE=1")
+        if cfg.w3_decode:
+            if not cfg.w3_checkpoint:
+                raise ValueError("Inkling's 3-bit experts are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT")
+            from hibana.weights.w3_checkpoint import CalibratedWeights
+            calibrated = CalibratedWeights(cfg.w3_checkpoint, revision=target.model_revision)
+            if calibrated.expert_layers() != set(range(c.NUM_LAYERS)):
+                raise ValueError(f"the W3 checkpoint carries routed experts for {len(calibrated.expert_layers())} of {c.NUM_LAYERS} layers")
+            self.w3_identity = calibrated.identity
         started = time.perf_counter()
         w = SnapshotWeights(snap)
         get = lambda name: w.get(f"{c.PREFIX}.{name}").to(self.device)  # noqa: E731
@@ -240,7 +276,14 @@ class Inkling:
         self.embed_norm = get("embed_norm.weight").float()
         self.layers: list[Layer] = []
         for i in range(c.NUM_LAYERS):
-            self.layers.append(Layer(w, i, self.device, self.precision))
+            experts3 = (calibrated.load_experts(i, c.NUM_EXPERTS, c.MOE_INTERMEDIATE_SIZE, c.HIDDEN_SIZE, self.device)
+                        if calibrated else None)
+            attention3 = None
+            if cfg.inkling_trunk == "w3":
+                q, kv = c.NUM_ATTENTION_HEADS * c.HEAD_DIM, c.KV_SIZE
+                attention3 = (calibrated.matrix(f"layers.{i}.attn.qkvg", 2 * q + 2 * kv, c.HIDDEN_SIZE, self.device),
+                              calibrated.matrix(f"layers.{i}.attn.o", c.HIDDEN_SIZE, q, self.device))
+            self.layers.append(Layer(w, i, self.device, self.precision, experts3, attention3))
             if log and (i + 1) % 6 == 0:
                 log(f"  loaded {i + 1}/{c.NUM_LAYERS} layers ({time.perf_counter() - started:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB)")
         # each core layer's message queries, [layers, 4, H]: query, key, value, MLP
@@ -250,6 +293,8 @@ class Inkling:
         self.output_query = get("attn_res.output_query").float().view(1, c.HIDDEN_SIZE).contiguous()
         self.final_norm = get("norm.weight").float().contiguous()
         self.lm_head = padded_linear(get("unembed.weight")[:target.vocab_size], self.precision)
+        # No empty_cache after nf12's packing: released, its scratch grew the pools and the drafter's load check then
+        # failed on a busy host (the pool plan's margin, not the format)
         w.close()
         if self.device.type == "cuda":
             torch.cuda.synchronize()
@@ -298,11 +343,16 @@ class Inkling:
             decode = ctx.mode == "decode"
             wrapper = ctx.decode_wrapper if decode else ctx.paged_prefill_wrapper
             steps = 1 if decode else ctx.verify_steps
-            row_seq = torch.arange(rows, dtype=torch.int32, device=self.device)
-            return Layout([], state, [], (wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf),
-                          ctx.out_pages if decode else ctx.pages, ctx.slots if decode else ctx.seq_slots,
-                          row_seq if decode else row_seq // steps, (ctx.positions + 1).to(torch.int32), steps,
-                          None if decode else ctx.verify_aux_windows[STATE_NAME])
+            index = (wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf)
+            out_pages, row_len = ctx.out_pages if decode else ctx.pages, (ctx.positions + 1).to(torch.int32)
+            layout = Layout([], state, [], index, out_pages, ctx.slots if decode else ctx.seq_slots, row_len, steps,
+                            None if decode else ctx.verify_aux_windows[STATE_NAME])
+            sliding = ctx.kv_pool.sliding if ctx.kv_pool is not None else None
+            if sliding is not None:  # the sliding layers' pages in their own pool, mapped once a forward
+                from hibana.kernels.inkling_attention import window_indices
+                indices, layout.window_out_pages = window_indices(*index, row_len, steps, sliding.map, sliding.window, out_pages)
+                layout.window_index = (index[0], indices)
+            return layout
         if ctx.batched:
             starts = ctx.cu_seqlens.tolist()
             seqs = [Sequence(starts[i], n, ctx.seq_prefix_lens[i], None if pages is None else pages[i], slot)
@@ -314,6 +364,12 @@ class Inkling:
             elif ctx.pages is not None:
                 own = ctx.pages if ctx.prefix_pages is None else torch.cat([ctx.prefix_pages, ctx.pages])
             seqs = [Sequence(0, rows, ctx.prefix_len, own, ctx.slot)]
+        sliding = ctx.kv_pool.sliding if ctx.kv_pool is not None else None
+        if sliding is not None:  # the window pages of what each sequence's sliding layers read
+            for seq in seqs:
+                if seq.pages is not None:
+                    seq.window_first = max(0, seq.start - sliding.window + 1)
+                    seq.window_pages = sliding.map_pages(seq.pages[seq.window_first:seq.start + seq.count])
         owners = ctx.checkpoint_seqs or [0] * len(ctx.checkpoint_slots)
         return Layout(seqs, state, list(zip(owners, ctx.checkpoint_positions, ctx.checkpoint_slots)))
 
@@ -331,14 +387,28 @@ class Inkling:
         if capture:
             out["embed"] = hidden
             out["layers"] = []
-        out["norm"] = self._visits(hidden, ctx, layout, out, capture)
+        if layout.index is None:
+            # prefill's BF16 projections through cuBLASLt, which picks SM121's TMA kernels where cuBLAS falls back to an
+            # SM80 one, bit-identical: 8,192 rows x 2,304 -> 6,560 2.82 -> 2.70 ms, 3,072 -> 2,304 1.54 -> 1.39
+            library = torch.backends.cuda.preferred_blas_library()
+            torch.backends.cuda.preferred_blas_library("cublaslt")
+            try:
+                out["norm"] = self._visits(hidden, ctx, layout, out, capture)
+            finally:
+                torch.backends.cuda.preferred_blas_library(library)
+        else:
+            out["norm"] = self._visits(hidden, ctx, layout, out, capture)
         return out
 
     def _visits(self, hidden: torch.Tensor, ctx: ForwardContext, layout: Layout, out: dict, capture: bool) -> torch.Tensor:
         """The 48 visits -> the final norm. Decode and verification rows (`layout.index`) run `decode_visit`, prefill
         rows `prefill_visit`; the rows' normalized block states live in `states`, `count` of them so far."""
         prefill_rows = layout.index is None
-        states = torch.empty((hidden.shape[0], c.NUM_LAYERS // c.BLOCK_LAYERS + 1, c.HIDDEN_SIZE), dtype=torch.float32, device=hidden.device)
+        slots = c.NUM_LAYERS // c.BLOCK_LAYERS + 1
+        if prefill_rows:  # BF16 blocks and their RMS scales (`prefill.States`): what every mix reads, at half the bytes
+            states = prefill.States.empty(hidden.shape[0], slots, c.HIDDEN_SIZE, hidden.device)
+        else:
+            states = torch.empty((hidden.shape[0], slots, c.HIDDEN_SIZE), dtype=torch.float32, device=hidden.device)
         count = 0
         prelude = message = sources = None
         for visit, (index, loop_pass) in enumerate(c.VISITS):
@@ -349,7 +419,7 @@ class Inkling:
                 else:  # the previous pass's two block states (the second still running) are this pass's message sources
                     # copies, not `.contiguous()`: one row's slice is a view of the slot this pass rewrites
                     if prefill_rows:
-                        sources = (states[:, count - 1:count].clone(), hidden)
+                        sources = (states.slots(slice(count - 1, count)), hidden)
                     else:
                         sources = states[:, count - 1:count + 1].clone()
                         kernels.rms(hidden, into=sources, slot=1)
@@ -359,6 +429,8 @@ class Inkling:
                 message = prefill.mix(sources[0], 1, queries, None, own=sources[1]) if prefill_rows else (sources, queries)
             if visit in ctx.feature_request.layers:
                 out.setdefault("features", {})[visit] = hidden.clone()
+            if visit == ctx.feature_request.queries:
+                layer.attn.tap = (out.setdefault("features", {}), ctx.mode == "verify")
             step = prefill_visit if prefill_rows else decode_visit
             hidden = step(layer, hidden, states, count, message if loop_pass else None, ctx.positions, layout, visit, ctx.kv_pool)
             count += layer.boundary

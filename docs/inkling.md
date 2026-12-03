@@ -12,7 +12,8 @@ hibana chat inkling
 It serves text only (the checkpoint's vision tower is not loaded) and drafts with incoai's DFlash2 draft
 ([DFlash2](#dflash2)), or with the checkpoint's bundled DSpark drafter (`HIBANA_PROPOSER=dspark`, [DSpark](#dspark)).
 `exact` serves the checkpoint's own weights and verifies every draft exactly; `fast` (the default) and `throughput`
-quantize the attention projections and the vocabulary head to FP8 at load, share experts within a budget ([expert
+serve the calibrated [3-bit checkpoint](#3-bit-checkpoint) (the routed experts, and the attention projections in
+decode), quantize the rest of the attention projections and the vocabulary head to FP8 at load, share experts within a budget ([expert
 sharing](#expert-sharing)) and accept sampled requests' drafts softly within a gate ([relaxed
 verification](#relaxed-verification)), and accept greedy requests' drafts within the target's top 2 and 0.5 logits;
 `throughput` decodes up to 16 requests together.
@@ -46,20 +47,26 @@ visit to its layer and pass): a visit is what holds per-request state.
 | `attention.py` | Projections, convolutions, prefill's relative-position attention, decode's on the kernels |
 | `moe.py` | The router and the experts: a pair at a time for decode, grouped by expert for prefill |
 | `dspark.py` | The bundled DSpark drafter: its block forward, context K/V and recurrent head |
-| `kernels/inkling.py`, `kernels/csrc/inkling.cu` | The decode and verification kernels |
-| `kernels/inkling_prefill.py` | Prefill's kernels: attention, grouped experts, convolutions, message gates; every call's expert products |
+| `kernels/inkling.py`, `kernels/csrc/inkling.cu` | The decode and verification kernels, and prefill's message gates, block states and sliding-window attention |
+| `kernels/inkling_attention.py` | Decode and verification attention on the tensor cores, and the drafter's |
+| `kernels/inkling_prefill.py` | Prefill's kernels: full-attention layers' attention, grouped experts, convolutions, mixes; every call's expert products |
 | `kernels/inkling_dspark.py` | The drafter's kernels: low-row projections, norms and rotation, the recurrent head's gate and vocabulary step |
 | `proposers/dspark.py` | The drafter's adapter to the speculative driver |
 
 ## State
 
-- **K/V.** Every visit writes its own K/V, so the KV pool has 48 layers of one geometry: 96 KiB a token in FP8
-  (the accuracy screen's `HIBANA_KV_FORMAT=sim-bf16` keeps it in BF16, for parity checks). Sliding-window visits keep their K/V for
-  the whole prompt too, though they read the last 1,024 tokens: a cached prefix then resumes at any position.
+- **K/V.** Every visit writes its own K/V in FP8 (the accuracy screen's `HIBANA_KV_FORMAT=sim-bf16` keeps it in BF16,
+  for parity checks). The 8 full-attention visits keep it for every token in the KV pool. The 40 sliding-window
+  visits read only the last 1,024 tokens, so they keep theirs in a sliding pool of their own (`cache/sliding_pool.py`,
+  `Target.window_layer_ids`): a running request holds its last 1,024 tokens there and a cached prefix's snapshot the
+  1,024 before it, which a resume reads; the rest goes back. A token's page in the KV pool stays its identity, and a
+  forward maps its page lists to window pages once (`kernels/inkling_attention.window_indices`).
 - **Convolution windows.** A visit's four streams keep their last three inputs: 1.83 MiB a slot
   (`StatePool` aux `inkling_conv`, `Target.slot_state_bytes`), snapshotted like a recurrent state.
-- **The SSD tier** stores a prefix's K/V with its pages' other rows (DSpark's context) and its snapshot's convolution
-  windows, as it stores a recurrent state; a resume from the SSD matches one from memory bit for bit.
+- **The SSD tier** stores a prefix's full-layer K/V with its pages' other rows (DSpark's context), its snapshot's
+  convolution windows (as it stores a recurrent state), and the sliding pool's K/V of the 1,024 tokens before the
+  snapshot as shared 64-token window objects (plus any unaligned head/trail rows in the tail); a resume from the SSD
+  matches one from memory bit for bit.
 
 ## Arithmetic
 
@@ -67,46 +74,74 @@ Two paths compute a layer visit, and `tests/gpu/test_inkling.py` holds both to `
 PyTorch operators:
 
 - **Prefill** runs `prefill_visit` over each sequence's pages, tensor-core products with one kernel for each pass
-  between them (`kernels/inkling_prefill.py`). Attention's query side (scales, clips, the position's logarithm and
-  the relative bias) is one launch and each of the key and value streams one more (convolution, then the clip or
-  the norm per head); the attention itself is a flash-attention kernel over the sequence's pages: tiles of 42
-  tokens stream their key blocks through the two products with an online softmax, the relative bias, the sink and
-  the output gate, and no score is written out. The router is one launch (scores, top 8, weights) and a second
-  sorts the (token, expert) pairs by expert on the GPU, without a host sync; each projection is one launch over all
-  experts on the tensor cores' block-scaled product, the quantized rows against the checkpoint's packed weights
-  (the first reads each token's quantized row where its pairs need it), with one kernel for the activation and its
-  quantization and one for the tokens' weighted sums. A sublayer's inputs are one launch (`mix`), which for the MLP
-  also convolves the attention stream and joins its residual; the message gates are one more (`gate`: the
-  normalized pair, its rank-64 read, the merge and the norm). Cold real text prefills at about 4,000 tokens/s
-  (2,000 tokens) and 3,800 (9,000) in 2,048-token chunks, over half of it in the experts: every chunk streams all
-  128 experts of all 48 visits, whatever its length. Prefill runs eagerly.
+  between them (`kernels/inkling_prefill.py`, `csrc/inkling.cu`), in 2,048-token chunks, or 8,192 for a request
+  prefilling with nothing decoding. Each of the key and value streams is one launch (convolution, then the clip or
+  the norm per head), which on the E4M3 pool writes its rows into their pages. There a sliding layer's attention is
+  one CUDA kernel (`prefill_swa`: FlashAttention-2 on mma.sync, 21-token tiles, the queries scaled and clipped from
+  the query projection, each key block's relative bias formed in the kernel, the sink and the output gate); a full
+  layer's is a Triton flash-attention kernel after one launch for its query side (scales, clips, the position's
+  logarithm and the bias table). No score is written out. The router is one launch (scores, top 8, weights) and a second sorts the
+  (token, expert) pairs by expert on the GPU, without a host sync; each projection is one launch over all experts on
+  the tensor cores' block-scaled product, the quantized rows against the checkpoint's packed weights, the NVFP4 up
+  projection writing the activation itself from 2,048 tokens a chunk, and one kernel for the tokens' weighted sums.
+  The block states are kept as BF16 rows with their RMS scales. A sublayer's inputs are one launch (`mix`), which
+  for the MLP also convolves the attention stream and joins its residual; the message gates are one more (the CUDA
+  `prefill_gate`, a cluster of four blocks per 16 rows: the normalized pair, its rank-64 read, the merge and the
+  norm). With the FP8 trunk these kernels also write their rows' largest values, which the projections quantize
+  from. BF16 projections run on cuBLASLt. Cold prefill (spark-bench longctx, one Spark) runs at about 5,700 /
+  5,600 / 4,000 tokens/s at 8K / 32K / 128K in `exact`, about 5,700 / 5,450 / 3,900 in `fast`. Prefill runs
+  eagerly.
 - **Decode and verification** (one row a request, or the pending token and its drafts; in CUDA graphs) run
   `decode_visit` on the kernels of `csrc/inkling.cu`, about 20 launches a visit: `mix` (the block attention
   residual, the message gate, the RMS norm), the projections, `prep` (queries, relative logits, convolved keys and
-  values written to their page), `attention` over the pages the engine planned, `conv`, `route` and the experts on
-  the checkpoint's packed NVFP4 (layers 0-19) and MXFP8 (layers 20-23) tensors: the tensor cores' block-scaled
-  product a (row, expert) pair at a time (`pair_mm`), the activation in the up projection's epilogue, and above 24
-  rows the pairs sorted by expert on the GPU as prefill's are. A verified row's convolutions read
-  its request's earlier rows, the stored windows stay as they are, and the window after each row is kept for the
-  commit (`HIBANA_VERIFY_STATE=snapshots`: there is no recurrent state to reconstruct).
+  values written to their page), the attention over the pages the engine planned (`kernels/inkling_attention.py`,
+  below), `conv`, `route` and the experts on the checkpoint's packed NVFP4 (layers 0-19) and MXFP8 (layers 20-23)
+  tensors: the tensor cores' block-scaled product a (row, expert) pair at a time (`pair_mm`), the activation in the
+  up projection's epilogue, and above 24 rows the pairs sorted by expert on the GPU as prefill's are. A verified
+  row's convolutions read its request's earlier rows, the stored windows stay as they are, and the window after each
+  row is kept for the commit (`HIBANA_VERIFY_STATE=snapshots`: there is no recurrent state to reconstruct).
+
+Decode and verification attention (`kernels/inkling_attention.py`, Triton) holds all of a request's rows in one
+program (up to 21, three query heads each) and scores a share of its keys through two tensor-core products with an
+online softmax, the relative bias computed inside from the rows' states and the projection rows of their distances,
+so a verification reads its keys once however many drafts it holds. A full layer's keys 1,024 or more behind the
+first row run as a second launch compiled without the bias; a merge kernel joins the splits with the sink and the
+output gate. Cold, one visit (`prep` and attention, FP8 pool): one row over a 1,501-key sliding window 26.5 us,
+eight rows 28.7; eight rows of each of 16 requests, sliding, 227; eight rows of one request over 32,005 keys of a
+full-attention layer 328; eight of each of eight requests over 16,384 keys 1,230, where reading their K/V once at
+240 GB/s takes 1,119. The DSpark drafter's block attention is the same kernel without the bias.
 
 The decode kernels are bound by memory traffic: one block draws about 5 GB/s of cold weights on a GB10, so every
 kernel that reads more than a few tens of KB spreads over many blocks; a plain streaming read reaches about 240 GB/s,
 not the 258 of the specification. The experts multiply whole packed rows a step (one row's eight NVFP4 up projections:
 104 us, a pure read of their bytes 102-104). The projections of up to four rows run `gemv`, each row split over warps that load
 1,536 contiguous bytes of it before multiplying (BF16 at one row: 232-245 GB/s, about a plain streaming read's rate,
-against 160 through cuBLAS's GEMV). A call's rows that route to one expert each multiply it, the later ones from
+against 160 through cuBLAS's GEMV). Wider calls up to `QKV_ROWS` run `qkv` on the tensor cores: a block stages a tile
+of the matrix's rows in shared memory a column step at a time and multiplies them with the rows' BF16 inputs (m16n8k16,
+FP32 sums), so the call still costs about one read of the matrix, less than three cuBLAS products on the BF16 trunk or
+three activation quantizations and FP8 GEMMs on the E4M3 one. Its sums are ordered differently from `gemv`'s and
+cuBLAS's. A call's rows that route to one expert each multiply it, the later ones from
 cache: with real verification routing (four rows of a request read about 19 distinct experts a visit) a call costs
 about its distinct experts' bytes, and grouping the rows by expert pays only from about 28 rows.
 
-The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`,
-which `fast` and `throughput` set, quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then
+The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`
+(and `w3`, which `fast` and `throughput` set, for prefill and the head) quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then
 streams 3.6 GB of weights instead of 5.4. Calls of up to four rows multiply the E4M3 matrices with the BF16
-activations in `gemv` (a visit's query, key and value in one launch); wider calls quantize the activations per call.
+activations in `gemv` (a visit's query, key and value in one launch), and so does `qkv` for the stacked query, key and
+value of calls up to `QKV_ROWS`; the other wider calls quantize the activations per call.
 On GSM8K (200 items, four at a time) `fast` scores 95.5% and `exact` 96.0%; quantizing the activations of every call
 instead scored 94.0% (paired against BF16 activations: 3 items better, 6 worse, not significant). The lossy-change
 gate judges it (`tools/lossy_gate.py --target inkling`, its first layer scored on the decode step, where the FP8 trunk
 and expert sharing act).
+
+`HIBANA_INKLING_TRUNK=nf12` keeps the BF16 trunk and adds a lossless 12-bit copy of each projection and of the head
+(`kernels/nf12.py`: NyoomFloat12, Liberman et al.), which `gemv` and `qkv` read instead: one power-of-two scale a matrix
+puts almost every exponent in a window of 16, whose upper four bits are then constant and not stored, and a group of
+eight values with one outside the window is kept as it was in a side buffer. The kernels rebuild the BF16 values in
+registers, so the outputs are the BF16 trunk's bit for bit, from three quarters of the bytes and in about three quarters
+of the time (the DSpark drafter's head call too). A copy that does not decode to its matrix refuses to load; a matrix
+NF12 cannot hold (a subnormal value) keeps its BF16 calls, with a warning. Calls past `QKV_ROWS` rows and prefill read
+the BF16 matrices, which stay resident beside the copies.
 
 The experts read their inputs quantized as the checkpoint requires of them (`hf_quant_config.json`): an NVFP4
 expert's input and activation as NVFP4 with a scale per token (of the two E4M3 block scales that put a block's
@@ -253,10 +288,59 @@ acceptance and no sharing:
 | DFlash2, FP8 trunk | 69.2 | 126.7 | 191.8 | 303.4 |
 | DFlash2, `fast` | 93.0 | 164.7 | 241.4 | 369.4 |
 
+## 3-bit checkpoint
+
+[`yemara/Inkling-2-Mini-hibana-w3`](https://huggingface.co/yemara/Inkling-2-Mini-hibana-w3), pinned in
+`model/inkling/config.py` and fetched like the other targets' copies ([calibration](w3-calibration.md)), carries
+calibrated 3-bit copies of the routed experts and of the attention projections (q|k|v|gate and o), in the W3 format
+of `kernels/w3.py`: fitted by GPTQ with Hessians summed over the three passes of each core layer, then distilled
+against the checkpoint (the model card describes the fit and its measurements). `fast` and `throughput` serve both;
+there are no nearest-rounded copies, so without the checkpoint either setting refuses to start (`HIBANA_W3_DECODE=0
+HIBANA_INKLING_TRUNK=fp8` serves the FP8 trunk with the packed experts).
+
+- **Experts** (`HIBANA_W3_DECODE=1`): every call runs them, decode to prefill, on the W3 MoE kernel
+  (`kernels/w3_moe.py`, its `InklingShape`: the softcapped activation in the fc1 epilogue), and the packed experts are
+  never loaded. Expert sharing applies as it does to the packed experts; a row's unfilled slots name no expert
+  (`route_budget` without `repeat`), as on Flash-Next: the row's top expert repeated at weight 0 would hold more pairs
+  than the call has rows. Prefill-sized calls (from `WIDE_ROWS` rows) sum the pairs from BF16, as Flash-Next's
+  prefill does.
+- **Attention** (`HIBANA_INKLING_TRUNK=w3`, with `HIBANA_W3_DECODE=1`): decode and verification calls multiply the
+  3-bit q|gate and o on `w3_linear` up to 128 rows, and the 3-bit k and v up to 32 rows, past which the FP8 matrices
+  are faster (1024 x 2304 at 64 rows: 29 against 38 us); q|k|v|gate is one product when a visit's three inputs are
+  one. What the copies lack (the relative states and sinks, a full layer's convolution taps) stays in small FP8
+  matrices. Prefill and the vocabulary head stay FP8, as `HIBANA_INKLING_TRUNK=fp8` makes them.
+
+The 3-bit experts hold 9.3 GiB against the packed ones' 12.4. Loaded weights take 11.3 GiB with the 3-bit experts
+and 11.7 with the attention copies too, against 16.6, and a decode token reads 3.00 and 2.27 GB instead of 3.59. One
+layer's routed experts, the same routing, after an L2 flush: at 1 to 256 rows 1.4-1.6x faster than the packed NVFP4
+experts and 2.1-3.0x faster than the MXFP8 ones (layers 20-23), from about 180 GB/s at one row to 220 at 64. In
+prefill (layer 8, real routing) the 3-bit experts take 3.75 ms against the NVFP4 ones' 4.19 at 2,048 rows and 12.76
+against 10.52 at 8,192, a solo chunk: their wide passes stage each warp's weights in shared memory beside the rows
+and run at about 111 and 84 TFLOPS (up and down projections at 8,192 rows), under half the GB10's `mma.sync` E4M3
+rate (244), since each 32-group's two scales are applied in software. Cold prefill on `fast` (spark-bench longctx,
+one Spark) is about 5,700 / 5,450 / 3,900 tokens/s at 8K / 32K / 128K.
+
+Served on one GB10 over the 18 h2h prompts (as [DSpark](#dspark)'s table; one run each), `fast` for 1 and 4
+requests and `throughput` for 8 and 16, one build:
+
+| tokens/s | 1, greedy | 1, T 0.7 | 4, greedy | 4, T 0.7 | 8, greedy | 8, T 0.7 | 16, greedy | 16, T 0.7 |
+|---|---|---|---|---|---|---|---|---|
+| packed experts | 98.3 | 92.3 | 191.3 | 178.7 | 267.5 | 255.3 | 403.4 | 381.1 |
+| 3-bit experts | 122.3 | 103.1 | 253.1 | 241.6 | 378.2 | 347.6 | 533.8 | 504.4 |
+| 3-bit experts and attention | 137.2 | 121.4 | 269.0 | 249.8 | 369.6 | 355.7 | 535.2 | 502.4 |
+
+Expert sharing still pays with the 3-bit experts: without it they decode 9-22% slower. The DFlash2 drafter in FP8
+(`HIBANA_DRAFT_PRECISION=fp8`, which with `HIBANA_W3_DECODE=1` packs its matrices to 3 bits) was within noise.
+
+Against `exact`, the lossy-change gate's first layer (decode step, one row a step) puts the 3-bit experts at KL 0.036
+and 92.6% argmax agreement, and the experts with the attention copies at 0.050 and 91.3%, against the floor's 0.016
+and 95.0%; both keep DFlash2's tokens a round (x1.035 and x1.019).
+
 ## Memory
 
 Loaded weights take 18 GiB: the packed experts (12.4 GiB), which every path reads as stored, the trunk, embeddings
-and head, the routers and gates, and the drafter (0.7 GiB). The pools are planned from what remains.
+and head, the routers and gates, and the drafter (0.7 GiB); the [3-bit checkpoint](#3-bit-checkpoint) about 5 GiB less. The pools are planned
+from what remains.
 
 ## Chat format
 
