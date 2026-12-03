@@ -43,6 +43,8 @@ from pathlib import Path
 
 import torch
 
+from hibana.hardware.tuning import GB10_TUNING, KernelTuning, tuning_for
+
 
 
 def enabled() -> bool:
@@ -273,12 +275,20 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 
 
-def splits_for(n: int, k: int, m: int = 16) -> int:
+def splits_for(n: int, k: int, m: int = 16, *, tuning: KernelTuning = GB10_TUNING) -> int:
     rows = 16 if m <= 16 else 32 if m <= 32 else 64
-    if (n, k, rows) in SPLITS:
-        return SPLITS[(n, k, rows)]
+    shape = (n, k, rows)
+    if tuning.w3_splits:
+        override = dict(tuning.w3_splits).get(shape)
+        if override is not None:
+            return override
     blocks, chunks, splits = n // 128, k // CHUNK, 1
-    while blocks * splits < SPLIT_TARGET[rows] and chunks % (2 * splits) == 0 and splits < 8:
+    if shape in SPLITS:
+        if tuning.w3_scale == 1.0:
+            return SPLITS[shape]
+        desired = SPLITS[shape] * tuning.w3_scale
+        return min((s for s in (1, 2, 4, 8) if chunks % s == 0), key=lambda s: (abs(s - desired), s))
+    while blocks * splits < SPLIT_TARGET[rows] * tuning.w3_scale and chunks % (2 * splits) == 0 and splits < 8:
         splits *= 2
     return splits
 
@@ -363,7 +373,7 @@ def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None
         tail = None if scale.numel() == 1 else scale
         return torch.cat([w3_linear(x_q[i:i + NARROW_ROWS], w3, scale if tail is None else tail[i:i + NARROW_ROWS], splits)
                           for i in range(0, m, NARROW_ROWS)])
-    splits = splits or splits_for(n, k, m)
+    splits = splits or splits_for(n, k, m, tuning=tuning_for(x.device))
     ws, counters = _workspace(x.device, splits * m * n if splits > 1 else 0, n // 128)
     return _module().w3_gemm(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, splits, ws, counters)
 

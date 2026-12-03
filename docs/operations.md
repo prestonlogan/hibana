@@ -126,6 +126,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_ROUTE_CANDIDATES`, `HIBANA_ROUTE_PARSEVAL`, `HIBANA_ROUTE_BETA` | 20, off, 0 | Flash-Next budgeted expert routing candidates and experimental scoring controls |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
 | `HIBANA_FORCE_FALLBACK` | unset | Test one or more generic paths with a comma-separated gate list or `all`. Gates are `mlp_fusion`, `mamba2`, `flashnext_fused`, `qsa/compression`, `qsa/query_prep`, `qsa/topk_pages`, `qsa/score_exact`, `qsa/selection`, and `flashnext/indexer`. The launcher resolves this before graph capture. |
+| `HIBANA_RTX_TUNING_FILE` | unset | Optional RTX PRO 6000 launch geometry JSON. Restart to load it. GB10 uses its original launch values. |
 | `HIBANA_CUDA_ARCH` | `12.1a` | The architecture used for first-use CUDA builds. Set `12.0a` for the RTX PRO 6000. |
 | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |
 | `HIBANA_CLAUDE_CONFIG` | `~/.claude-hibana` | Claude Code's configuration directory under `hibana launch claude`, apart from the user's own |
