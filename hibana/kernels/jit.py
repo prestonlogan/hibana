@@ -20,14 +20,18 @@ from pathlib import Path
 
 
 _BUSY = 75  # the probe's exit status for a lock still held
+_UNVERIFIED = 76  # a lock it cannot probe (another user's file, a filesystem without leases): torch waits on it as before
 
 
 def _remove_unheld_lock(lock: Path) -> int:
-    """Remove `lock` if no process has it open: Linux grants a write lease only then. 0 removed or absent, _BUSY held."""
+    """Remove `lock` if no process has it open: Linux grants a write lease only then. 0 removed or absent, _BUSY held,
+    _UNVERIFIED when it cannot tell."""
     try:
         fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return 0
+    except OSError:
+        return _UNVERIFIED
     try:
         held = os.fstat(fd)
         if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or held.st_size != 0:
@@ -35,9 +39,7 @@ def _remove_unheld_lock(lock: Path) -> int:
         try:
             fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
         except OSError as exc:
-            if exc.errno == errno.EAGAIN:
-                return _BUSY
-            raise
+            return _BUSY if exc.errno == errno.EAGAIN else _UNVERIFIED
         try:
             current = lock.lstat()
         except FileNotFoundError:
@@ -60,13 +62,15 @@ def load(name, sources, *, build_directory=None, **kwargs):
     # also from another container sharing the cache.
     fd = os.open(directory / ".hibana-build.lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o666)
     with os.fdopen(fd, "rb") as stream:
-        print(f"torch extension {name}: checking build cache", flush=True)
         fcntl.flock(stream, fcntl.LOCK_EX)
         waiting = False
         while os.path.lexists(baton):
             # In a child process: breaking a lease can deliver SIGIO, which the server must not receive.
             probe = subprocess.run([sys.executable, "-B", "-m", __name__, str(baton)], check=False)
             if probe.returncode == 0:
+                break
+            if probe.returncode == _UNVERIFIED:
+                print(f"torch extension {name}: cannot check its build lock, waiting on it", flush=True)
                 break
             if probe.returncode != _BUSY:
                 raise RuntimeError(f"Could not safely verify torch extension lock: {baton}")
