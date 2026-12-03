@@ -58,11 +58,12 @@ def test_replicated_tp2_draft_stays_original(monkeypatch):
 
 
 @pytest.mark.parametrize('backend', ['auto', 'optimized'])
-def test_supported_backend_initializes_adapter(monkeypatch, backend):
+@pytest.mark.parametrize('capability', [(12, 0), (12, 1)])
+def test_supported_backend_initializes_adapter(monkeypatch, backend, capability):
     from hibana.engine.config import EngineConfig, using
     import hibana.distributed as distributed
     monkeypatch.setattr(distributed, 'get_tp_info', lambda: SimpleNamespace(size=1))
-    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (12, 1))
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: capability)
     adapter = object()
     monkeypatch.setattr('hibana.kernels.qsa.prefill.PrefillKernels', lambda table: adapter)
     ix = fake_indexer()
@@ -164,3 +165,21 @@ def test_launch_error_is_not_hidden(backend):
     ix._prefill = SimpleNamespace(eligible=lambda *args: True, run=failed)
     with pytest.raises(RuntimeError, match='launch failed'):
         ix.run(None, SimpleNamespace(extras=None), None)
+
+
+@pytest.mark.parametrize("capability, supported", [((12, 0), True), ((12, 1), True), ((9, 0), False), ((12, 2), False)])
+def test_sm12x_capability_gate(monkeypatch, capability, supported):
+    from hibana.kernels._compat import supports_sm12x
+
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda actual: capability if actual == device else (0, 0))
+    assert supports_sm12x(device) is supported
+
+
+@pytest.mark.parametrize("arch, expected", [("12.1a", "121"), ("12.0a", "120")])
+def test_qsa_build_flags_follow_cuda_arch(arch, expected):
+    from hibana.engine.config import EngineConfig, using
+    from hibana.kernels.qsa.compression import cuda_flags
+
+    with using(EngineConfig(cuda_arch=arch)):
+        assert cuda_flags()[-1] == f"-gencode=arch=compute_{expected},code=sm_{expected}"

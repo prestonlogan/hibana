@@ -161,7 +161,7 @@ class Bolt(Nemotron):
         if cfg.kv_format not in ("fp8", "sim-bf16"):
             raise ValueError("Bolt currently supports FP8 KV (sim-bf16 for parity)")
         target.load_model_config(snap)
-        check_load_headroom(target.weight_load_peak_bytes + (VISION_BYTES if cfg.vision else 0))
+        check_load_headroom(target.weight_load_peak_bytes + (VISION_BYTES if cfg.vision else 0), device=device)
         self.target, self.device = target, torch.device(device)
         self.eos, self.w3_identity, self.mtp_experts3 = 11, None, None
         started = time.perf_counter()

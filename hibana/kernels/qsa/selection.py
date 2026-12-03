@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hibana.kernels._compat import supports_sm12x
+
 
 @triton.jit
 def _eighths(x):
@@ -140,7 +142,7 @@ kernel (`_assemble_kernel`). `chunk`: rows scored and ranked per
     positions = positions.long()
     if (fused_topk and chunk is None and 2 <= rows <= 9 and (ratio, budget) == (4, 2048)
             and gcap in (65536, 65537, 65538) and table.dtype == torch.int32 and table.is_contiguous()
-            and q.is_cuda and torch.cuda.get_device_capability(device) == (12, 1)):
+            and q.is_cuda and supports_sm12x(device)):
         from .score_exact import load_exact_scorer
         scores = score_groups(q, aux, table, base, positions, ratio, gcap, scale, visible_only=True)
         pages = torch.empty((rows, width), dtype=torch.int32, device=device)

@@ -18,7 +18,7 @@ from pathlib import Path
 
 from hibana.distributed import div_even
 from hibana.engine.profile import DEFAULT_PROFILE, ServingProfile
-from hibana.hardware.gb10 import COMPUTE_CAPABILITY, GPU_NAME, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB
+from hibana.hardware import GB10, select_profile
 
 
 @dataclass(frozen=True)
@@ -250,34 +250,39 @@ class Target:
         """Validate the host and the snapshot. Returns a report dict; raises on failure."""
         import subprocess
         report: dict = {"target": self.name, "model": self.model_id, "revision": self.model_revision}
-        if os.uname().machine != "aarch64":
-            raise RuntimeError("host architecture must be aarch64")
         mem = {}
         for line in Path("/proc/meminfo").read_text().splitlines():
             key, _, rest = line.partition(":")
             mem[key] = int(rest.split()[0])
         report["mem_total_gib"] = round(mem["MemTotal"] / 2**20, 1)
         report["mem_available_gib"] = round(mem["MemAvailable"] / 2**20, 1)
-        if mem["MemTotal"] < MIN_TOTAL_MEMORY_KIB:
-            raise RuntimeError("at least 120 GB host memory is required")
-        snap = self.snapshot_dir()
-        self.load_model_config(snap)
-        report["snapshot"] = str(snap)
+        machine = os.uname().machine
         if require_gpu:
             import torch
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA is not available")
-            name = torch.cuda.get_device_name(0)
-            cap = torch.cuda.get_device_capability(0)
-            if name != GPU_NAME or cap != COMPUTE_CAPABILITY:
-                raise RuntimeError(f"GPU must be {GPU_NAME} SM{COMPUTE_CAPABILITY}, found {name} {cap}")
-            report["gpu"] = name
+            properties = torch.cuda.get_device_properties(0)
+            cap = (properties.major, properties.minor)
+            profile = select_profile(properties.name, cap)
+            profile.check_host(machine, mem["MemTotal"])
+            profile.check_device_memory(properties.total_memory)
+        elif machine == "aarch64":
+            GB10.check_host(machine, mem["MemTotal"])
+        elif machine != "x86_64":
+            raise RuntimeError(f"unsupported host architecture {machine}; expected aarch64 or x86_64")
+        snap = self.snapshot_dir()
+        self.load_model_config(snap)
+        report["snapshot"] = str(snap)
+        if require_gpu:
+            report["gpu"] = properties.name
+            if not profile.unified_memory:
+                report["device_total_gib"] = round(properties.total_memory / 2**30, 1)
             report["compute_capability"] = f"{cap[0]}.{cap[1]}"
             try:
                 drv = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
                                      capture_output=True, text=True, timeout=10, check=True).stdout.strip()
-                if int(drv.split(".")[0]) < MIN_DRIVER_MAJOR:
-                    raise RuntimeError(f"driver {drv} is older than {MIN_DRIVER_MAJOR}")
+                if int(drv.split(".")[0]) < profile.min_driver_major:
+                    raise RuntimeError(f"driver {drv} is older than {profile.min_driver_major}")
                 report["driver"] = drv
             except FileNotFoundError:
                 report["driver"] = "unknown (nvidia-smi missing)"

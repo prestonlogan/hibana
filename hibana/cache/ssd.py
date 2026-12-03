@@ -356,9 +356,14 @@ class SsdTier:
         one whole object), the snapshot a tail gather copies and the copy
         tables (`_RowCopy`). The context length does not change it: restores
         stream through the halves chunk by chunk."""
-        tail = block * (target.kv_bytes_per_token + extra_page_bytes) + target.state_bytes_per_slot + 32 * MIB  # + header, draft state
-        return (2 * max(chunk_bytes, tail) + max(staging_bytes, tail) + target.state_bytes_per_slot
-                + _RowCopy.SLOTS * _RowCopy.SLOT_BYTES)
+        return SsdTier.staging_memory_bound(target.kv_bytes_per_token + extra_page_bytes, target.state_bytes_per_slot,
+                                           block, staging_bytes=staging_bytes, chunk_bytes=chunk_bytes)
+
+    @staticmethod
+    def staging_memory_bound(row_bytes: int, state_bytes: int, block: int, staging_bytes: int = STAGING_BYTES,
+                             chunk_bytes: int = CHUNK_BYTES) -> int:
+        tail = block * row_bytes + state_bytes + 32 * MIB  # header and draft state
+        return 2 * max(chunk_bytes, tail) + max(staging_bytes, tail) + state_bytes + _RowCopy.SLOTS * _RowCopy.SLOT_BYTES
 
     @contextlib.contextmanager
     def _copying(self):

@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hibana.hardware import select_profile
 from hibana.launch import guard
 from hibana.launch.settings import TARGET_SETTINGS, Settings, model_config
 
@@ -33,32 +34,45 @@ def meminfo() -> dict[str, int]:
 
 
 def check_host(floor_kib: int | None = None) -> dict[str, str]:
-    """One NVIDIA GB10 (SM 12.1), driver 580+, about 128 GB unified memory, and the load's 24 GiB available above
-    the host floor (`floor_kib`, default `guard.floor_kib()`: 30 GiB in all at the default 6 GiB floor)."""
-    need = LOAD_PEAK_KIB + (guard.floor_kib() if floor_kib is None else floor_kib)
-    if platform.machine() != "aarch64":
-        raise PreflightError("host architecture must be aarch64 (a DGX Spark)")
+    """Validate the supported GPU and host before loading torch or checkpoint weights."""
+    floor = guard.floor_kib() if floor_kib is None else floor_kib
     if shutil.which("nvidia-smi") is None:
         raise PreflightError("nvidia-smi is not installed")
-    rows = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader,nounits"],
-                          capture_output=True, text=True).stdout.strip().splitlines()
+    rows = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version,memory.total",
+                           "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip().splitlines()
     if len(rows) != 1:
         raise PreflightError("exactly one NVIDIA GPU is required")
-    name, cc, driver = (x.strip() for x in rows[0].split(","))
-    if name != "NVIDIA GB10" or cc != "12.1":
-        raise PreflightError(f"GPU must be NVIDIA GB10 SM 12.1 (found {name} {cc})")
-    if int(driver.split(".")[0]) < 580:
-        raise PreflightError("NVIDIA driver must be 580 or newer")
-    mem = meminfo()
-    if mem["MemTotal"] < 120_000_000:
-        raise PreflightError("at least 120 GB host memory is required")
+    try:
+        name, cc, driver, total_mib = (x.strip() for x in rows[0].split(","))
+        major, minor = (int(part) for part in cc.split("."))
+        profile = select_profile(name, (major, minor))
+        mem = meminfo()
+        profile.check_host(platform.machine(), mem["MemTotal"])
+        driver_major = int(driver.split(".")[0])
+        if not profile.unified_memory:
+            profile.check_device_memory(int(total_mib) * 2**20)
+    except ValueError as exc:
+        raise PreflightError(f"cannot read NVIDIA GPU properties: {rows[0]}") from exc
+    except RuntimeError as exc:
+        raise PreflightError(str(exc)) from exc
+    if driver_major < profile.min_driver_major:
+        raise PreflightError(f"NVIDIA driver must be {profile.min_driver_major} or newer")
+    need = floor + (LOAD_PEAK_KIB if profile.unified_memory else 0)
     if mem["MemAvailable"] < need:
-        raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
-                             "something else is using the memory")
+        if profile.unified_memory:
+            raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
+                                 "something else is using the memory")
+        raise PreflightError(f"host MemAvailable {mem['MemAvailable'] / 2**20:.1f} GiB is below the {floor / 2**20:.1f} GiB host floor")
     if not Path("/usr/local/cuda/bin/nvcc").is_file():
-        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS ships it): the GB10 kernels compile on first use")
-    return {"gpu": f"{name} (SM {cc}), driver {driver}",
-            "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
+        if profile.unified_memory:
+            raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS ships it): the GB10 kernels compile on first use")
+        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda: the kernels compile on first use")
+    report = {"gpu": f"{name} (SM {cc}), driver {driver}",
+              "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
+    if not profile.unified_memory:
+        report["memory"] = f"{int(total_mib) / 1024:.1f} GiB device; host {report['memory']}"
+        report["hardware"] = "RTX PRO 6000"
+    return report
 
 
 def snapshot_dir(cache: Path, repo: str, revision: str) -> Path | None:
@@ -166,7 +180,8 @@ def summary(s: Settings, host: dict[str, str], w3: Path | None, tp: int = 1) -> 
         draft = "none"
     ssd = f"{s.ssd}, {s.get('HIBANA_SSD_GIB', '200')} GiB" if s.ssd else "off"
     soft = s.get("HIBANA_ACCEPT_SOFT", "0")
-    lines = [f"Hibana {s.target} ({'two Sparks' if tp > 1 else 'one Spark'}) on {s.url}, profile {s.profile}",
+    hardware = host.get("hardware", "two Sparks" if tp > 1 else "one Spark")
+    lines = [f"Hibana {s.target} ({hardware}) on {s.url}, profile {s.profile}",
              f"  GPU: {host.get('gpu', '?')}; memory: {host.get('memory', '?')}",
              f"  speculation: {s.proposer}, {s.spec} drafts, draft {draft}",
              f"  acceptance: greedy {s.get('HIBANA_ACCEPT_DEFAULT')}, sampled "

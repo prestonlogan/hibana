@@ -20,7 +20,7 @@ class ScorePlan:
 
 class PrefillKernels:
     def __init__(self, cos_sin):
-        # Constructed only for opt-in SM121. Native compilation is outside capture.
+        # Constructed only for opt-in SM120/SM121. Native compilation is outside capture.
         self.query = load_query_prep()
         self.compress = load_compressor()
         self.topk = load_topk_pages()
