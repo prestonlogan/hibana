@@ -1,13 +1,14 @@
 diff --git a/docs/operations.md b/docs/operations.md
-index 7bbfa5b..37c9415 100644
+index 7bbfa5b..fd27552 100644
 --- a/docs/operations.md
 +++ b/docs/operations.md
-@@ -107,6 +107,14 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
+@@ -107,6 +107,15 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
  | `HIBANA_GDN_PREFILL` | `auto` | GDN prefill kernels: `auto` (CuTe on SM12x where supported), `cute` or `triton` |
  | `HIBANA_SMOOTH_STREAMING` | off | With one prefill and an active decode, yield after the first chunk unless another prefill arrives |
  | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 +| `HIBANA_VISION_MAX_PIXELS` | 4,194,304 | Pixel ceiling for the Flash-Next image encoder when enabled (256 squared to 4096 squared) |
 +| `HIBANA_WARMUP_PREFILL_TOKENS` | 4096 | Long startup prefill chunk, when context permits (0 disables it) |
++| `HIBANA_DEFAULT_TEMPERATURE`, `HIBANA_DEFAULT_TOP_P` | unset | Override default HTTP request sampling values |
 +| `HIBANA_LOG_REQUESTS`, `HIBANA_LOG_IGNORE` | on, empty | HTTP request logs and optional comma-separated paths to skip |
 +| `HIBANA_THINK_GUARD`, `HIBANA_THINK_SOFT_BIAS` | off, 0 | Thinking guard and progressive close-token bias. The budget, token IDs and repetition thresholds are in [EngineConfig](../hibana/engine/config.py) |
 +| `HIBANA_QSA_QKV_OVERLAP`, `HIBANA_GDN_CONV_OVERLAP`, `HIBANA_MOE_OVERLAP` | on | Overlap Flash-Next projections or shared work where eligible (0 disables each path) |
@@ -18,7 +19,7 @@ index 7bbfa5b..37c9415 100644
  | `HIBANA_CUDA_ARCH` | `12.1a` | The architecture the CUDA kernels built on first use target |
  | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |
 diff --git a/hibana/api/server.py b/hibana/api/server.py
-index dea99db..7d823af 100644
+index dea99db..52da310 100644
 --- a/hibana/api/server.py
 +++ b/hibana/api/server.py
 @@ -15,7 +15,6 @@ import contextlib
@@ -37,6 +38,15 @@ index dea99db..7d823af 100644
  from hibana.cache.ledger import after_plan_bytes
  from hibana.distributed import get_tp_info
  from hibana.api import media
+@@ -35,7 +35,7 @@ from hibana.api.chat_template import ChatTemplate
+ from hibana.api.detok import Detokenizer
+ from hibana.api.parsers.reasoning import ReasoningParser
+ from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
+-from hibana.api.validation import _configured_sampling_defaults, _output_spec, _sampling_from, _stops, _template_kwargs
++from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
+ from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
+ from hibana.engine import think_close
+ from hibana.engine.grammar import Grammars
 @@ -61,14 +61,9 @@ def _memory_gib() -> dict:
              "rss": gib(rss)}
  
@@ -64,17 +74,33 @@ index dea99db..7d823af 100644
          self.quiet = _LOG_QUIET | {p.strip() for p in ignore.split(",") if p.strip()}
  
      async def __call__(self, scope, receive, send):
-@@ -138,7 +133,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
+@@ -120,13 +115,13 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
+     input, else None."""
+     MODEL_ID = describe.get("model_path", targets.DEFAULT_TARGET.model_id)  # the served checkpoint id, reported as the model name
+     markers = media.Markers(tok, vision) if vision is not None else None
+-    sampling_defaults = _configured_sampling_defaults()
++    cfg = current()
+ 
+     def _sample(body: dict, max_default: int = 512, *, chat: bool = False):
+         # Both chat APIs use the checkpoint defaults. Raw completion routes historically default to greedy.
+         return _sampling_from(body, max_default=max_default,
+-                              default_temperature=sampling_defaults.get("temperature", 1.0 if chat else 0.0),
+-                              default_top_p=sampling_defaults.get("top_p", 0.95))
++                              default_temperature=cfg.default_temperature if cfg.default_temperature is not None else (1.0 if chat else 0.0),
++                              default_top_p=cfg.default_top_p if cfg.default_top_p is not None else 0.95)
+ 
+     @asynccontextmanager
+     async def lifespan(app):
+@@ -138,7 +133,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
          await asyncio.to_thread(engine.thread.join, 6)
  
      app = FastAPI(title="hibana", lifespan=lifespan)
 -    app.add_middleware(RequestLogMiddleware, ignore=os.environ.get("HIBANA_LOG_IGNORE", ""))
-+    cfg = current()
 +    app.add_middleware(RequestLogMiddleware, ignore=cfg.log_ignore, enabled=cfg.log_requests)
      started = time.time()
      # Messages API requests this server declines or reduces, to see what harnesses send.
      messages_stats = {"server_tools_ignored": 0}
-@@ -865,9 +861,10 @@ def _tool_arguments_as_objects(messages: list[dict]) -> list[dict]:
+@@ -865,9 +860,10 @@ def _tool_arguments_as_objects(messages: list[dict]) -> list[dict]:
  
  def _think_marks(tok, ids: list[int]) -> tuple[int, ...]:
      """Char offsets into these ids' decoded text where each real </think> token starts."""
@@ -86,6 +112,40 @@ index dea99db..7d823af 100644
              marks.append(len(tok.decode(ids[:i], skip_special_tokens=True)))
      return tuple(marks)
  
+diff --git a/hibana/api/validation.py b/hibana/api/validation.py
+index d1d0407..45d39f6 100644
+--- a/hibana/api/validation.py
++++ b/hibana/api/validation.py
+@@ -1,6 +1,5 @@
+ """HTTP input normalization and supported output-control validation."""
+ import math
+-import os
+ from hibana.engine.sampler import InvalidRequest, SamplingParams
+ 
+ # The relaxed rules requests get when they do not set their own (set once by serve()): greedy requests that set
+@@ -49,22 +48,6 @@ def parse_soft_gate(text: str | None) -> tuple[int, float]:
+     return gate
+ 
+ 
+-def _configured_sampling_defaults() -> dict[str, float]:
+-    settings = {}
+-    for field in ("temperature", "top_p"):
+-        name = f"HIBANA_DEFAULT_{field.upper()}"
+-        raw = os.environ.get(name)
+-        if raw is None or raw == "":
+-            continue
+-        try:
+-            value = float(raw)
+-            SamplingParams(**{field: value}).validate()
+-        except ValueError:
+-            raise ValueError(f"Invalid {name}") from None
+-        settings[field] = value
+-    return settings
+-
+-
+ def _sampling_from(body: dict, max_default: int = 512, *,
+                    default_temperature: float = 0.0, default_top_p: float = 0.95) -> SamplingParams:
+     sp = body.get("sampling_params")
 diff --git a/hibana/engine/accept_graphs.py b/hibana/engine/accept_graphs.py
 index dc2b250..cd4ad63 100644
 --- a/hibana/engine/accept_graphs.py
@@ -108,10 +168,32 @@ index dc2b250..cd4ad63 100644
          y = st["y"]
          accepted, correction, flags, fit = verify_candidates(values, index, y, st["params"], st["rng"], st["q"], st["support"])
 diff --git a/hibana/engine/config.py b/hibana/engine/config.py
-index ec8e4a0..39080f8 100644
+index ec8e4a0..f300131 100644
 --- a/hibana/engine/config.py
 +++ b/hibana/engine/config.py
-@@ -155,6 +155,67 @@ class EngineConfig:
+@@ -80,6 +80,21 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
+     return default if value in (None, "") else value
+ 
+ 
++def _sampling_default(env: Mapping[str, str], field: str) -> float | None:
++    name = f"HIBANA_DEFAULT_{field.upper()}"
++    raw = env.get(name)
++    if raw in (None, ""):
++        return None
++    from hibana.engine.sampler import SamplingParams
++
++    try:
++        value = float(raw)
++        SamplingParams(**{field: value}).validate()
++    except ValueError:
++        raise ValueError(f"Invalid {name}") from None
++    return value
++
++
+ @dataclass(frozen=True)
+ class EngineConfig:
+     # --- target and files
+@@ -155,6 +170,69 @@ class EngineConfig:
      moe_budget: int = 0                       # HIBANA_MOE_BUDGET=[P:]B: distinct experts a decode or verify forward reads, min(B, P x requests); 0: off (moe.py route_budget)
      moe_budget_per_request: int = 0           # the P of HIBANA_MOE_BUDGET=P:B
  
@@ -120,6 +202,8 @@ index ec8e4a0..39080f8 100644
 +    warmup_prefill_tokens: int = 4096  # HIBANA_WARMUP_PREFILL_TOKENS
 +    log_requests: bool = True  # HIBANA_LOG_REQUESTS
 +    log_ignore: str = ""  # HIBANA_LOG_IGNORE
++    default_temperature: float | None = None  # HIBANA_DEFAULT_TEMPERATURE: override HTTP sampling default
++    default_top_p: float | None = None  # HIBANA_DEFAULT_TOP_P: override HTTP nucleus sampling default
 +    qsa_qkv_overlap: bool = True  # HIBANA_QSA_QKV_OVERLAP
 +    gdn_conv_overlap: bool = True  # HIBANA_GDN_CONV_OVERLAP
 +    moe_overlap: bool = True  # HIBANA_MOE_OVERLAP
@@ -179,7 +263,7 @@ index ec8e4a0..39080f8 100644
      def __post_init__(self) -> None:
          if self.bolt_experts not in ("bf16", "fp8", "b12x"):
              raise ValueError(f"HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x; got {self.bolt_experts!r}")
-@@ -245,6 +306,64 @@ class EngineConfig:
+@@ -245,6 +323,66 @@ class EngineConfig:
              moe_keep=_int(e, "HIBANA_MOE_KEEP", 0),
              moe_budget=budget[1],
              moe_budget_per_request=budget[0],
@@ -187,6 +271,8 @@ index ec8e4a0..39080f8 100644
 +            warmup_prefill_tokens=int(e.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0"),
 +            log_requests=e.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in {"0", "false", "no", "off", ""},
 +            log_ignore=e.get("HIBANA_LOG_IGNORE", ""),
++            default_temperature=_sampling_default(e, "temperature"),
++            default_top_p=_sampling_default(e, "top_p"),
 +            qsa_qkv_overlap=e.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0",
 +            gdn_conv_overlap=e.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0",
 +            moe_overlap=e.get("HIBANA_MOE_OVERLAP", "1") != "0",
@@ -806,10 +892,10 @@ index 0cc78b1..50bdcc4 100644
              out[-1] = eos_id
              st.stopped = True
 diff --git a/hibana/kernels/flashnext_fused.py b/hibana/kernels/flashnext_fused.py
-index 8941763..83ba0b2 100644
+index 8941763..1718306 100644
 --- a/hibana/kernels/flashnext_fused.py
 +++ b/hibana/kernels/flashnext_fused.py
-@@ -10,7 +10,6 @@ capture-safe (static shapes, no host syncs).
+@@ -10,11 +10,12 @@ capture-safe (static shapes, no host syncs).
  
  from __future__ import annotations
  
@@ -817,17 +903,13 @@ index 8941763..83ba0b2 100644
  import torch
  import triton
  import triton.language as tl
-@@ -53,7 +52,8 @@ def grouped_gemma_rms(x: torch.Tensor, weight: torch.Tensor, eps: float, group:
- def quant_fp8_parts(x: torch.Tensor, parts: torch.Tensor):
-     """Per-tensor dynamic FP8 of a contiguous x whose block maxima of |x| its producer already wrote: the bits of
-     `quant_fp8_small` / `draft_fp8.quant_dynamic` from one parallel launch. -> (fp8 like x, scale [1, 1])."""
--    from hibana.kernels.draft_fp8 import _pack
-+    from hibana.engine.config import current
-+from hibana.kernels.draft_fp8 import _pack
-     n = x.numel()
-     out = torch.empty(x.shape, device=x.device, dtype=torch.float8_e4m3fn)
-     scale = torch.empty((1, 1), device=x.device, dtype=torch.float32)
-@@ -523,9 +523,8 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
+ 
++from hibana.engine.config import current
++
+ 
+ @triton.jit
+ def _sigmoid(x):
+@@ -523,9 +524,8 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
      is the dummy padded graph rows use); without `slots` every row is. Weights: the fp32 softmax over E at the chosen
      experts, renormalized over them. No atomics or host sync: graph-capturable."""
      r, e = logits.shape
@@ -1116,7 +1198,7 @@ index 955de83..c2e2d3f 100644
  
  @dataclass
 diff --git a/tests/unit/test_chat_controls.py b/tests/unit/test_chat_controls.py
-index 4e75274..37b0cf8 100644
+index 4e75274..851ffa0 100644
 --- a/tests/unit/test_chat_controls.py
 +++ b/tests/unit/test_chat_controls.py
 @@ -47,7 +47,7 @@ def test_unconstrained_chat_still_submits_and_returns_output(stream, controls, t
@@ -1137,7 +1219,29 @@ index 4e75274..37b0cf8 100644
          tok = SimpleNamespace(encode=Mock(return_value=[1, 1, 1]), decode=lambda ids, **kwargs: 'ok')
          template = SimpleNamespace(render=Mock(return_value='prompt'))
          app = create_app(engine, tok, template, {'context_length': 4096})
-@@ -133,7 +133,7 @@ def test_chat_default_temperature_is_openais(body, expected):
+@@ -123,6 +123,14 @@ def test_forced_tool_choice_and_json_format_cannot_combine_and_bad_schemas_are_r
+     engine.submit.assert_not_awaited()
+ 
+ 
++def test_chat_uses_installed_sampling_defaults():
++    from hibana.engine.config import EngineConfig, using
++
++    with using(EngineConfig.from_env({"HIBANA_DEFAULT_TEMPERATURE": "0", "HIBANA_DEFAULT_TOP_P": "0.7"})):
++        _check_chat_temperature({}, (0.0, True), expected_top_p=0.7)
++        _check_chat_temperature({"temperature": 0.4}, (0.4, False), expected_top_p=0.7)
++
++
+ @pytest.mark.parametrize('body, expected', [
+     ({}, (1.0, False)),                                    # no sampling fields (OpenCode): OpenAI's temperature 1
+     ({'temperature': 0}, (0.0, True)),                     # an explicit 0 stays greedy
+@@ -130,10 +138,14 @@ def test_forced_tool_choice_and_json_format_cannot_combine_and_bad_schemas_are_r
+     ({'sampling_params': {'temperature': 0}}, (0.0, True)),
+ ])
+ def test_chat_default_temperature_is_openais(body, expected):
++    _check_chat_temperature(body, expected)
++
++
++def _check_chat_temperature(body, expected, expected_top_p=0.95):
      async def scenario():
          queue = asyncio.Queue()
          queue.put_nowait(([2], True, 'stop'))
@@ -1146,6 +1250,15 @@ index 4e75274..37b0cf8 100644
          tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kwargs: 'ok')
          app = create_app(engine, tok, SimpleNamespace(render=Mock(return_value='prompt')), {})
          async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+@@ -141,7 +153,7 @@ def test_chat_default_temperature_is_openais(body, expected):
+         assert response.status_code == 200
+         params = engine.submit.await_args.args[1]
+         assert (params.temperature, params.greedy) == expected
+-        assert (params.top_p, params.top_k) == (0.95, 20)
++        assert (params.top_p, params.top_k) == (expected_top_p, 20)
+     asyncio.run(scenario())
+ 
+ 
 diff --git a/tests/unit/test_completion_reporting.py b/tests/unit/test_completion_reporting.py
 index 6977b52..46f389e 100644
 --- a/tests/unit/test_completion_reporting.py
