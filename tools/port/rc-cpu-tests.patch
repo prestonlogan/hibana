@@ -32,7 +32,7 @@ index dea99db..52da310 100644
  from contextlib import asynccontextmanager
 @@ -26,6 +25,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
  from jinja2 import TemplateError
- 
+
  from hibana import target as targets
 +from hibana.engine.config import current
  from hibana.cache.ledger import after_plan_bytes
@@ -49,30 +49,30 @@ index dea99db..52da310 100644
  from hibana.engine.grammar import Grammars
 @@ -61,14 +61,9 @@ def _memory_gib() -> dict:
              "rss": gib(rss)}
- 
- 
+
+
 -_LOG_FALSE = {"0", "false", "no", "off", ""}
  _LOG_QUIET = {"/health", "/ready", "/metrics"}  # the healthcheck and scrapers must not bury real traffic
- 
- 
+
+
 -def _log_requests_enabled() -> bool:
 -    return os.environ.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in _LOG_FALSE
 -
 -
  class RequestLogMiddleware:
      """One JSON line per HTTP request on stdout, emitted after the response (including SSE) has been sent.
- 
+
 @@ -76,9 +71,9 @@ class RequestLogMiddleware:
      method, path, status and wall time. HIBANA_LOG_REQUESTS=0 turns it off, HIBANA_LOG_IGNORE adds paths to skip.
      """
- 
+
 -    def __init__(self, app, ignore: str = ""):
 +    def __init__(self, app, ignore: str = "", enabled: bool | None = None):
          self.app = app
 -        self.enabled = _log_requests_enabled()
 +        self.enabled = current().log_requests if enabled is None else enabled
          self.quiet = _LOG_QUIET | {p.strip() for p in ignore.split(",") if p.strip()}
- 
+
      async def __call__(self, scope, receive, send):
 @@ -120,13 +115,13 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
      input, else None."""
@@ -80,7 +80,7 @@ index dea99db..52da310 100644
      markers = media.Markers(tok, vision) if vision is not None else None
 -    sampling_defaults = _configured_sampling_defaults()
 +    cfg = current()
- 
+
      def _sample(body: dict, max_default: int = 512, *, chat: bool = False):
          # Both chat APIs use the checkpoint defaults. Raw completion routes historically default to greedy.
          return _sampling_from(body, max_default=max_default,
@@ -88,12 +88,12 @@ index dea99db..52da310 100644
 -                              default_top_p=sampling_defaults.get("top_p", 0.95))
 +                              default_temperature=cfg.default_temperature if cfg.default_temperature is not None else (1.0 if chat else 0.0),
 +                              default_top_p=cfg.default_top_p if cfg.default_top_p is not None else 0.95)
- 
+
      @asynccontextmanager
      async def lifespan(app):
 @@ -138,7 +133,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
          await asyncio.to_thread(engine.thread.join, 6)
- 
+
      app = FastAPI(title="hibana", lifespan=lifespan)
 -    app.add_middleware(RequestLogMiddleware, ignore=os.environ.get("HIBANA_LOG_IGNORE", ""))
 +    app.add_middleware(RequestLogMiddleware, ignore=cfg.log_ignore, enabled=cfg.log_requests)
@@ -101,7 +101,7 @@ index dea99db..52da310 100644
      # Messages API requests this server declines or reduces, to see what harnesses send.
      messages_stats = {"server_tools_ignored": 0}
 @@ -865,9 +860,10 @@ def _tool_arguments_as_objects(messages: list[dict]) -> list[dict]:
- 
+
  def _think_marks(tok, ids: list[int]) -> tuple[int, ...]:
      """Char offsets into these ids' decoded text where each real </think> token starts."""
 +    close_id = current().think_close_id
@@ -111,7 +111,7 @@ index dea99db..52da310 100644
 +        if t == close_id:
              marks.append(len(tok.decode(ids[:i], skip_special_tokens=True)))
      return tuple(marks)
- 
+
 diff --git a/hibana/api/validation.py b/hibana/api/validation.py
 index d1d0407..45d39f6 100644
 --- a/hibana/api/validation.py
@@ -121,12 +121,12 @@ index d1d0407..45d39f6 100644
  import math
 -import os
  from hibana.engine.sampler import InvalidRequest, SamplingParams
- 
+
  # The relaxed rules requests get when they do not set their own (set once by serve()): greedy requests that set
 @@ -49,22 +48,6 @@ def parse_soft_gate(text: str | None) -> tuple[int, float]:
      return gate
- 
- 
+
+
 -def _configured_sampling_defaults() -> dict[str, float]:
 -    settings = {}
 -    for field in ("temperature", "top_p"):
@@ -152,7 +152,7 @@ index dc2b250..cd4ad63 100644
 +++ b/hibana/engine/accept_graphs.py
 @@ -33,7 +33,6 @@ the round takes the host path.
  from __future__ import annotations
- 
+
  from hibana.engine.think_guard import (
 -    _CLOSE_ID as _TG_CLOSE_ID,
      apply_think_guard as _apply_think_guard,
@@ -173,8 +173,8 @@ index ec8e4a0..f300131 100644
 +++ b/hibana/engine/config.py
 @@ -80,6 +80,21 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
      return default if value in (None, "") else value
- 
- 
+
+
 +def _sampling_default(env: Mapping[str, str], field: str) -> float | None:
 +    name = f"HIBANA_DEFAULT_{field.upper()}"
 +    raw = env.get(name)
@@ -196,7 +196,7 @@ index ec8e4a0..f300131 100644
 @@ -155,6 +170,69 @@ class EngineConfig:
      moe_budget: int = 0                       # HIBANA_MOE_BUDGET=[P:]B: distinct experts a decode or verify forward reads, min(B, P x requests); 0: off (moe.py route_budget)
      moe_budget_per_request: int = 0           # the P of HIBANA_MOE_BUDGET=P:B
- 
+
 +    # --- Recipe model, warmup and logging settings
 +    vision_max_pixels: int = 2048 * 2048  # HIBANA_VISION_MAX_PIXELS
 +    warmup_prefill_tokens: int = 4096  # HIBANA_WARMUP_PREFILL_TOKENS
@@ -328,7 +328,7 @@ index ec8e4a0..f300131 100644
 +            tg_code_periodic_reps=int(e.get("HIBANA_TG_CODE_PERIODIC_REPS", "12")),
 +            tg_code_periodic_p1_reps=int(e.get("HIBANA_TG_CODE_PERIODIC_P1_REPS", "64")),
          )
- 
+
      def replace(self, **changes) -> EngineConfig:
 diff --git a/hibana/engine/executor.py b/hibana/engine/executor.py
 index cab88a3..50c6c8d 100644
@@ -340,7 +340,7 @@ index cab88a3..50c6c8d 100644
          initialization (b12x module load, cuDNN handles, Triton compiles)."""
 +        from hibana.engine.config import current
          from hibana.engine.prompts import random_ids
- 
+
          text = (self.target.first_text_token, self.target.vocab_size)  # the ids random prompts draw from
 @@ -799,7 +800,7 @@ class Executor:
          self.prefill_batch([(b, 40), (c, 70)])
@@ -356,7 +356,7 @@ index 9814db5..fdc5a9c 100644
 --- a/hibana/engine/spec.py
 +++ b/hibana/engine/spec.py
 @@ -8,7 +8,6 @@ from __future__ import annotations
- 
+
  from hibana.engine import think_close
  from hibana.engine.think_guard import (
 -    _CLOSE_ID as _TG_CLOSE_ID,
@@ -365,7 +365,7 @@ index 9814db5..fdc5a9c 100644
  )
 @@ -20,6 +19,8 @@ from dataclasses import dataclass
  import torch
- 
+
  def _pinned_tolist(t: torch.Tensor) -> list:
 +    if not t.is_cuda:
 +        return t.tolist()
@@ -394,17 +394,17 @@ index 31fdf84..b5e4e9f 100644
 --- a/hibana/engine/think_close.py
 +++ b/hibana/engine/think_close.py
 @@ -13,7 +13,7 @@ from __future__ import annotations
- 
+
  import torch
- 
+
 -from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
 +from hibana.engine.config import current
- 
+
  # The turn-ending stop tokens (im_end, endoftext): never legal inside thinking.
  # Masking only the close id routes quote-intent into EOS, which the think
 @@ -71,13 +71,14 @@ def think_open(r, decode=None) -> bool:
- 
- 
+
+
  def _detect(r, decode) -> bool:
 +    cfg = current()
      prompt = getattr(r, "prompt_ids", None) or ()
@@ -425,8 +425,8 @@ index 31fdf84..b5e4e9f 100644
          return decode(list(out[:8])).startswith("<think>")
 -    return out[0] == OPEN_ID
 +    return out[0] == cfg.think_open_id
- 
- 
+
+
  def note(r, token: int) -> None:
      """Track thinking state from each emitted token (Request.push)."""
 -    if token == CLOSE_ID:
@@ -490,11 +490,11 @@ index 0cc78b1..50bdcc4 100644
 +++ b/hibana/engine/think_guard.py
 @@ -22,69 +22,12 @@ Adds on top of THINK_GUARD v3:
  from __future__ import annotations
- 
+
  import collections
 -import os
  import sys
- 
+
 -_ENABLED = os.environ.get("HIBANA_THINK_GUARD", "0") == "1"
 -_OPEN_ID = int(os.environ.get("HIBANA_THINK_OPEN_ID", "248068"))
 -_CLOSE_ID = int(os.environ.get("HIBANA_THINK_CLOSE_ID", "248069"))
@@ -559,13 +559,13 @@ index 0cc78b1..50bdcc4 100644
 +
 +_BOUNDARY_IDS = frozenset((198, 271, 13))
 +_NL2_ID = 271
- 
- 
+
+
  class _PhaseWindow:
 @@ -138,16 +81,17 @@ class _PhaseWindow:
          if mode == "code":
              return self._push_and_check_code(tokens)
- 
+
 +        cfg = current()
          is_think = mode == "think"
          # Distinct URLs can repeat a long stem. Count a longer visible pattern
@@ -585,7 +585,7 @@ index 0cc78b1..50bdcc4 100644
 +        short_k = cfg.tg_short_think_k if is_think else cfg.tg_short_vis_k
 +        short_hard_k = (cfg.tg_short_hard_k + 4) if is_think else cfg.tg_short_hard_k
          triggered: str | None = None
- 
+
          for tok in tokens:
 @@ -162,7 +106,7 @@ class _PhaseWindow:
                  if dq is None:
@@ -599,7 +599,7 @@ index 0cc78b1..50bdcc4 100644
 @@ -174,8 +118,8 @@ class _PhaseWindow:
                          elif cnt >= long_k and self._novelty_ratio() < long_nov_max:
                              triggered = f"long_lownov_n{long_n}_k{cnt}"
- 
+
 -            if blen >= _SHORT_N:
 -                gram = tuple(self.buf[-_SHORT_N:])
 +            if blen >= cfg.tg_short_n:
@@ -637,7 +637,7 @@ index 0cc78b1..50bdcc4 100644
              self.short_occ = {k: v for k, v in self.short_occ.items() if v and v[-1] >= scut}
 @@ -207,35 +151,36 @@ class _PhaseWindow:
          return triggered
- 
+
      def _push_and_check_code(self, tokens: list[int]) -> str | None:
 +        cfg = current()
          triggered: str | None = None
@@ -665,7 +665,7 @@ index 0cc78b1..50bdcc4 100644
 -                        triggered = f"code_long_n{_CODE_LONG_N}_k{cnt}"
 +                    if cnt >= cfg.tg_code_long_k and triggered is None and self._novelty_ratio(256) < cfg.tg_code_novelty_max:
 +                        triggered = f"code_long_n{cfg.tg_code_long_n}_k{cnt}"
- 
+
 -        if len(self.buf) > _CODE_LONG_WIN + 512:
 -            self.buf = self.buf[-_CODE_LONG_WIN:]
 -            ccut = self.pos - _CODE_LONG_WIN
@@ -673,7 +673,7 @@ index 0cc78b1..50bdcc4 100644
 +            self.buf = self.buf[-cfg.tg_code_long_win:]
 +            ccut = self.pos - cfg.tg_code_long_win
              self.code_occ = {k: v for k, v in self.code_occ.items() if v and v[-1] >= ccut}
- 
+
          if triggered is None and self.pos >= 128:
              p = self._tail_periodic(
 -                min_reps=_CODE_PERIODIC_REPS,
@@ -684,8 +684,8 @@ index 0cc78b1..50bdcc4 100644
              )
              if p:
 @@ -269,26 +214,28 @@ class _GuardState:
- 
- 
+
+
  def _detect_starts_in_think(r, emitted: list[int]) -> bool:
 +    cfg = current()
      prompt_ids = getattr(r, "prompt_ids", None) or ()
@@ -708,17 +708,17 @@ index 0cc78b1..50bdcc4 100644
 +    if cfg.think_open_id in out_head or cfg.think_open_id in emitted:
          return True
      return False
- 
- 
+
+
  def _log(r, msg: str) -> None:
 -    if _LOG:
 +    cfg = current()
 +    if cfg.think_guard_log:
          rid = getattr(r, "request_id", "?")
          print(f"think_guard: req={rid} {msg}", file=sys.stderr, flush=True)
- 
+
 @@ -301,7 +248,8 @@ def _latch_exact(r) -> None:
- 
+
  def think_close_bias(r) -> float:
      """Return the progressive </think> logit bias for request r (0.0 when inactive or below start threshold)."""
 -    if _SOFT_BIAS_MAX <= 0.0:
@@ -737,7 +737,7 @@ index 0cc78b1..50bdcc4 100644
          if not _detect_starts_in_think(r, []):
              return 0.0
 @@ -322,13 +270,13 @@ def think_close_bias(r) -> float:
- 
+
      max_tok = getattr(params, "max_new_tokens", 0) or 0
      if max_tok >= 256:
 -        t_start = min(_SOFT_START_ABS, int(_SOFT_START_FRAC * max_tok))
@@ -767,16 +767,16 @@ index 0cc78b1..50bdcc4 100644
      frac2 = min(1.0, (think_toks - t_mid) / float(t_firm - t_mid))
 -    return _SOFT_BIAS_MAX + frac2 * (firm - _SOFT_BIAS_MAX)
 +    return cfg.think_soft_bias + frac2 * (firm - cfg.think_soft_bias)
- 
- 
+
+
  def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None, str]:
 +    cfg = current()
      seg: list[int] = []
- 
+
      def _cur_ctx() -> tuple[str, str]:
 @@ -352,7 +301,7 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
          return "prose", "prose"
- 
+
      for tok in tokens:
 -        if tok in _FENCE_IDS:
 +        if tok in cfg.code_fence_ids:
@@ -784,8 +784,8 @@ index 0cc78b1..50bdcc4 100644
                  mode, ctx = _cur_ctx()
                  rep = st.win.push_and_check(seg, mode=mode)
 @@ -375,24 +324,26 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
- 
- 
+
+
  def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
 +    cfg = current()
      for tok in tokens:
@@ -805,15 +805,15 @@ index 0cc78b1..50bdcc4 100644
                  st.phase = "visible"
          else:
              st.vis_tokens += 1
- 
- 
+
+
  def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
 -    enabled = _ENABLED if enabled_override is None else enabled_override
 +    cfg = current()
 +    enabled = cfg.think_guard if enabled_override is None else enabled_override
      if not enabled or not emitted:
          return emitted
- 
+
 @@ -402,13 +353,13 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
          r._tg_v2 = st
          # Prefill can emit the first token before the speculative guard runs.
@@ -821,19 +821,19 @@ index 0cc78b1..50bdcc4 100644
 -        if _TOOL_OPEN_ID in initial:
 +        if cfg.tool_open_id in initial:
              _track_tool_round(st, initial)
- 
+
      if st.stopped:
          return emitted
- 
+
 -    if st.in_tool_call or _TOOL_OPEN_ID in emitted:
 +    if st.in_tool_call or cfg.tool_open_id in emitted:
          _track_tool_round(st, emitted)
          return emitted
- 
+
 @@ -418,8 +369,8 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
      ignore_eos = bool(getattr(params, "ignore_eos", False)) if params is not None else False
      out_len = len(getattr(r, "output_ids", ())) + len(emitted)
- 
+
 -    if st.phase == "think" and _CLOSE_ID in emitted:
 -        idx = emitted.index(_CLOSE_ID)
 +    if st.phase == "think" and cfg.think_close_id in emitted:
@@ -853,7 +853,7 @@ index 0cc78b1..50bdcc4 100644
 @@ -452,16 +403,16 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
              _log(r, f"type=premature_eos rescued premature EOS inside <think> at out_len={out_len}")
              return out
- 
+
 -        # 2. Thinking budget cap (last line of defense, waits up to _BUDGET_GRACE tokens for newline/sentence end)
 +        # 2. Thinking budget cap (last line of defense, waits up to cfg.think_budget_grace tokens for newline/sentence end)
          budget_hit = False
@@ -871,7 +871,7 @@ index 0cc78b1..50bdcc4 100644
 +        elif st.think_tokens >= cfg.think_max_tokens:
 +            if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= cfg.think_max_tokens + cfg.think_budget_grace):
                  budget_hit = True
- 
+
          # 3. Multi-scale repetition check inside <think>
 @@ -470,7 +421,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
          if budget_hit or rep_reason is not None:
@@ -896,17 +896,17 @@ index 8941763..1718306 100644
 --- a/hibana/kernels/flashnext_fused.py
 +++ b/hibana/kernels/flashnext_fused.py
 @@ -10,11 +10,12 @@ capture-safe (static shapes, no host syncs).
- 
+
  from __future__ import annotations
- 
+
 -import os
  import torch
  import triton
  import triton.language as tl
- 
+
 +from hibana.engine.config import current
 +
- 
+
  @triton.jit
  def _sigmoid(x):
 @@ -523,9 +524,8 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
@@ -926,12 +926,12 @@ index e621d46..7442911 100644
 --- a/hibana/model/flashnext/attention.py
 +++ b/hibana/model/flashnext/attention.py
 @@ -6,7 +6,6 @@ row attends over the pages its indexer selected (`kernels/qsa/attention.py`)."""
- 
+
  from __future__ import annotations
- 
+
 -import os
  import torch
- 
+
  _QKV_STREAM = None
 @@ -21,6 +20,7 @@ def _get_qkv_stream(device: torch.device) -> torch.cuda.Stream:
  from hibana.engine.config import current
@@ -942,9 +942,9 @@ index e621d46..7442911 100644
  from hibana.model.flashnext.linear import TrunkLinear
  from hibana.model.norm import GemmaRMSNorm
 @@ -28,9 +28,6 @@ from hibana.weights.sharding import REPLICATED, ROW_PARALLEL, ColumnParallel
- 
- 
- 
+
+
+
 -QSA_GUIDE = {}
 -
 -
@@ -974,8 +974,8 @@ index 94e0f87..ee35bde 100644
 +++ b/hibana/model/flashnext/extras.py
 @@ -25,6 +25,10 @@ import numpy as np
  import torch
- 
- 
+
+
 +# Verify-time page selections by (rows, steps), shared with the MTP proposer.
 +QSA_GUIDE = {}
 +
@@ -988,31 +988,31 @@ index 762dead..a2d1712 100644
 --- a/hibana/model/flashnext/gdn.py
 +++ b/hibana/model/flashnext/gdn.py
 @@ -4,7 +4,6 @@ and a sigmoid output gate (`output_gate_type`)."""
- 
+
  from __future__ import annotations
- 
+
 -import os
  import torch
- 
+
  _GDN_Z_STREAM = None
 @@ -16,6 +15,7 @@ def _get_gdn_z_stream(device: torch.device) -> torch.cuda.Stream:
          _GDN_Z_STREAM = torch.cuda.Stream(device=device)
      return _GDN_Z_STREAM
- 
+
 +from hibana.engine.config import current
  from hibana.kernels.fla.layernorm_gated import rms_norm_gated
  from hibana.model.flashnext.linear import TrunkLinear
  from hibana.model.gdn import GatedDeltaNet
 @@ -26,6 +26,7 @@ class FlashNextGdn(GatedDeltaNet):
      cuda_verify = False  # the vendored Triton verify recurrence and replay
- 
+
      def __init__(self, w, prefix: str, layer_id: int, device: torch.device, target, precision: str):  # noqa: D107
 +        self.conv_overlap = current().gdn_conv_overlap
          self.layer_id = layer_id
          self.device = device
          self.eps = target.rms_norm_eps
 @@ -77,7 +78,7 @@ class FlashNextGdn(GatedDeltaNet):
- 
+
      def verify(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
          rows = x.reshape(-1, x.shape[-1]).shape[0]
 -        if not (x.is_cuda and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows) and os.environ.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0"):
@@ -1027,10 +1027,10 @@ index 1e1748c..15b2c4c 100644
 @@ -19,6 +19,8 @@ from typing import NamedTuple
  import torch
  import torch.nn.functional as F
- 
+
 +from hibana.engine.config import current
 +
- 
+
  class WideNorm(NamedTuple):
      """A site's normalized streams as `hyper_prefill.combine_norm` leaves them: E4M3 with row scales, 1/rms per stream
 @@ -44,6 +46,7 @@ class HyperConnection:
@@ -1077,12 +1077,12 @@ index e24b551..6656cb9 100644
 --- a/hibana/model/flashnext/moe.py
 +++ b/hibana/model/flashnext/moe.py
 @@ -13,7 +13,6 @@ Two expert formats, never both resident:
- 
+
  from __future__ import annotations
- 
+
 -import os
  import torch
- 
+
  _SHARED_STREAM = None
 @@ -93,6 +92,7 @@ class MoeLayer:
                                                ColumnParallel((shared_inter, shared_inter)))
@@ -1106,15 +1106,15 @@ index a8bf93d..1f26afc 100644
 --- a/hibana/model/flashnext/mtp.py
 +++ b/hibana/model/flashnext/mtp.py
 @@ -16,12 +16,12 @@ VRAM and ~29 MB/draft step with zero target distribution change.
- 
+
  from __future__ import annotations
- 
+
 -import os
  from pathlib import Path
- 
+
  import torch
  import torch.nn.functional as F
- 
+
 +from hibana.engine.config import current
  from hibana.model.flashnext.hyper import HyperConnection
  from hibana.model.flashnext.linear import TrunkLinear
@@ -1140,7 +1140,7 @@ index a8bf93d..1f26afc 100644
 @@ -150,9 +150,9 @@ class FlashNextMtpHead(MtpLayer):
          from safetensors import safe_open
          from hibana.kernels import w3, w3_moe
- 
+
 -        results_root = Path(os.environ.get("HIBANA_RESULTS", "/data"))
 +        results_root = Path(current().results_dir)
          cache_dir = results_root / "w3-checkpoints"
@@ -1163,7 +1163,7 @@ index fa2c9cb..9b793e2 100644
  from transformers import Qwen2VLImageProcessorPil
  from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import smart_resize
  from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionConfig, Qwen3_5VisionModel
- 
+
 +from hibana.engine.config import current
 +
  PATCH=16
@@ -1175,7 +1175,7 @@ index fa2c9cb..9b793e2 100644
  IMAGE_START=248053
 @@ -28,7 +28,7 @@ class QwenVision:
      uses_mrope = True
- 
+
      def __init__(self, weights, snap, device):
 -        self.max_pixels = int(os.environ.get('HIBANA_VISION_MAX_PIXELS', DEFAULT_MAX_PIXELS))
 +        self.max_pixels = current().vision_max_pixels
@@ -1188,14 +1188,14 @@ index 955de83..c2e2d3f 100644
 +++ b/hibana/proposers/mtp.py
 @@ -8,9 +8,9 @@ import torch
  from hibana.target import DEFAULT_TARGET
- 
+
  from hibana.engine.config import current
 -from hibana.model.flashnext.attention import QSA_GUIDE
  from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerContext, ProposerRequirements
  from hibana.engine.rejection import DraftColumns, Proposal
 +from hibana.model.flashnext.extras import QSA_GUIDE
- 
- 
+
+
  @dataclass
 diff --git a/tests/unit/test_chat_controls.py b/tests/unit/test_chat_controls.py
 index 4e75274..851ffa0 100644
@@ -1221,8 +1221,8 @@ index 4e75274..851ffa0 100644
          app = create_app(engine, tok, template, {'context_length': 4096})
 @@ -123,6 +123,14 @@ def test_forced_tool_choice_and_json_format_cannot_combine_and_bad_schemas_are_r
      engine.submit.assert_not_awaited()
- 
- 
+
+
 +def test_chat_uses_installed_sampling_defaults():
 +    from hibana.engine.config import EngineConfig, using
 +
@@ -1257,8 +1257,8 @@ index 4e75274..851ffa0 100644
 -        assert (params.top_p, params.top_k) == (0.95, 20)
 +        assert (params.top_p, params.top_k) == (expected_top_p, 20)
      asyncio.run(scenario())
- 
- 
+
+
 diff --git a/tests/unit/test_completion_reporting.py b/tests/unit/test_completion_reporting.py
 index 6977b52..46f389e 100644
 --- a/tests/unit/test_completion_reporting.py
@@ -1296,8 +1296,8 @@ index debabff..ca4514c 100644
 +++ b/tests/unit/test_engine_config.py
 @@ -31,6 +31,19 @@ def test_environment_names_are_unchanged():
      assert EngineConfig.from_env({"HIBANA_HF_CACHE": "/a", "HF_HOME": "/b"}).hf_cache == "/a"
- 
- 
+
+
 +def test_recipe_settings_keep_blank_defaults_and_visible_window_fallbacks():
 +    defaults = EngineConfig.from_env({})
 +    assert (defaults.vision_max_pixels, defaults.warmup_prefill_tokens) == (4194304, 4096)
@@ -1321,11 +1321,11 @@ index 0afcd90..9bcf7df 100644
 @@ -4,16 +4,19 @@ from types import SimpleNamespace
  import pytest
  import torch
- 
+
 +from hibana.engine.config import current, using
  from hibana.engine.executor import Executor
- 
- 
+
+
  class WarmupExecutor:
      def __init__(self, max_batch, speculative):
          self.max_batch = max_batch
@@ -1337,24 +1337,24 @@ index 0afcd90..9bcf7df 100644
 +        self.long_prefills = []
          self.reset_count = self.flush_count = 0
          self.spec = SimpleNamespace(reset_stats=self.reset_stats, steps=16) if speculative else None  # the 27B's 15 drafts
- 
+
 @@ -26,6 +29,8 @@ class WarmupExecutor:
      def prefill(self, req, max_tokens=None):
          assert id(req) in self.live
          self.prefilled.add(id(req))
 +        if max_tokens is not None and max_tokens >= 2048:
 +            self.long_prefills.append((len(req.ids), max_tokens))
- 
+
      def prefill_batch(self, chunks):
          for req, _ in chunks:
 @@ -55,12 +60,14 @@ def test_warmup_respects_decode_capacity_and_releases_all_requests(monkeypatch,
      monkeypatch.setattr(torch.cuda, "synchronize", lambda: synchronized.append(True))
      ex = WarmupExecutor(max_batch, speculative)
- 
+
 -    Executor.warmup(ex)
 +    with using(current().replace(warmup_prefill_tokens=4096)):
 +        Executor.warmup(ex)
- 
+
      assert not ex.live
      assert {id(req) for req in ex.admitted} == {id(req) for req in ex.released}
      assert len(ex.admitted) == len(ex.released)
@@ -1381,17 +1381,17 @@ index 69d70bf..599212a 100644
 --- a/tests/unit/test_messages_api.py
 +++ b/tests/unit/test_messages_api.py
 @@ -11,6 +11,7 @@ import pytest
- 
+
  from hibana.api import messages as messages_api
  from hibana.api.server import create_app
 +from hibana.engine.config import EngineConfig
  from hibana.engine.loop import EngineUnavailable
  from hibana.engine.scheduler import QueueFull
- 
+
 @@ -19,18 +20,24 @@ TOOLS = [{'name': 'get_weather', 'description': 'Weather for a city',
  CALL = '<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>'
- 
- 
+
+
 -# One ID per character, except that tags are single tokens as in the real vocabulary.
 -TAGS = ['<tool_call>', '</tool_call>', '<think>', '</think>']
 -TAG_SPLIT = re.compile('(' + '|'.join(map(re.escape, TAGS)) + ')')
@@ -1399,8 +1399,8 @@ index 69d70bf..599212a 100644
 +TAGS = {0x110000: '<tool_call>', 0x110001: '</tool_call>', 0x110002: '<think>', EngineConfig().think_close_id: '</think>'}
 +TAG_IDS = {tag: token_id for token_id, tag in TAGS.items()}
 +TAG_SPLIT = re.compile('(' + '|'.join(map(re.escape, TAG_IDS)) + ')')
- 
- 
+
+
  def encode(text):
 -    return [0x110000 + TAGS.index(piece) if piece in TAGS else ord(c)
 -            for piece in TAG_SPLIT.split(text) for c in ([piece] if piece in TAGS else piece)]
@@ -1411,13 +1411,13 @@ index 69d70bf..599212a 100644
 +        else:
 +            ids.extend(map(ord, piece))
 +    return ids
- 
- 
+
+
  def decode(ids, **kwargs):
 -    return ''.join(TAGS[i - 0x110000] if i >= 0x110000 else chr(i) for i in ids)
 +    return ''.join(TAGS[i] if i in TAGS else chr(i) for i in ids)
- 
- 
+
+
  def render(messages, enable_thinking=False, tools=None, **kwargs):
 @@ -44,7 +51,7 @@ def fake_engine(output='', reason='stop', chunk=3, prefix_len=0):
      for i, part in enumerate(parts):
@@ -1427,7 +1427,7 @@ index 69d70bf..599212a 100644
 +    ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=prefix_len, finish_reason=reason))
      return SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock(), stats=lambda: {},
                             sched=SimpleNamespace(ex=SimpleNamespace(spec=None)))
- 
+
 @@ -429,7 +436,7 @@ def test_count_tokens_matches_the_rendered_prompt():
  def test_client_disconnect_cancels_the_request(stream):
      async def scenario():
@@ -1443,8 +1443,8 @@ index 22304b4..8fa7224 100644
 +++ b/tests/unit/test_parsers.py
 @@ -4,11 +4,14 @@ from hibana.api.parsers.reasoning import ReasoningParser
  from hibana.api.parsers.tools import parse_tool_calls
- 
- 
+
+
 -def test_reasoning_split_streaming_with_split_tag():
 +def test_reasoning_split_streaming_with_quoted_and_real_close_tags():
      p = ReasoningParser(in_reasoning=True)
@@ -1457,22 +1457,22 @@ index 22304b4..8fa7224 100644
 +    assert p.feed("\n</think>\n\nThe answer", (1,)) == ("\n", "\n\nThe answer")
 +    assert p.feed(" is 4") == ("", " is 4")
 +    assert p.reasoning == "I can quote </think> in reasoning.\n" and p.content == "\n\nThe answer is 4"
- 
- 
+
+
  def test_reasoning_disabled_is_plain_content():
 @@ -19,7 +22,7 @@ def test_reasoning_disabled_is_plain_content():
- 
+
  def test_reasoning_explicit_start_tag():
      p = ReasoningParser(in_reasoning=False)
 -    p.feed("<think>hmm</think>ok")
 +    p.feed("<think>hmm</think>ok", (len("<think>hmm"),))
      assert p.reasoning == "hmm" and p.content == "ok"
- 
- 
+
+
 @@ -41,8 +44,19 @@ def test_no_tool_call_passthrough():
  CALL = "<tool_call>\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
- 
- 
+
+
 -def feed_all(p, text, size):
 -    out = [p.feed(text[i:i + size]) for i in range(0, len(text), size)] + [p.finish()]
 +def feed_all(p, text, size, close=None):
@@ -1489,8 +1489,8 @@ index 22304b4..8fa7224 100644
 +            out.append(p.feed(text[start:end]))
 +    out.append(p.finish())
      return "".join(r for r, _ in out), "".join(c for _, c in out)
- 
- 
+
+
 @@ -57,8 +71,8 @@ def test_tool_call_in_unclosed_reasoning_is_content(size):
  @pytest.mark.parametrize("size", [1, 3, 1000])
  def test_tool_call_drafted_in_closed_reasoning_stays_reasoning(size):
@@ -1499,8 +1499,8 @@ index 22304b4..8fa7224 100644
 -    assert feed_all(p, text, size) == ("Maybe " + CALL + " no.", "\n\nDone.")
 +    draft = "Maybe " + CALL + " no."
 +    assert feed_all(p, draft + "</think>\n\nDone.", size, close=len(draft)) == (draft, "\n\nDone.")
- 
- 
+
+
  @pytest.mark.parametrize("tools,text", [
 diff --git a/tests/unit/test_w3_pack.py b/tests/unit/test_w3_pack.py
 index 158fbc0..539fe33 100644
