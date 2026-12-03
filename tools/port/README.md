@@ -76,3 +76,70 @@ A single GPU process then exercises the nine native/fallback routes on matched f
 | RTX final baseline boot and two prose timing runs | 5 to 15 |
 
 Dry runs print the commands and decision points. Add `--dry-run` and use a separate output directory for each script. A dry run does not start containers, download models, execute GPU commands, or stop the host.
+
+## GB10 recipe RC fixes
+
+Use a reserved GB10, a populated checkpoint cache, and an unused loopback port. The kit starts and stops its own containers. It leaves the gateway and other workloads under the caller's control. The paired tool benchmark needs tool-eval-bench at commit `a53ff61def131b2a41693e8ce3645b3bd173c65d`, the dev build used in the diagnosis. The benchmark uses simulated tools and a placeholder API key for the local server.
+
+From the Hibana checkout, use the same pinned recipe and cache variables as above. Set `OUT` to a fresh results root.
+
+```sh
+KIT="$PWD/tools/port"
+git fetch origin base/recipe-v1.5-rc fix/rc-cpu-tests fix/visible-copy-guard \
+  fix/thinking-restatement-guard fix/explicit-thinking-budget fix/moe-pair-rounding
+uv tool install 'git+https://github.com/SeraphimSerapis/tool-eval-bench@a53ff61def131b2a41693e8ce3645b3bd173c65d'
+docker build --platform linux/arm64 -t hibana:v15-rc -f "$RECIPE/Dockerfile" "$RECIPE"
+
+for variant in cpu visible restatement budget moe; do
+  build_context="$OUT/v15-images/$variant"
+  mkdir -p "$build_context"
+  case "$variant" in
+    cpu) cp "$KIT/rc-cpu-tests.patch" "$build_context/change.patch" ;;
+    visible) branch=fix/visible-copy-guard ;;
+    restatement) branch=fix/thinking-restatement-guard ;;
+    budget) branch=fix/explicit-thinking-budget ;;
+    moe) branch=fix/moe-pair-rounding ;;
+  esac
+  if [ "$variant" = cpu ]; then
+    base_image=hibana:v15-rc
+  else
+    base_image=hibana:v15-cpu
+    git diff --binary origin/fix/rc-cpu-tests "origin/$branch" > "$build_context/change.patch"
+  fi
+  test -s "$build_context/change.patch" || exit 1
+  cat > "$build_context/Dockerfile" <<'DOCKER'
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+COPY change.patch /tmp/hibana-change.patch
+RUN git apply --check /tmp/hibana-change.patch && git apply /tmp/hibana-change.patch
+DOCKER
+  docker build --platform linux/arm64 --build-arg BASE_IMAGE="$base_image" \
+    -t "hibana:v15-$variant" "$build_context" || exit 1
+done
+```
+
+Use the completed images for the timed run. Add `--dry-run` with a fresh output directory to print the run order and commands without building images, starting containers, or making API calls.
+
+```sh
+"$KIT/v15_fixes_gb10.sh" --recipe "$RECIPE" --hf-cache "$HF_CACHE" --data-dir "$DATA_DIR" \
+  --port 18889 --out "$OUT/v15-fixes" \
+  --rc-image hibana:v15-rc --cpu-image hibana:v15-cpu --visible-image hibana:v15-visible \
+  --restatement-image hibana:v15-restatement --budget-image hibana:v15-budget --moe-image hibana:v15-moe
+```
+
+| Run order | What the arm records | Estimated GPU minutes |
+|---|---|---:|
+| Prepare images and verify the tool harness | No model or GPU execution | 0 |
+| RC | Fixed prompts, the shared-prefix URL list, a repeated-line control, the 60-step chain, both explicit budget requests, and the full tool suite | 25 to 60 |
+| RC with CPU fixes | Fixed prompts and startup settings | 5 to 20 |
+| Visible copy | Fixed prompts, shared-prefix list copies, and a real-loop finish-reason control | 5 to 20 |
+| Thinking restatement | Fixed prompts and three modular chains | 10 to 25 |
+| Explicit thinking budget | Fixed prompts and three requests per API | 10 to 25 |
+| MoE fix at 256 rows | Fixed prompts and the default threshold receipt | 5 to 20 |
+| MoE fix at 1024 rows | Fixed prompts, the threshold receipt, and the full tool suite | 20 to 45 |
+
+Estimates depend on the model and compiler caches. Every arm uses the same five repeats of the greedy prose, code, 30K-token and tool fixtures. The kit compares the outputs and the median engine decode rates for each prompt. A slowdown above 5% fails by default. Set `--max-decode-drop` to change the fraction. The 1024-row MoE arm records any greedy difference for review because the setting changes pair precision.
+
+The copy and arithmetic prompts are equivalent to the public diagnosis inputs. The reasoning check looks specifically for the early long low-novelty close. The budget check allows one token of tolerance for retokenized text and requires visible output. Both MoE tool comparisons run the full 104-case suite with hard mode, thinking off and seed 42. A comparison fails when it cannot reproduce the RC symptom or when the candidate misses the expected check. The score, warning cases and full replies are saved for review.
+
+`RESULTS.md` and `summary.json` show the pass or fail results. Each arm has its own folder with startup and request logs, emitted outputs, and the tool suite results when applicable. A failed arm leaves its captured files in place and the remaining arms still run.

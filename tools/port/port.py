@@ -201,7 +201,7 @@ def wait_ready(kit, container):
 
 
 @contextmanager
-def server(kit, image, label, volumes, *, gate="", backend="", arch=""):
+def server(kit, image, label, volumes, *, gate="", backend="", arch="", extra_env=None):
     args = kit.args
     capture = kit.out / label
     if not kit.dry:
@@ -217,6 +217,8 @@ def server(kit, image, label, volumes, *, gate="", backend="", arch=""):
         environment += ["-e", f"HIBANA_QSA_PREFILL_BACKEND={backend}"]
     if arch:
         environment += ["-e", f"HIBANA_CUDA_ARCH={arch}"]
+    for name, value in (extra_env or {}).items():
+        environment += ["-e", f"{name}={value}"]
     command = [
         "docker", "run", "-d", "--init", "--gpus", "all", "--network", "host", "--ipc", "host",
         "--ulimit", "memlock=-1", "--ulimit", "stack=67108864", *volumes, *environment,
