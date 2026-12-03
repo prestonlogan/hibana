@@ -39,6 +39,7 @@ class Image:
     start: int  # the prompt position of its first placeholder
     ids: tuple[int, ...]  # its placeholder ids (`placeholder_ids`)
     data: bytes  # the encoded image, kept for a prefill that is retracted and redone
+    grid: tuple[int, int, int] | None = None  # model-specific patch grid, if positions need it
     pixels: Future | None = None  # the encoder's input, being made on the worker thread
     embeds: torch.Tensor | None = None  # [len(ids), hidden], from its encode until its span is prefilled
     encoded: torch.cuda.Event | None = None  # recorded on the side stream after the encode, until a prefill waits on it

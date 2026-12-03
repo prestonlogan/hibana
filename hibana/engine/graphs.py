@@ -57,9 +57,13 @@ class DecodeGraphs:
 
     def _make_static(self, b: int) -> dict:
         d = self.device
+        pos3 = torch.zeros(3, b, dtype=torch.int64, device=d)  # physical positions, rope positions, compress positions (rope_rows)
         return {
             "tokens": torch.zeros(b, dtype=torch.int64, device=d),
-            "positions": torch.zeros(b, dtype=torch.int64, device=d),
+            "pos3": pos3,
+            "positions": pos3[0],
+            "rope": pos3[1],
+            "compress": pos3[2],
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "out_pages": torch.zeros(b, dtype=torch.int32, device=d),
             "indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
@@ -86,6 +90,8 @@ class DecodeGraphs:
             kv_pool=self.ex.kv_pool,
             state_pool=self.ex.state_pool,
             positions=st["positions"],
+            rope_positions=st["rope"],
+            rope_compress=st["compress"],
             slots=st["slots"],
             out_pages=st["out_pages"],
             decode_wrapper=self._wrappers[b],
@@ -131,9 +137,11 @@ class DecodeGraphs:
         return graph_set.pick(self.sizes, b)
 
     def run(self, tokens: list[int], positions: list[int], slots: list[int], out_pages: torch.Tensor, pages: list[torch.Tensor], *, return_features=False,
-            side=None, variant: str = "dense"):
+            side=None, variant: str = "dense", rope: list[int] | None = None, compress: list[int] | None = None):
         """Returns logits [b, V] for the b real rows; `side` is (requests, seqs) for the model's side inputs,
-        `variant` the graph to replay ("selecting": some row past Flash-Next's indexer budget)."""
+        `variant` the graph to replay ("selecting": some row past Flash-Next's indexer budget). `rope` and `compress`:
+        each row's rotary position and group-key position (model/flashnext/vision_positions.rope_rows); None: the
+        physical positions (text)."""
         b = len(tokens)
         size = self.pick(b)
         st = self._static[size]
@@ -141,7 +149,9 @@ class DecodeGraphs:
         if st["side"] is not None:
             self.ex.extras.fill(st["side"], side[0], None, side[1], b)
         st["tokens"].copy_(torch.tensor(tokens + [0] * pad, dtype=torch.int64))
-        st["positions"].copy_(torch.tensor(positions + [0] * pad, dtype=torch.int64))
+        rope = positions if rope is None else rope
+        compress = positions if compress is None else compress
+        st["pos3"].copy_(torch.tensor([p + [0] * pad for p in (positions, rope, compress)], dtype=torch.int64))
         st["slots"].copy_(torch.tensor(slots + [0] * pad, dtype=torch.int32))
         st["out_pages"][:b].copy_(out_pages)
         if pad:

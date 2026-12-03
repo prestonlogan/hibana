@@ -13,7 +13,9 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import datetime
 import json
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -33,8 +35,9 @@ from hibana.api.chat_template import ChatTemplate
 from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
-from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
+from hibana.api.validation import _configured_sampling_defaults, _output_spec, _sampling_from, _stops, _template_kwargs
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
+from hibana.engine import think_close
 from hibana.engine.grammar import Grammars
 from hibana.engine.sampler import InvalidRequest
 from hibana.engine.scheduler import QueueFull, Scheduler
@@ -58,12 +61,73 @@ def _memory_gib() -> dict:
             "rss": gib(rss)}
 
 
+_LOG_FALSE = {"0", "false", "no", "off", ""}
+_LOG_QUIET = {"/health", "/ready", "/metrics"}  # the healthcheck and scrapers must not bury real traffic
+
+
+def _log_requests_enabled() -> bool:
+    return os.environ.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in _LOG_FALSE
+
+
+class RequestLogMiddleware:
+    """One JSON line per HTTP request on stdout, emitted after the response (including SSE) has been sent.
+
+    The engine handlers add token counters and timings to `scope["state"]["log"]`; this middleware adds the HTTP
+    method, path, status and wall time. HIBANA_LOG_REQUESTS=0 turns it off, HIBANA_LOG_IGNORE adds paths to skip.
+    """
+
+    def __init__(self, app, ignore: str = ""):
+        self.app = app
+        self.enabled = _log_requests_enabled()
+        self.quiet = _LOG_QUIET | {p.strip() for p in ignore.split(",") if p.strip()}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not self.enabled or scope.get("path") in self.quiet:
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+        rid = uuid.uuid4().hex[:12]
+        state["log"] = {}
+        started = time.perf_counter()
+        status, error = 500, None
+
+        async def send_wrapper(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:  # a 500 still gets a line, with the exception in it
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            line = {
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                "rid": rid, "method": scope.get("method"), "path": scope.get("path"), "status": status,
+                "ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+            if error:
+                line["error"] = error
+            line.update(state.get("log") or {})
+            print(json.dumps(line, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
 def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, describe: dict, grammars: Grammars | None = None,
                vision=None) -> FastAPI:
     """`vision`: the target's vision encoder (`model.vision`, engine/contracts.VisionEncoder) when it serves image
     input, else None."""
     MODEL_ID = describe.get("model_path", targets.DEFAULT_TARGET.model_id)  # the served checkpoint id, reported as the model name
     markers = media.Markers(tok, vision) if vision is not None else None
+    sampling_defaults = _configured_sampling_defaults()
+
+    def _sample(body: dict, max_default: int = 512, *, chat: bool = False):
+        # Both chat APIs use the checkpoint defaults. Raw completion routes historically default to greedy.
+        return _sampling_from(body, max_default=max_default,
+                              default_temperature=sampling_defaults.get("temperature", 1.0 if chat else 0.0),
+                              default_top_p=sampling_defaults.get("top_p", 0.95))
+
     @asynccontextmanager
     async def lifespan(app):
         yield
@@ -74,6 +138,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         await asyncio.to_thread(engine.thread.join, 6)
 
     app = FastAPI(title="hibana", lifespan=lifespan)
+    app.add_middleware(RequestLogMiddleware, ignore=os.environ.get("HIBANA_LOG_IGNORE", ""))
     started = time.time()
     # Messages API requests this server declines or reduces, to see what harnesses send.
     messages_stats = {"server_tools_ignored": 0}
@@ -117,11 +182,45 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     async def engine_unavailable(http, exc):
         return JSONResponse({"error": {"message": "engine unavailable", "type": "server_error"}}, status_code=503)
 
-    async def _stream(events, ticket):
+    def _request_stats(http: HttpRequest | None, ticket: Ticket, reason: str) -> None:
+        """Add generation counters to this request's log line (emitted by RequestLogMiddleware)."""
+        if http is None or ticket.req is None:
+            return
+        stats = getattr(http.state, "log", None)
+        if stats is None:  # HIBANA_LOG_REQUESTS=0
+            return
+        try:
+            req = ticket.req
+            stats.update({
+                "prompt_tokens": len(req.prompt_ids),
+                "completion_tokens": len(req.output_ids),
+                "cached_tokens": req.prefix_len,
+                "finish_reason": reason or req.finish_reason or None,
+            })
+            if req.media:
+                stats["images"] = len(req.media)
+            if req.t_first_token:
+                stats["ttft_ms"] = round(req.ttft * 1000, 1)
+            if req.prefill_seconds:
+                stats["prefill_ms"] = round(req.prefill_seconds * 1000, 1)
+            decode = req.t_finish - req.t_first_token if req.t_finish and req.t_first_token else 0
+            if decode > 0 and req.output_ids:
+                stats["decode_tok_s"] = round(len(req.output_ids) / decode, 1)
+            if req.spec_rounds:
+                stats["spec_rounds"] = req.spec_rounds
+                stats["spec_accept_rate"] = round(req.spec_accepted / max(1, req.spec_proposed), 3)
+                stats["spec_emitted"] = req.spec_emitted
+                if req.params.relaxed:
+                    stats["spec_relaxed"] = req.spec_relaxed
+        except Exception:  # a log line must never break a request
+            pass
+
+    async def _stream(events, ticket, http: HttpRequest | None = None):
         try:
             async for event in events:
                 yield event
         finally:
+            _request_stats(http, ticket, ticket.req.finish_reason if ticket.req else "")
             engine.cancel(ticket)
 
     async def _collect(ticket: Ticket, detok: Detokenizer, http: HttpRequest | None) -> tuple[list[int], str, str]:
@@ -131,6 +230,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         while True:
             if http is not None and await http.is_disconnected():
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "cancelled")
                 return ids, detok.text, "cancelled"
             try:
                 new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -138,15 +238,19 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 continue
             except asyncio.CancelledError:
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "cancelled")
                 raise
             if reason == "error":
+                _request_stats(http, ticket, "error")
                 raise EngineUnavailable("engine unavailable")
             ids += new
             detok.update(ids)
             if detok.stopped:
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "stop")
                 return ids, detok.text, "stop"
             if finished:
+                _request_stats(http, ticket, reason)
                 return ids, detok.text, reason
 
     async def _chat_prompt(messages: list[dict], tools: list | None, thinking: bool, kwargs: dict,
@@ -160,6 +264,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if vision is not None:
             folded, images = await asyncio.to_thread(media.prepare, folded, vision, decode)
             folded, tools = media.escape(folded), media.escape(tools)
+            if getattr(vision, "template_markers", False):
+                folded = media.template_markers(folded)
         head = ""  # rendered before the full prompt: the template's last render is the one tests and logs look at
         if boundary and len(folded) > 1:
             with contextlib.suppress(Exception):  # a template that rejects a partial conversation: no boundary
@@ -195,11 +301,13 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             if reason == "error":
                 raise EngineUnavailable("engine unavailable")
             out += new
+            read = detok._read
             delta_text = detok.update(out)
+            marks = _think_marks(tok, out[read:detok._read]) if delta_text else ()
             if detok.stopped:
                 engine.cancel(ticket)
                 finished, reason = True, "stop"
-            r_delta, c_delta = rp.feed(delta_text)
+            r_delta, c_delta = rp.feed(delta_text, marks)
             if finished:
                 r2, c2 = rp.finish()
                 r_delta += r2
@@ -226,7 +334,9 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
 
     @app.get("/v1/models")
     async def models():
-        return {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "hibana", "root": MODEL_ID}]}
+        return {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "hibana",
+                                          "root": MODEL_ID,
+                                          "max_model_len": describe.get("context_length", targets.DEFAULT_TARGET.context_length)}]}
 
     @app.get("/get_server_info")
     @app.get("/describe")
@@ -270,7 +380,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             ids = tok.encode(body.get("text", ""))
         if not ids:
             raise HTTPException(400, "empty prompt")
-        params = _sampling_from(body, max_default=128)
+        params = _sample(body, max_default=128)
         stop = _stops(body)
         try:
             ticket = await engine.submit(ids, params)
@@ -322,7 +432,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     if finished:
                         break
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
         return {"text": text, "output_ids": out, "meta_info": meta(len(out), reason)}
 
@@ -336,7 +446,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             ids = prompt
         else:
             raise InvalidRequest("prompt must be a string or one token ID list")
-        params = _sampling_from(body, max_default=16)
+        params = _sample(body, max_default=16)
         stop = _stops(body)
         try:
             ticket = await engine.submit(ids, params)
@@ -386,7 +496,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                             yield f"data: {json.dumps({'id': cid, 'object': 'text_completion', 'created': created, 'model': MODEL_ID, 'choices': [], 'usage': usage(len(out))})}\n\n"
                         break
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
         choice = {"index": 0, "text": text, "finish_reason": reason}
         if return_token_ids:
@@ -411,11 +521,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         # Without max_tokens (or max_completion_tokens) a reply may run to the end of the context window, as in the
         # OpenAI API, vLLM and SGLang: a fixed default cut off clients that leave it unset (Aider) mid-thought.
         limit = describe.get("context_length", targets.DEFAULT_TARGET.context_length)
-        if "temperature" not in body and "temperature" not in (body.get("sampling_params") or {}):
-            # OpenAI's default temperature, and both targets' generation_config (top_p 0.95 and top_k 20 are the
-            # defaults). OpenCode sends no sampling fields; greedy thinking looped to max_tokens in its runs.
-            body = {**body, "temperature": 1.0}
-        params = _sampling_from(body, max_default=max(1, limit - len(ids)))
+        params = _sample(body, max_default=max(1, limit - len(ids)), chat=True)
         params.message_boundary = boundary
         if spec is not None:
             params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning)
@@ -464,10 +570,10 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 except EngineUnavailable:
                     yield 'data: {"error": {"message": "engine unavailable", "type": "server_error"}}\n\n'
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
 
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
-        reasoning, content, calls = _split_chat(text, in_reasoning, tools)
+        reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools)
         message: dict[str, Any] = {"role": "assistant", "content": content if content or not calls else None}
         if reasoning:
             message["reasoning_content"] = reasoning
@@ -507,7 +613,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         results = await asyncio.gather(*[_collect(t, Detokenizer(tok, stop), http) for t in tickets])
         choices, completion, reasoning_total = [], 0, 0
         for i, (out, text, reason) in enumerate(results):
-            reasoning, content, calls = _split_chat(text, in_reasoning, tools)
+            reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools)
             message: dict[str, Any] = {"role": "assistant", "content": content if content or not calls else None}
             if reasoning:
                 message["reasoning_content"] = reasoning
@@ -584,10 +690,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool):
             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
         sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
-        # Anthropic's default temperature, and both targets' generation_config (top_p 0.95 and top_k 20 are the
-        # chat defaults). Claude Code sends no sampling fields; greedy thinking looped to max_tokens in its sessions.
-        sampling.setdefault("temperature", 1.0)
-        params = _sampling_from({**sampling, "max_tokens": max_tokens})
+        params = _sample({**sampling, "max_tokens": max_tokens}, chat=True)
         params.message_boundary = boundary
         if forced is not None:
             if not tools:
@@ -629,10 +732,10 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                             yield sse("message_stop", {"type": "message_stop"})
                 except EngineUnavailable:
                     yield sse("error", messages_api.error_body("overloaded_error", "engine unavailable"))
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
 
         out, text, reason = await _collect(ticket, detok, http)
-        reasoning, content, calls = _split_chat(text, in_reasoning, tools)
+        reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools)
         stop_reason, stop_sequence = messages_api.stop_reason("tool_calls" if calls else reason, detok.stop_hit)
         return {"id": mid, "type": "message", "role": "assistant", "model": model,
                 "content": messages_api.content_blocks(reasoning, content, calls),
@@ -760,10 +863,19 @@ def _tool_arguments_as_objects(messages: list[dict]) -> list[dict]:
     return out
 
 
-def _split_chat(text: str, in_reasoning: bool, tools: list | None) -> tuple[str, str, list[dict]]:
+def _think_marks(tok, ids: list[int]) -> tuple[int, ...]:
+    """Char offsets into these ids' decoded text where each real </think> token starts."""
+    marks = []
+    for i, t in enumerate(ids):
+        if t == think_close.CLOSE_ID:
+            marks.append(len(tok.decode(ids[:i], skip_special_tokens=True)))
+    return tuple(marks)
+
+
+def _split_chat(text: str, marks: tuple[int, ...], in_reasoning: bool, tools: list | None) -> tuple[str, str, list[dict]]:
     """Complete chat output as (reasoning, content, tool_calls)."""
     rp = ReasoningParser(in_reasoning, tools=bool(tools))
-    rp.feed(text)
+    rp.feed(text, marks)
     rp.finish()
     content, calls = (parse_tool_calls(rp.content, tools) if tools else (rp.content, []))
     return rp.reasoning, content, calls
@@ -798,13 +910,13 @@ def _persist_prefixes(ex, engine, log) -> None:
 def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp", state_strategy: str = "snapshots", draft_precision: str = 'bf16',
           traces: str | None = None, traces_max_mib: int = 32768, draft_dir: str | None = None,
           accept_default: tuple[int, float] = (1, 0.0), target: str | None = None, max_context: int | None = None,
-          max_batch: int = 4, accept_soft: float = 0.0) -> None:
+          max_batch: int = 4, accept_soft: float = 0.0, accept_soft_gate: tuple[int, float] = (1, 0.0)) -> None:
     from hibana.cache.spec_budget import SpecConfig
     from hibana.api.validation import set_accept_default
 
     if (accept_default != (1, 0.0) or accept_soft) and not spec:
         raise ValueError('a relaxed acceptance default requires speculation')
-    set_accept_default(*accept_default, soft=accept_soft)
+    set_accept_default(*accept_default, soft=accept_soft, soft_gate=accept_soft_gate)
 
     if not spec and draft_precision != 'bf16':
         raise ValueError('draft precision requires speculation')
@@ -833,13 +945,15 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
         log(f"  context length {max_context} -> {pool_tokens}: HIBANA_KV_POOL_TOKENS fixes a smaller KV pool")
         max_context = pool_tokens
     ex = Executor(model, log=log, spec_config=spec_config, max_context=max_context, max_batch=max_batch, num_pages=pool_tokens)
+    think_close.install(ex, tok)
     ex.capture_graphs(log=log)
     ex.warmup(log=log)
     ex.enable_ssd_tier(log=log)
     # a burst as wide as the batch must queue, not be refused: the queue holds at least two batches
     cfg = SchedulerConfig(max_running=ex.profile.max_batch, max_queued=max(ex.profile.max_queued, 2 * ex.profile.max_batch),
                           chunk_size=ex.profile.chunk_size, prefill_budget=ex.profile.prefill_budget,
-                          solo_chunk_size=ex.profile.solo_chunk_size)
+                          solo_chunk_size=ex.profile.solo_chunk_size,
+                          smooth_streaming=current().smooth_streaming)
     sched = Scheduler(ex, cfg)
     if not get_tp_info().is_primary():
         log(f"tensor-parallel rank {get_tp_info().rank}: serving the primary rank's requests")
@@ -882,7 +996,10 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
                         "draft_precision": draft_precision, "draft": getattr(ex.spec.proposer.model, "source", None)
                         if hasattr(ex.spec.proposer, "model") else None,
                         "accept_default": {"accept_top_k": accept_default[0], "accept_margin": accept_default[1],
-                                           "accept_soft": accept_soft}} if spec else None,
+                                           "accept_soft": accept_soft,
+                                           "accept_soft_gate": None if accept_soft_gate == (1, 0.0) else
+                                           {"accept_top_k": accept_soft_gate[0], "accept_margin": accept_soft_gate[1]}}}
+        if spec else None,
         "attention_backend": "flashinfer",
         # the chunked GDN prefill (kernels/gdn_prefill.backend): CuTe on SM12x for the FP32 state, else Triton
         "gdn_backend": current().gdn_prefill if current().gdn_prefill != "auto" else

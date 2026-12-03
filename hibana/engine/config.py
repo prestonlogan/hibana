@@ -105,6 +105,8 @@ class EngineConfig:
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input (Nemotron Super and Bolt; about 1.7 GiB)
+    vision_spec: bool = True                  # HIBANA_VISION_SPEC: image conversations may speculate (MTP + verify; 0: non-speculative decode)
+    vision_graphs: bool = True                # HIBANA_VISION_GRAPHS: image rows run the captured graphs with M-RoPE rotary inputs (0: eager image rows)
     # --- speculation
     spec: str | None = None                   # HIBANA_SPEC as given ("auto"/unset: the proposer's default depth)
     spec_depths: str | None = None            # HIBANA_SPEC_DEPTHS: verify depth per batch bucket, "8:1,16:0" (0: plain decode; unset: HIBANA_SPEC everywhere)
@@ -119,9 +121,16 @@ class EngineConfig:
     mtp_sample: bool = False                  # HIBANA_MTP_SAMPLE: sampled requests draft from the MTP head's law on its rescored candidates instead of its argmax, verified against that law
     accept_default: str = "off"               # HIBANA_ACCEPT_DEFAULT: K:M for greedy requests that set neither field (off: exact)
     accept_soft: float = 0.0                  # HIBANA_ACCEPT_SOFT: accept_soft s for sampled requests that do not set it (0: exact)
+    accept_soft_gate: str = "off"             # HIBANA_ACCEPT_SOFT_GATE: K:M gate on accept_soft for sampled requests that set neither field (off: every draft)
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
+    mtp_qsa_guide: bool = False               # HIBANA_MTP_QSA_GUIDE: guide long-context MTP draft attention with verify-time QSA page selection
+    qsa_guide_layer: int = 43                 # HIBANA_QSA_GUIDE_LAYER: the full-attention layer whose verify selection guides the draft
+    mtp_qsa_guide_local: int = 14336          # HIBANA_MTP_QSA_GUIDE_LOCAL: recent draft KV pages always kept with the guide
+    mtp_qsa_guide_width: int = 2048           # HIBANA_MTP_QSA_GUIDE_WIDTH: selected distant pages copied per request
+    mtp_qsa_guide_min_context: int = 65536    # HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT: minimum context before guided drafting activates
     qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
     ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off
+    smooth_streaming: bool = False             # HIBANA_SMOOTH_STREAMING: yield sooner to an active decode
     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
     ssd: bool = False                         # HIBANA_SSD
     ssd_gib: float = 200.0                    # HIBANA_SSD_GIB: its capacity
@@ -154,6 +163,9 @@ class EngineConfig:
                              f"got {self.qsa_prefill_backend!r}")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
+        if self.mtp_qsa_guide_width > 2048:
+            raise ValueError("HIBANA_MTP_QSA_GUIDE_WIDTH must be at most 2048, "
+                             f"the target sparse-attention selection width; got {self.mtp_qsa_guide_width}")
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
             if v < 0:
                 raise ValueError(f"{name}={v}: a count of experts, or 0 (off)")
@@ -189,6 +201,8 @@ class EngineConfig:
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             bolt_experts=_str(e, "HIBANA_BOLT_EXPERTS", "b12x"),
             vision=_flag(e, "HIBANA_VISION"),
+            vision_spec=_flag(e, "HIBANA_VISION_SPEC", True),
+            vision_graphs=_flag(e, "HIBANA_VISION_GRAPHS", True),
             spec=_str(e, "HIBANA_SPEC"),
             spec_depths=_str(e, "HIBANA_SPEC_DEPTHS"),
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
@@ -202,9 +216,16 @@ class EngineConfig:
             mtp_sample=_flag(e, "HIBANA_MTP_SAMPLE"),
             accept_default=e.get("HIBANA_ACCEPT_DEFAULT", "off"),
             accept_soft=_accept_soft(e),
+            accept_soft_gate=e.get("HIBANA_ACCEPT_SOFT_GATE", "off"),
             qsa_sparse_graphs=e.get("HIBANA_QSA_SPARSE_GRAPHS", "1") != "0",
+            mtp_qsa_guide=_flag(e, "HIBANA_MTP_QSA_GUIDE"),
+            qsa_guide_layer=_int(e, "HIBANA_QSA_GUIDE_LAYER", 43),
+            mtp_qsa_guide_local=_positive(e, "HIBANA_MTP_QSA_GUIDE_LOCAL", 14336),
+            mtp_qsa_guide_width=_positive(e, "HIBANA_MTP_QSA_GUIDE_WIDTH", 2048),
+            mtp_qsa_guide_min_context=_positive(e, "HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT", 65536),
             qsa_prefill_backend=_str(e, "HIBANA_QSA_PREFILL_BACKEND", "original"),
             ple_resident=e.get("HIBANA_PLE_RESIDENT", "auto"),
+            smooth_streaming=_flag(e, "HIBANA_SMOOTH_STREAMING"),
             ssd=_flag(e, "HIBANA_SSD"),
             ssd_gib=float(e.get("HIBANA_SSD_GIB") or "200"),
             ssd_dir=_str(e, "HIBANA_SSD_DIR", SSD_DIR),

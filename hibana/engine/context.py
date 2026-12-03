@@ -48,6 +48,11 @@ class ForwardContext:
     # images in a prefill (engine/media.py): the rows whose input embedding is an image's (int64), and those embeddings
     media_rows: torch.Tensor | None = None
     media_embeds: torch.Tensor | None = None
+    # Optional multimodal rotary coordinates; physical positions above remain
+    # unchanged for paging, causal masking, and sparse-attention selection.
+    mrope_positions: torch.Tensor | None = None  # [3,T]
+    mrope_groups: torch.Tensor | None = None  # [3,completed QSA groups]
+    mrope_prior: torch.Tensor | None = None  # [3,T], group first at decode
     gdn_plan: GdnPrefillPlan | None = field(default=None, init=False, repr=False)
 
     # speculative verify: k+1 tokens per sequence; GDN runs the recurrent
@@ -72,6 +77,11 @@ class ForwardContext:
     @property
     def batched(self) -> bool:
         return self.cu_seqlens is not None
+    # Graph replays of image rows (model/flashnext/vision_positions.rope_rows): the rotary position of each row (int64 [rows]),
+    # and the indexer's group-key position argument (see rope_rows). Physical `positions` still address the KV, the masks and
+    # the groups. None: the physical positions (every existing caller).
+    rope_positions: torch.Tensor | None = None
+    rope_compress: torch.Tensor | None = None
     # decode
     slots: torch.Tensor | None = None  # [B] int32 committed state slot per row
     out_pages: torch.Tensor | None = None  # [B] int32 KV write location for the new token
@@ -86,6 +96,14 @@ class ForwardContext:
     # The model's own side inputs for this forward (its `forward_extras()`; e.g. Flash-Next's PLE rows and
     # sparse-attention bookkeeping, model/flashnext/extras.py). None for a model without any.
     extras: object = None
+
+    def rope(self) -> torch.Tensor:
+        """The rotary position of each row: the graph's `rope_positions` when set, else the physical positions."""
+        return self.positions if self.rope_positions is None else self.rope_positions
+
+    def compress_pos(self) -> torch.Tensor:
+        """The indexer's group-key position argument per row (`rope_compress`), else the physical positions."""
+        return self.positions if self.rope_compress is None else self.rope_compress
 
     @property
     def query_start_loc(self) -> torch.Tensor:

@@ -6,10 +6,29 @@ this driver owns target verify buffers, graph replay and acceptance metrics.
 
 from __future__ import annotations
 
+from hibana.engine import think_close
+from hibana.engine.think_guard import (
+    _CLOSE_ID as _TG_CLOSE_ID,
+    apply_think_guard as _apply_think_guard,
+    think_close_bias as _think_close_bias,
+)
+
+
 import time
 from dataclasses import dataclass
 
 import torch
+
+def _pinned_tolist(t: torch.Tensor) -> list:
+    key = (t.dtype, tuple(t.shape))
+    buf = _PINNED_DTOH_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        _PINNED_DTOH_CACHE[key] = buf
+    buf.copy_(t, non_blocking=False)
+    return buf.tolist()
+
+_PINNED_DTOH_CACHE: dict = {}
 
 from hibana.engine.context import ForwardContext
 from hibana.engine.request import Request
@@ -44,6 +63,7 @@ class Verification:
     ragged: tuple | None = None
     slots_all: torch.Tensor | None = None
     kv_all: list | None = None
+    eager: bool = False  # the round runs without graphs (an image request in the batch: M-RoPE rows are eager)
 
 
 class SpecDecoder:
@@ -265,7 +285,7 @@ class SpecDecoder:
 
     # ---- one round ----
     @torch.inference_mode()
-    def round(self, reqs: list[Request]) -> None:
+    def round(self, reqs: list[Request], eager: bool = False) -> None:
         debug_sync("before spec round", reqs)
         learn = getattr(self.depth_policy, "observe_round", None) if self.device.type == "cuda" else None
         if learn is not None:
@@ -273,7 +293,7 @@ class SpecDecoder:
             start = torch.cuda.Event(enable_timing=True)
             start.record()
             emitted = self.emitted
-        batch = self.prepare(reqs)
+        batch = self.prepare(reqs, eager=eager)
         debug_sync("after draft (prepare)", reqs)
         self.verify(batch)
         debug_sync("after verify and accept", reqs)
@@ -306,7 +326,7 @@ class SpecDecoder:
         for (b, rows, _, _, tokens, sampled), ms in zip(done, times):
             learn(b, rows, ms, tokens, sampled=sampled)
 
-    def prepare(self, reqs: list[Request]) -> Verification:
+    def prepare(self, reqs: list[Request], eager: bool = False) -> Verification:
         """Reserve and draft one target verification batch."""
         ex = self.ex
         policy = getattr(self, 'depth_policy', None)
@@ -333,7 +353,8 @@ class SpecDecoder:
         toks_t, poss_t, slots_t = rows[0], rows[1], rows[2].to(torch.int32)
         inputs = StepInputs(toks_t, poss_t, slots_t)
         short = self.drafts_short
-        proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": k} if short else {}))
+        graphs = ex.use_graphs and not eager
+        proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=graphs, **({"depth": k} if short else {}))
         proposal = proposed if isinstance(proposed, Proposal) else Proposal(proposed)
         if proposal.columns is not None:
             proposal.columns.on_wait = self.waiting
@@ -343,7 +364,7 @@ class SpecDecoder:
         if (y.shape != (b_sz, k if short else self.k) or y.dtype != torch.int64 or y.device.type != self.device.type
                 or (self.device.index is not None and y.device.index != self.device.index)):
             raise ValueError("proposer must return int64 [batch, k] on the target device")
-        if getattr(self, "ragged_graphs", None) is not None and ex.use_graphs:
+        if getattr(self, "ragged_graphs", None) is not None and graphs:
             return self._prepare_ragged(reqs, proposal, y, k, toks_t, poss_t, slots_t, new_pages, sampled, t0, timing)
         proposal = proposal.head(k)
         y = proposal.tokens
@@ -363,7 +384,7 @@ class SpecDecoder:
             kv_all.append(ex.state.step_pages(r)[:r.committed_len + s_len])
             kv_indptr.append(kv_indptr[-1] + kv_all[-1].shape[0])
         return Verification(list(reqs), proposal, sampled, tokens_v, positions, new_pages_flat,
-                            slots_t, kv_all, t0, t1, drafted_host)
+                            slots_t, kv_all, t0, t1, drafted_host, eager=eager)
 
     @staticmethod
     def _drafted_host(reqs, drafts):
@@ -432,16 +453,26 @@ class SpecDecoder:
 
     def _verify_ragged(self, batch: Verification) -> None:
         bucket, rows, lengths, width, limits, cells = batch.ragged
+        from hibana.model.flashnext.vision_positions import graph_rows
+        # the packed rows in order: each request's rows from its committed position, then the padding rows (position 0)
+        pairs = [(r, r.context_len - 1 + j) for r, n in zip(batch.requests, lengths) for j in range(n)]
+        pairs += [(None, 0)] * (rows - len(pairs))
+        rope, compress = graph_rows(pairs)
         st = self.ragged_graphs.run(bucket, rows, lengths, width, batch.tokens, batch.positions, batch.pages,
-                                    batch.slots_all, batch.kv_all)
+                                    batch.slots_all, batch.kv_all, rope=rope, compress=compress)
         reqs = batch.requests
         b = len(reqs)
         n = b * width
         y = batch.proposal.tokens
         logits, z_flat = st["logits"], st["argmax"][:n]  # logits packed: [rows, V]
-        if batch.sampled or any(r.grammar is not None for r in reqs):  # the rows they read, unpacked: [b * width, V]
-            logits = logits.index_select(0, st["unpack"][:n])
-            if self._constrain(batch, logits):
+        nl, decode = getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None)
+        think_active = nl is not None and any(think_close.think_open(r, decode) for r in reqs)
+        if batch.sampled or any(r.grammar is not None for r in reqs) or think_active:
+            logits = logits.index_select(0, st["unpack"][:n])  # the rows they read, unpacked: [b * width, V]
+            constrained = self._constrain(batch, logits)
+            prev = batch.tokens.index_select(0, st["unpack"][:n])
+            masked = think_close.verify(logits, reqs, batch.proposal.tokens, prev, nl, decode, fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
+            if (constrained or masked) and not batch.sampled:
                 z_flat = logits.argmax(-1)
             cells = self._cells(b, width, y.shape[1])
         norm = st["norm"][:n].view(b, width, -1).clone() if self.proposer.requirements.features.final_norm else None
@@ -460,14 +491,21 @@ class SpecDecoder:
         seqs = [(r.context_len - 1, s_len, pages) for r, pages in zip(batch.requests, batch.kv_pages)]
         variant = self.ex.variant(seqs)
         graphs = self.width_graphs.get(k, self.verify_graphs)
-        if self.ex.use_graphs and graphs is not None and variant in graphs.variants:
+        if self.ex.use_graphs and not batch.eager and graphs is not None and variant in graphs.variants:
+            from hibana.model.flashnext.vision_positions import graph_rows
+            rope, compress = graph_rows([(r, r.context_len - 1 + j) for r in batch.requests for j in range(s_len)])
             norm_rows, z_flat, ctx, layers, logits = graphs.run(batch.tokens, batch.positions, batch.pages,
                                                                batch.slots, batch.kv_pages, sampled=batch.sampled,
-                                                               side=(batch.requests, batch.proposal.tokens, seqs, batch.proposal.columns), variant=variant)
-            if self._constrain(batch, logits) and not batch.sampled:
+                                                               side=(batch.requests, batch.proposal.tokens, seqs, batch.proposal.columns), variant=variant,
+                                                               rope=rope, compress=compress)
+            constrained = self._constrain(batch, logits)
+            think_masked = think_close.verify(logits, batch.requests, batch.proposal.tokens, batch.tokens,
+                                              getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None), fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
+            if (constrained or think_masked) and not batch.sampled:
                 # The masked argmax, written into the graph's own buffer: the device acceptance graph reads it there
                 # (and the masked logits for the relaxed rule). Sampled batches read the masked logits themselves.
                 z_flat.copy_(logits.argmax(-1))
+            think_biased = False
             accept = getattr(graphs, "accept", None)
             if accept is not None and self.device_accept and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
                                                               else accept.eligible(batch.requests)):
@@ -475,12 +513,13 @@ class SpecDecoder:
                     torch.cuda.synchronize()
                 if accept.round(batch, batch.proposal.tokens, batch.started, batch.prepared):
                     return  # else a sampled law wider than its candidates: the host path below
+                think_biased = batch.sampled  # the sampled decision graph already added the </think> bias to these logits
             norm = norm_rows.view(b_sz, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
             layers = {lid: value.view(b_sz, s_len, -1).clone() for lid, value in layers.items()} if layers else None
             z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len).clone()
             relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                         self._cells(b_sz, s_len, k))
-            self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
+            self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed, think_bias=not think_biased)
             return
         ctx = self.context(batch, self._eager_wrapper())
         self.finish(batch, self.ex.model.forward(batch.tokens, ctx))
@@ -569,6 +608,9 @@ class SpecDecoder:
         if getattr(self.ex, "extras", None) is not None:
             ctx.extras = self.ex.extras.for_verify(batch.requests, batch.proposal.tokens,
                                                    [(r.context_len - 1, s_len, pages) for r, pages in zip(batch.requests, batch.kv_pages)])
+        if any(getattr(r, "media", None) for r in batch.requests):
+            # Qwen image rows: M-RoPE rotary rows for each sequence's verified positions (physical positions stay for KV and masks)
+            self.ex._image_positions(ctx, [(r, r.context_len - 1, r.context_len - 1 + s_len, i) for i, r in enumerate(batch.requests)])
         indptr = [0]
         for pages in batch.kv_pages:
             indptr.append(indptr[-1] + pages.shape[0])
@@ -585,17 +627,20 @@ class SpecDecoder:
         layers = {lid: value.view(b_sz, s_len, -1) for lid, value in out["features"].items()} if "features" in out else None
         logits = self.ex.model.logits(out["norm"])
         self._constrain(batch, logits)
+        think_close.verify(logits, batch.requests, batch.proposal.tokens, batch.tokens,
+                           getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None), fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
         z = logits.view(b_sz, s_len, -1) if batch.sampled else logits.argmax(-1).view(b_sz, s_len)
         relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                     self._cells(b_sz, s_len, k))
         self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
 
-    def _accept_batch(self, batch, z, features, relaxed=None):
+    def _accept_batch(self, batch, z, features, relaxed=None, think_bias=True):
         self._accept(batch.requests, batch.proposal.tokens, z, features, batch.started, batch.prepared,
-                     proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence)
+                     proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
+                     think_bias=think_bias)
 
     def _accept(self, reqs, y, z, features: VerifiedFeatures, t0, t1, *, proposal=None, relaxed=None, confidence=None,
-                limits=None) -> None:
+                limits=None, think_bias=True) -> None:
         if self.timing:
             torch.cuda.synchronize()
         t2 = time.perf_counter()
@@ -615,7 +660,7 @@ class SpecDecoder:
             # did not rank first. Downloaded with everything else, one sync.
             flags_t = (prefix.bool() & ~exact) if relaxed is not None else torch.zeros_like(exact)
             self.waiting()
-            packed = torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1).tolist()
+            packed = _pinned_tolist(torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1))
             y_l = [row[:k] for row in packed]
             z_l = [row[k:2 * k + 1] for row in packed]
             acc = [row[2 * k + 1] for row in packed]
@@ -629,6 +674,12 @@ class SpecDecoder:
             # laws wider than the candidates, verify row by row (`verify_rows`).
             acc_rows, corr_rows, target_rows, flag_rows = [], [], [], []
             batched = None
+            if think_bias:  # host path: add the </think> bias unless the device decision graph already did
+                with torch.inference_mode():
+                    for _i, _req in enumerate(reqs):
+                        _tb = _think_close_bias(_req)
+                        if _tb > 0.0:
+                            z[_i, :, _TG_CLOSE_ID].add_(_tb)
             if (proposal.probabilities is None) == (proposal.support is None):  # point masses, or a sparse law on its support
                 batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities, proposal.support,
                                        rng=[[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))])
@@ -653,13 +704,13 @@ class SpecDecoder:
                     p = distribution(z[i], req.params)
                     a_t, c_t, rx_t = verify_rows(y[i], p, proposal.probabilities[i] if proposal.probabilities is not None else None,
                                                  proposal.support[i] if proposal.support is not None else None, req.generator,
-                                                 soft_scale=req.params.soft_scale)
+                                                 soft_scale=req.params.soft_scale, gate=req.params.soft_gate)
                     acc_rows.append(a_t)
                     corr_rows.append(c_t)
                     flag_rows.append(rx_t.to(torch.int64))
                     target_rows.append(torch.full((s_len,), -1, dtype=y.dtype, device=y.device).index_put_((a_t.reshape(1),), c_t.reshape(1)))
-            packed = torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
-                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1).tolist()
+            packed = _pinned_tolist(torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
+                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1))
             y_l = [row[:k] for row in packed]
             acc = [row[k] for row in packed]
             # Sampled rows carry only their correction at index a (-1 elsewhere).
@@ -708,6 +759,8 @@ class SpecDecoder:
                 ex.state.commit(r, count, ssm=self.inter_ssm_all[:, i, count - 1],
                                 conv=self.conv_windows_all[:, i, count - 1],
                                 aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
+            emitted = _apply_think_guard(r, emitted)
+            outputs[i] = emitted
             for tok in emitted:
                 r.push(int(tok))
             depth = k if limits is None else limits[i]

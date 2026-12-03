@@ -19,6 +19,7 @@ from hibana.engine.request import Request, State
 from hibana.engine.grammar import sample_masks
 from hibana.engine.media import Encoder, check as check_media, text_ids
 from hibana.engine.sampling_rng import request_seed
+from hibana.engine import think_close
 from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams
 from hibana.cache.kv_pool import KV_DTYPE, KvPool
 from hibana.cache.ledger import Ledger, after_plan_bytes
@@ -63,6 +64,8 @@ class Executor:
         self.model = model
         self.device = model.device
         self.extras = model.forward_extras()  # what the model's forwards need beyond the context (None for the 27B)
+        self.vision_spec = current().vision_spec
+        self.vision_graphs = current().vision_graphs
         self.vision = getattr(model, "vision", None)  # optional: engine/contracts.VisionEncoder
         self.images = Encoder(self.vision, self.device) if self.vision is not None else None
         self.ledger = Ledger(target=self.target)
@@ -346,6 +349,9 @@ class Executor:
                     **({"tensor_parallel": f"{tp.rank}/{tp.size}"} if tp.size > 1 else {})}  # a rank's records hold its heads
         if self.state_pool.ssm_format.kind != "fp32":  # FP32 records keep their identity
             identity["ssm_state"] = self.state_pool.ssm_format.describe()
+        weights = getattr(self.model, "weights_identity", None)
+        if weights is not None:
+            identity["weights"] = weights
         if getattr(self.kv_pool, "nvfp4", False):  # FP8 records keep their identity
             identity["kv_format"] = "nvfp4"
         arithmetic = getattr(self.model, "arithmetic_identity", None)
@@ -549,6 +555,22 @@ class Executor:
         """Prompt ids as the model reads them: an image's placeholder ids become the image token (engine/media.py)."""
         return text_ids(ids, self.vision.image_token) if req.media else ids
 
+    vision_spec = True  # HIBANA_VISION_SPEC (engine/config.py); set from the config in __init__
+    vision_graphs = True  # HIBANA_VISION_GRAPHS (engine/config.py); set from the config in __init__
+
+    def _qwen_image(self, req: Request) -> bool:
+        return bool(req.media and getattr(self.vision, "uses_mrope", False))
+
+    def _image_graphs(self, reqs) -> bool:
+        """The batch's image rows may run the graphs (HIBANA_VISION_GRAPHS, and every image request has one rotary position
+        per row: model/flashnext/vision_positions.graphable). False: the image rows run eager."""
+        from hibana.model.flashnext.vision_positions import graphable
+        return self.vision_graphs and all(graphable(r) for r in reqs if self._qwen_image(r))
+
+    def _image_spec_off(self, req: Request) -> bool:
+        """An image request that decodes without speculation: only with HIBANA_VISION_SPEC=0."""
+        return self._qwen_image(req) and not self.vision_spec
+
     def prefill_ready(self, req: Request, n: int, wait: bool) -> int:
         """How many of the next `n` prompt tokens of `req` can prefill now: up to an image whose encode is still running
         (`media.Encoder.ready`), or all `n` with `wait`. The scheduler asks before each chunk."""
@@ -568,6 +590,34 @@ class Executor:
         if rows:
             ctx.media_rows = upload(rows, torch.int64, self.device)
             ctx.media_embeds = torch.cat(pieces)
+
+    def _image_positions(self, ctx: ForwardContext, spans: list[tuple[Request, int, int, int]]) -> None:
+        """Keep Qwen's rotary coordinates distinct from physical KV positions."""
+        if not getattr(self.vision, "uses_mrope", False) or not any(req.media for req, _, _, _ in spans):
+            return
+        from hibana.model.flashnext.vision_positions import request_positions
+        axes, groups, prior = [[], [], []], [[], [], []], [[], [], []]
+        ratio = self.target.indexer_compress_ratio
+        for req, start, end, _ in spans:
+            p = request_positions(req, start, end)
+            for axis in range(3):
+                axes[axis].extend(p[axis])
+            # Match the indexer's _groups iteration: groups are ordered by
+            # sequence, then their final physical position in this chunk.
+            for last in range(start + (ratio - 1 - start) % ratio, end, ratio):
+                g = request_positions(req, last - ratio + 1, last - ratio + 2)
+                for axis in range(3):
+                    groups[axis].append(g[axis][0])
+            if ctx.mode != "prefill":
+                for physical in range(start, end):
+                    first = max(physical - ratio + 1, 0)
+                    q = request_positions(req, first, first + 1)
+                    for axis in range(3):
+                        prior[axis].append(q[axis][0])
+        ctx.mrope_positions = torch.tensor(axes, dtype=torch.int64, device=self.device)
+        ctx.mrope_groups = torch.tensor(groups, dtype=torch.int64, device=self.device)
+        if ctx.mode != "prefill":
+            ctx.mrope_prior = torch.tensor(prior, dtype=torch.int64, device=self.device)
 
     def _prepare_single_prefill(self, req: Request, max_tokens: int | None) -> PrefillBatch:
         """Prefill up to `max_tokens` of the remaining prompt (all of it by
@@ -595,6 +645,7 @@ class Executor:
             prefix_pages=req.pages[:start] if start else None,
         )
         self._image_rows(ctx, [(req, start, end, 0)])
+        self._image_positions(ctx, [(req, start, end, 0)])
         if start:
             ctx.prefix_attention = self._prefix_attention([t], [start], req.pages[:start])
             if ctx.prefix_attention is None:
@@ -650,6 +701,7 @@ class Executor:
             checkpoint_seqs=[i for i, _, _ in checkpoints],
         )
         self._image_rows(ctx, spans)
+        self._image_positions(ctx, spans)
         if any(prefix_lens):
             ctx.prefix_attention = self._prefix_attention(seq_lens, prefix_lens, torch.cat(kv_indices))
             if ctx.prefix_attention is None:
@@ -676,12 +728,17 @@ class Executor:
         if finishing:
             logits = self.model.logits(out["norm"][[last_rows[i] for i in finishing]])
             done = [chunks[i][0] for i in finishing]
+            think_close.sample(logits, done, [r.prefill_ids[-1] for r in done],
+                               getattr(self, "_think_nl", None), getattr(self, "_think_decode", None),
+                               fence_par_flags=[think_close.fence_par(r) for r in done])
             tokens = self.sampler.sample(logits, [r.params for r in done], [r.generator for r in done],
                                          sample_masks(done, logits.shape[-1])).tolist()
         for req, n_new in chunks:
             self._chunk_checkpoint(req, req.prefill_pos + n_new)
         if self.spec is not None:
             for i, (req, n_new) in enumerate(chunks):
+                if self._image_spec_off(req):
+                    continue  # HIBANA_VISION_SPEC=0: the prototype's non-speculative image decode
                 rows = {"norm": out["norm"][cu[i]:cu[i + 1]]}
                 if "features" in out:
                     rows["features"] = {lid: value[cu[i]:cu[i + 1]] for lid, value in out["features"].items()}
@@ -698,7 +755,7 @@ class Executor:
             req.prefill_seconds += elapsed
         for i, tok in zip(finishing, tokens or []):
             chunks[i][0].push(int(tok))
-            if self.spec is not None:
+            if self.spec is not None and not self._image_spec_off(chunks[i][0]):
                 self.spec.start(chunks[i][0], int(tok))
 
     def _finish_single_prefill(self, batch, out):
@@ -708,14 +765,17 @@ class Executor:
         new_ids = self._model_ids(req, req.prefill_ids[start:end])
         self.state.commit_prefill(req, end)
         self._chunk_checkpoint(req, end)
-        if self.spec is not None:
+        if self.spec is not None and not self._image_spec_off(req):
             self.spec.ingest_prefill(req, new_ids, start, out)
         self.state.checkpoint(req, end)  # the drafter ingested the chunk: its snapshots go in, the lock moves
         token = None
         if end == n:
             logits = self.model.logits(out["norm"][-1:])
+            think_close.sample(logits, [req], [req.prefill_ids[-1]],
+                               getattr(self, "_think_nl", None), getattr(self, "_think_decode", None),
+                               fence_par_flags=[think_close.fence_par(req)])
             token = int(self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1])).item())
-            if self.spec is not None:
+            if self.spec is not None and not self._image_spec_off(req):
                 self.spec.start(req, token)
         if self.timing:
             torch.cuda.synchronize()
@@ -739,6 +799,14 @@ class Executor:
         self.prefill_batch([(b, 40), (c, 70)])
         for r in (a, b, c):
             self.release(r)
+        _warm_chunk = int(os.environ.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0")
+        if _warm_chunk >= 2048 and self.max_context >= _warm_chunk + 64:
+            self.flush_cache()
+            for _wc in (2048, _warm_chunk) if _warm_chunk > 2048 else (_warm_chunk,):
+                _w = self.admit(random_ids(_wc, 19 + (_wc // 1024), *text), params)
+                self.prefill(_w, max_tokens=_wc)
+                self.release(_w)
+                self.flush_cache()
         if self.max_batch > 4:
             self.flush_cache()  # sixteen live warmup rows need every state slot the plan guarantees
         if self.spec is not None:
@@ -792,7 +860,9 @@ class Executor:
         With speculative decoding on, greedy requests go through spec rounds
         and sampled ones through the plain step."""
         assert 0 < len(reqs) <= self.max_batch
-        spec_reqs = [r for r in reqs if self.spec is not None and self.spec.ready(r)
+        image = any(self._qwen_image(r) for r in reqs)  # an image in the batch: eager unless the graphs take its rope rows
+        image_graphs = not image or self._image_graphs(reqs)
+        spec_reqs = [r for r in reqs if self.spec is not None and not self._image_spec_off(r) and self.spec.ready(r)
                      and (r.params.greedy or not self.spec.proposer.requirements.greedy_only)]
         if spec_reqs and self.spec.depth_policy.choose(reqs) == 0:
             spec_reqs = []  # a wide batch at depth 0 (the throughput profile): plain decode; the proposer still follows
@@ -802,7 +872,7 @@ class Executor:
         # advances so memory pressure cannot replay a partly completed round.
         self.state.ensure_pages(need)
         if spec_reqs:
-            self.spec.round(spec_reqs)
+            self.spec.round(spec_reqs, eager=image and self.vision_spec and not image_graphs)
         if not plain:
             return [r.output_ids[-1] for r in reqs]
         reqs = plain
@@ -810,7 +880,9 @@ class Executor:
         step_pages = [self.state.step_pages(r) for r in reqs]
         seqs = [(r.context_len - 1, 1, pages) for r, pages in zip(reqs, step_pages)]
         variant = self.variant(seqs)
-        if self.use_graphs and self.graphs is not None and variant in self.graphs.variants:
+        if self.use_graphs and self.graphs is not None and variant in self.graphs.variants and image_graphs:
+            from hibana.model.flashnext.vision_positions import graph_rows
+            rope, compress = graph_rows([(r, r.context_len - 1) for r in reqs])  # None for a text-only batch
             result = self.graphs.run(
                 [r.output_ids[-1] for r in reqs],
                 [r.context_len - 1 for r in reqs],
@@ -820,6 +892,8 @@ class Executor:
                 return_features=self.spec is not None,
                 side=(reqs, seqs),
                 variant=variant,
+                rope=rope,
+                compress=compress,
             )
             if self.spec is not None:
                 logits, out = result
@@ -834,6 +908,7 @@ class Executor:
                 slots=upload([r.slot for r in reqs], torch.int32, self.device),
                 out_pages=new_pages, decode_wrapper=self._decode_wrapper, batch_size=len(reqs),
             )
+            self._image_positions(ctx, [(r, r.context_len - 1, r.context_len, i) for i, r in enumerate(reqs)])
             if self._features_wanted() is not None:
                 ctx.feature_request = self._features_wanted()
             if self.extras is not None:
@@ -841,12 +916,15 @@ class Executor:
             out = self.model.forward(tokens, ctx)
             debug_sync("after plain decode forward", reqs)
             logits = self.model.logits(out["norm"])
+        think_close.sample(logits, reqs, [r.output_ids[-1] for r in reqs],
+                           getattr(self, "_think_nl", None), getattr(self, "_think_decode", None),
+                           fence_par_flags=[think_close.fence_par(r) for r in reqs])
         next_tokens = self.sampler.sample(logits, [r.params for r in reqs], [r.generator for r in reqs],
                                           sample_masks(reqs, logits.shape[-1])).tolist()
         for i, (r, tok) in enumerate(zip(reqs, next_tokens)):
             pending = r.output_ids[-1]
             self.state.commit(r, 1)
-            if self.spec is not None:
+            if self.spec is not None and not self._image_spec_off(r):
                 rows = {"norm": out["norm"][i:i + 1]}
                 if "features" in out:
                     rows["features"] = {lid: value[i:i + 1] for lid, value in out["features"].items()}

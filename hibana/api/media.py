@@ -37,6 +37,7 @@ class Prepared:
     digest: bytes  # SHA-256 of the encoder's identity and the encoded bytes
     tokens: int  # the embeddings it becomes
     data: bytes  # the encoded image
+    grid: tuple[int, int, int] | None = None
 
 
 def image_bytes(part: dict) -> bytes:
@@ -74,13 +75,15 @@ def _read(part: dict, vision, seen: dict[bytes, Prepared], decode: bool) -> Prep
     raw = image_bytes(part)
     digest = hashlib.sha256(vision.identity + raw).digest()
     if digest not in seen:
-        tokens = vision.tokens(*media.size(raw))
+        width, height = media.size(raw)
+        tokens = vision.tokens(width, height)
         if decode and digest not in _DECODED:
             media.decode(raw)
             if len(_DECODED) >= 4096:
                 _DECODED.clear()
             _DECODED[digest] = None
-        seen[digest] = Prepared(digest, tokens, raw)
+        grid = vision.grid(width, height) if hasattr(vision, "grid") else None
+        seen[digest] = Prepared(digest, tokens, raw, grid)
     return seen[digest]
 
 
@@ -124,6 +127,23 @@ def escape(value):
     return value
 
 
+def template_markers(messages):
+    """Replace image parts after escaping user text, for a Qwen chat template.
+
+    Qwen normally renders its own visual markers. Rendering our private marker
+    as text lets expand() insert the model-specific start/end IDs exactly once.
+    """
+    out = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = [{"type": "text", "text": MARKER}
+                       if isinstance(part, dict) and part.get("type") in IMAGE_PARTS else part for part in content]
+            message = {**message, "content": content}
+        out.append(message)
+    return out
+
+
 class Markers:
     """`tok` for a render of escaped messages: each `<image>` the template wrote is the image token, and the rest,
     the escapes undone, is encoded with the image tokens read as text (`<image>`, `<img>` and `</img>` in a message are
@@ -131,7 +151,12 @@ class Markers:
 
     def __init__(self, tok, vision):
         self.image_token = vision.image_token
-        self.text = tok.without_specials({vision.image_token, vision.image_start, vision.image_end})
+        # Removing Qwen's visual added tokens renumbers subsequent added-token
+        # IDs in tokenizers, corrupting <think>, </think>, and other markers.
+        # Its private template marker is plain text, so retain the original
+        # tokenizer and preserve every model token ID.
+        self.text = tok if getattr(vision, "template_markers", False) else tok.without_specials(
+            {vision.image_token, vision.image_start, vision.image_end})
 
     def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         ids, offsets, at = [], [], 0
@@ -162,7 +187,8 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tup
     for mark, image in zip(marks, images):
         out += ids[last:mark]
         out.append(vision.image_start)
-        engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens), data=image.data))
+        engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens), data=image.data,
+                                         grid=image.grid))
         out += engine_images[-1].ids
         out.append(vision.image_end)
         last = mark + 1

@@ -26,7 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
-ROWS = 1024  # from this many rows a site takes this path (prefill chunks; decode and verify stay below)
+ROWS = 256  # from this many rows a site takes this path (prefill chunks; decode and verify stay below)
 
 
 @triton.jit

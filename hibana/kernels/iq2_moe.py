@@ -29,7 +29,7 @@ def _source_revision():
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     return load(name=f"hibana_iq2_moe_{_source_revision()[:16]}", sources=[str(_SRC)],

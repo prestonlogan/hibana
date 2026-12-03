@@ -6,10 +6,16 @@ With thinking disabled the template already closed an empty block, so the
 output is plain content. Both cases, and an explicit "<think>" at the start of
 the output, are handled.
 
+The close is the real </think> token, not the text: the engine masks that token
+inside thinking unless the previous token ends in a newline, so a tag quoted or
+explained with ordinary tokens stays inside the reasoning. `feed` takes `marks`,
+the character offsets into `delta` where each real close token's "</think>"
+starts; only those offsets end the block.
+
 With tools offered, a model can also write its tool call inside a reasoning
 block it never closes, and end the turn there (Flash-Next, twice in
 308 Claude Code turns). Reasoning from a "<tool_call>" on is held back: a later
-"</think>" releases it as reasoning (a call drafted while thinking), and if the
+real close releases it as reasoning (a call drafted while thinking), and if the
 output ends first while it holds a complete call, it becomes content, where
 the tool parser finds the call.
 """
@@ -31,22 +37,31 @@ class ReasoningParser:
         self._pending = ""  # reasoning or content not emitted yet: a possible tag start, or a held tool call
         self._seen_any = False
 
-    def feed(self, delta: str) -> tuple[str, str]:
-        """Returns (reasoning_delta, content_delta) for this piece of text."""
+    def feed(self, delta: str, marks: tuple[int, ...] = ()) -> tuple[str, str]:
+        """Returns (reasoning_delta, content_delta) for this piece of text.
+        `marks` are offsets into `delta` where a real </think> token's text
+        starts; a "</think>" spelled with other tokens does not close thinking."""
+        base = len(self._pending)
         text = self._pending + delta
         self._pending = ""
+        marks = [base + m for m in marks]
         r_out, c_out = "", ""
         if not self._seen_any and text:
             self._seen_any = True
             if text.startswith(THINK_START):
                 self.in_reasoning = True
                 text = text[len(THINK_START):]
+                marks = [m - len(THINK_START) for m in marks]
             elif THINK_START.startswith(text):
                 self._pending = text
                 return "", ""
         while text:
             if self.in_reasoning:
-                idx = text.find(THINK_END)
+                idx = -1
+                for m in marks:
+                    if 0 <= m and text.startswith(THINK_END, m):
+                        idx = m
+                        break
                 if idx >= 0:
                     r_out += text[:idx]
                     text = text[idx + len(THINK_END):]
@@ -54,8 +69,7 @@ class ReasoningParser:
                     continue
                 hold = text.find(TOOL_START) if self.tools else -1
                 if hold < 0:
-                    hold = len(text) - max(_partial_suffix(text, THINK_END),
-                                           _partial_suffix(text, TOOL_START) if self.tools else 0)
+                    hold = len(text) - (_partial_suffix(text, TOOL_START) if self.tools else 0)
                 r_out += text[:hold]
                 self._pending = text[hold:]
                 text = ""

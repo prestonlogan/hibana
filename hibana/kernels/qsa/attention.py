@@ -176,6 +176,118 @@ def _sparse_gqa_chunk_prefill(
              mask=(offs_h < GROUP_SIZE)[:, None])
 
 
+
+@triton.jit
+def _sparse_gqa_splitk_kernel(
+    q, k, v, part_o, part_lse, indices, kv_lens, scale, topk,
+    sq_m: tl.constexpr, sq_h: tl.constexpr, sq_d: tl.constexpr,
+    sk_n: tl.constexpr, sk_h: tl.constexpr, sk_d: tl.constexpr,
+    sv_n: tl.constexpr, sv_h: tl.constexpr, sv_d: tl.constexpr,
+    spo_s: tl.constexpr, spo_m: tl.constexpr, spo_h: tl.constexpr, spo_d: tl.constexpr,
+    spl_s: tl.constexpr, spl_m: tl.constexpr, spl_h: tl.constexpr,
+    si_m: tl.constexpr, si_n: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr, GROUP_SIZE: tl.constexpr, BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr, HEAD_DIM: tl.constexpr, NUM_SPLITS: tl.constexpr,
+):
+    sp = tl.program_id(0)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    query = (batch_group // NUM_KV_HEADS).to(tl.int64)
+
+    kv_len = tl.load(kv_lens + query).to(tl.int64)
+    row_topk = tl.minimum(topk, kv_len)
+    n_tiles = (row_topk + BLOCK_N - 1) // BLOCK_N
+    tiles_per_sp = (n_tiles + NUM_SPLITS - 1) // NUM_SPLITS
+    t_begin = sp * tiles_per_sp
+    t_end = tl.minimum(n_tiles, t_begin + tiles_per_sp)
+
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    h_mask = offs_h < GROUP_SIZE
+
+    if t_begin >= t_end:
+        tl.store(part_lse + sp * spl_s + query * spl_m + (group * GROUP_SIZE + offs_h) * spl_h,
+                 tl.full([BLOCK_M], -float("inf"), tl.float32), mask=h_mask)
+        return
+
+    q_values = tl.load(q + query * sq_m + (group * GROUP_SIZE + offs_h[:, None]) * sq_h + offs_d[None, :] * sq_d,
+                       mask=h_mask[:, None], other=0.0)
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    idx_row = indices + query * si_m
+
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for ti in range(t_begin, t_end):
+        current = ti * BLOCK_N + offs_n
+        token = tl.load(idx_row + current * si_n, mask=current < row_topk, other=-1)
+        valid = token >= 0
+        keys = tl.load(k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d, mask=valid[None, :], other=0.0)
+        values = tl.load(v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d, mask=valid[:, None], other=0.0)
+        keys = keys.to(q_values.dtype)
+        values = values.to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(probabilities.to(values.dtype), values, accumulator * alpha[:, None])
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+
+    lse = tl.where(normalizer > 0.0, max_value + tl.math.log2(tl.maximum(normalizer, 1e-30)), -float("inf"))
+    out_sp = accumulator / tl.maximum(normalizer[:, None], 1e-30)
+    tl.store(part_o + sp * spo_s + query * spo_m + (group * GROUP_SIZE + offs_h[:, None]) * spo_h + offs_d[None, :] * spo_d,
+             out_sp, mask=h_mask[:, None])
+    tl.store(part_lse + sp * spl_s + query * spl_m + (group * GROUP_SIZE + offs_h) * spl_h, lse, mask=h_mask)
+
+
+@triton.jit
+def _sparse_gqa_merge_kernel(
+    part_o, part_lse, out,
+    spo_s: tl.constexpr, spo_m: tl.constexpr, spo_h: tl.constexpr, spo_d: tl.constexpr,
+    spl_s: tl.constexpr, spl_m: tl.constexpr, spl_h: tl.constexpr,
+    so_m: tl.constexpr, so_h: tl.constexpr, so_d: tl.constexpr,
+    NUM_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, NUM_SPLITS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    h = pid % NUM_HEADS
+    m = pid // NUM_HEADS
+    offs_d = tl.arange(0, HEAD_DIM)
+    max_lse = -float("inf")
+    for sp in tl.static_range(NUM_SPLITS):
+        lse = tl.load(part_lse + sp * spl_s + m * spl_m + h * spl_h)
+        max_lse = tl.maximum(max_lse, lse)
+    acc = tl.zeros([HEAD_DIM], tl.float32)
+    denom = 0.0
+    for sp in tl.static_range(NUM_SPLITS):
+        lse = tl.load(part_lse + sp * spl_s + m * spl_m + h * spl_h)
+        w = tl.where(lse > -1e30, tl.math.exp2(lse - max_lse), 0.0)
+        # Empty splits never write their output; zero times stale NaN is still NaN.
+        po = tl.load(part_o + sp * spo_s + m * spo_m + h * spo_h + offs_d * spo_d,
+                     mask=lse != -float("inf"), other=0.0)
+        acc += w * po
+        denom += w
+    tl.store(out + m * so_m + h * so_h + offs_d * so_d, (acc / tl.maximum(denom, 1e-30)).to(out.dtype.element_ty))
+
+
+_SPLITK_WS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _splitk_ws(device: torch.device, heads: int, dim: int, splits: int = 8, max_rows: int = 16):
+    key = (device, heads, dim, splits)
+    ws = _SPLITK_WS.get(key)
+    if ws is None:
+        ws = (
+            torch.empty((splits, max_rows, heads, dim), device=device, dtype=torch.float32),
+            torch.empty((splits, max_rows, heads), device=device, dtype=torch.float32),
+        )
+        _SPLITK_WS[key] = ws
+    return ws
+
+
 def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor, pages: torch.Tensor, counts: torch.Tensor,
                      scale: float, *, optimized_prefill: bool = False, scales: tuple | None = None) -> torch.Tensor:
     """q [R, Hq, D] (bf16); k_pool/v_pool [num_pages, Hkv, D] (the FP8 pool, page size 1), or
@@ -204,6 +316,28 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
             out.stride(0), out.stride(1), pages.stride(0),
             NUM_KV_HEADS=kv_heads, GROUP_SIZE=group, BLOCK_M=max(16, triton.next_power_of_2(group)), BLOCK_N=block_n,
             HEAD_DIM=dim, num_warps=warps, num_stages=stages,
+        )
+        return out
+    if 1 <= rows <= 16 and pages.shape[-1] >= 256:
+        num_splits = 8
+        part_o, part_lse = _splitk_ws(q.device, heads, dim, num_splits, 16)
+        _sparse_gqa_splitk_kernel[(num_splits, rows * kv_heads)](
+            q, k_pool, v_pool, part_o, part_lse, pages, counts, scale, pages.shape[-1],
+            q.stride(0), q.stride(1), q.stride(2),
+            k_pool.stride(0), k_pool.stride(1), k_pool.stride(2),
+            v_pool.stride(0), v_pool.stride(1), v_pool.stride(2),
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2),
+            pages.stride(0), pages.stride(1),
+            NUM_KV_HEADS=kv_heads, GROUP_SIZE=group, BLOCK_M=max(16, triton.next_power_of_2(group)),
+            BLOCK_N=32, HEAD_DIM=dim, NUM_SPLITS=num_splits, num_warps=4, num_stages=2,
+        )
+        _sparse_gqa_merge_kernel[(rows * heads,)](
+            part_o, part_lse, out,
+            part_o.stride(0), part_o.stride(1), part_o.stride(2), part_o.stride(3),
+            part_lse.stride(0), part_lse.stride(1), part_lse.stride(2),
+            out.stride(0), out.stride(1), out.stride(2),
+            NUM_HEADS=heads, HEAD_DIM=dim, NUM_SPLITS=num_splits, num_warps=4,
         )
         return out
     cu_q = torch.arange(rows + 1, dtype=torch.int32, device=q.device)

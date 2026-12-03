@@ -8,6 +8,7 @@ import torch
 from hibana.target import DEFAULT_TARGET
 
 from hibana.engine.config import current
+from hibana.model.flashnext.attention import QSA_GUIDE
 from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerContext, ProposerRequirements
 from hibana.engine.rejection import DraftColumns, Proposal
 
@@ -18,11 +19,23 @@ class MtpState:
     last_hidden: torch.Tensor | None = None
     pending_token: int | None = None
     pending_hidden: torch.Tensor | None = None
+    qsa_guide_pages: torch.Tensor | None = None
 
 
 def draft_argmax(head, hidden: torch.Tensor) -> torch.Tensor:
     """The head's draft token through its draft head (`proposers/draft_head.py`): the target's own head by default."""
     return head.draft_head.argmax(head.head_input(hidden))
+
+
+def rope_positions(req, start: int, end: int, device) -> torch.Tensor:
+    """The rotary position of each physical position in [start, end), int64. Physical for text; for an image request its
+    M-RoPE temporal axis (model/flashnext/vision_positions.py: text after an image is p + delta). The draft KV stays
+    addressed by physical pages; only its rotation changes. Exact for text and generated positions, approximate inside
+    an image's span (the drafter sees one temporal coordinate per image token; this affects acceptance only)."""
+    if not getattr(req, "media", None):
+        return torch.arange(start, end, dtype=torch.int64, device=device)
+    from hibana.model.flashnext.vision_positions import request_positions
+    return torch.tensor(request_positions(req, start, end)[0], dtype=torch.int64, device=device)
 
 
 CANDIDATES = 16  # a sampled MTP draft's law lives on the draft head's 16 best tokens (the 2-bit head's rescored shortlist)
@@ -96,6 +109,11 @@ class MtpProposer:
         self.with_confidence = current().trace_confidence
         cfg = current()
         self.sample = cfg.mtp_sample  # read once here: the draft graphs capture the candidates' outputs
+        self.qsa_guide = cfg.mtp_qsa_guide and cfg.spec_policy != "budget"
+        self.qsa_guide_local = cfg.mtp_qsa_guide_local
+        self.qsa_guide_width = cfg.mtp_qsa_guide_width
+        self.qsa_guide_min_context = cfg.mtp_qsa_guide_min_context
+        self._qsa_guide_logged = False
         self.sample_width = CANDIDATES
         self._rows = None  # a sampled round's `draft_rows`
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
@@ -160,7 +178,7 @@ class MtpProposer:
                 hid = torch.cat([state.last_hidden.unsqueeze(0), norm_rows[:n - 1]], dim=0)
             else:
                 hid = norm_rows[first - start - 1:n - 1]
-            pos = torch.arange(first, end, dtype=torch.int64, device=self.context.device)
+            pos = rope_positions(req, first, end, self.context.device)
             pages = req.pages[first:end]
             self.head.write_kv(toks, hid, pos, pages)
             state.draft_pos = end
@@ -198,7 +216,11 @@ class MtpProposer:
             full.append(torch.cat([req.pages[1:pos], pages[i, :depth]]))
         # each step's positions and pages, [depth, batch], so a step's row is a contiguous view and not a launch
         steps = torch.arange(depth, dtype=inputs.positions.dtype, device=inputs.positions.device).unsqueeze(1)
-        positions = inputs.positions.unsqueeze(0) + steps
+        base = inputs.positions
+        if any(getattr(r, "media", None) for r in requests):  # an image request's drafts rotate by its M-RoPE position
+            base = torch.tensor([int(rope_positions(r, r.context_len - 1, r.context_len, base.device)[0]) for r in requests],
+                                dtype=base.dtype, device=base.device)
+        positions = base.unsqueeze(0) + steps
         step_pages = pages[:, :depth].t().contiguous()
         sampled = self.sample and any(not r.params.greedy for r in requests)
         laws, supports = [], []
@@ -207,7 +229,21 @@ class MtpProposer:
         drafts, confs = [], []
         hidden, token = torch.cat(hids), inputs.tokens
         for j in range(1, depth + 1):
-            kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
+            kv = []
+            for f, r in zip(full, requests):
+                attended = f[:r.context_len - 2 + j]
+                state = self._state(r)
+                guide = state.qsa_guide_pages
+                if (self.qsa_guide and guide is not None and not getattr(r, "media", None)
+                        and r.context_len > self.qsa_guide_min_context and attended.shape[0] > self.qsa_guide_local):
+                    recent = attended[-self.qsa_guide_local:]
+                    if guide.dtype != recent.dtype:
+                        guide = guide.to(recent.dtype)
+                    attended = torch.cat([guide, recent])
+                    if not self._qsa_guide_logged:
+                        print(f"qsa guide draft active width {int(guide.shape[0])}", flush=True)
+                        self._qsa_guide_logged = True
+                kv.append(attended)
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
             if sampled:
                 token = self._draw(cand, requests, j - 1, laws, supports)
@@ -281,13 +317,33 @@ class MtpProposer:
             self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
             offset += len(tokens)
 
+    def _capture_qsa_guide(self, req, features, row: int, count: int) -> None:
+        if not self.qsa_guide or getattr(req, "media", None) or req.context_len <= self.qsa_guide_min_context:
+            return
+        norm = features.norm
+        if norm is None or norm.ndim < 3:
+            return
+        batch, steps = int(norm.shape[0]), int(norm.shape[1])
+        need = batch * steps
+        candidates = [(rows, entry) for (rows, width), entry in QSA_GUIDE.items()
+                      if width == steps and rows >= need and rows % steps == 0]
+        if not candidates:
+            return
+        rows, entry = min(candidates, key=lambda item: item[0])
+        flat = row * steps + min(count - 1, steps - 1)
+        if flat >= entry[0].shape[0]:
+            return
+        state = self._state(req)
+        state.qsa_guide_pages = entry[0][flat, :self.qsa_guide_width].clone()
+
     def _accepted(self, req, emitted, features, row, inputs):
         state = self._state(req)
         count = len(emitted)
+        self._capture_qsa_guide(req, features, row, count)
         start, end = req.committed_len - count, req.committed_len
         norm = features.norm[row, :count]
         hidden = torch.cat([state.pending_hidden, norm[:count - 1]])
-        positions = torch.arange(start, end, dtype=torch.int64, device=self.context.device)
+        positions = rope_positions(req, start, end, self.context.device)
         # Preserve each row's projection shape/rounding. Accepted draft KV must
         # be target-conditioned, including the fully accepted bonus input.
         self.head.write_kv(inputs, hidden, positions, req.pages[start:end])
@@ -304,7 +360,8 @@ class MtpProposer:
             b, w, d = self.context.max_batch, self.head.hidden_width, self.context.device
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
                         "rows": torch.zeros((b, self.k + 1, w), dtype=torch.bfloat16, device=d),
-                        "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d)}
+                        "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
+                        "guide": torch.zeros((b, self.qsa_guide_width), dtype=torch.int32, device=d)}
         return self._fb
 
     def accepted_prepare(self, requests):
@@ -343,6 +400,11 @@ class MtpProposer:
         self.head.write_kv(tokens[:b * steps], hidden, positions, write)
         fb["rows"][:b, :steps].copy_(rows)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
+        if self.qsa_guide:
+            entry = QSA_GUIDE.get((b * steps, steps))
+            if entry is not None:
+                guide_rows = torch.arange(b, device=starts.device) * steps + (counts - 1).clamp(min=0)
+                fb["guide"][:b].copy_(entry[0][guide_rows, :self.qsa_guide_width])
 
     def accepted_publish(self, requests, emitted):
         """The host half of `_accepted` after the device feedback pass landed: the pending input."""
@@ -354,6 +416,9 @@ class MtpProposer:
             if not 1 <= count <= self.k + 1 or state.draft_pos != req.committed_len - count:
                 raise ValueError("MTP feedback does not follow the pending input")
             state.last_hidden = last[i]
+            if (self.qsa_guide and not getattr(req, "media", None)
+                    and req.context_len > self.qsa_guide_min_context):
+                state.qsa_guide_pages = fb["guide"][i].clone()
             state.pending_token = None if req.finished else int(tokens[-1])
             state.pending_hidden = None if req.finished else last[i:i + 1]
             state.draft_pos = req.committed_len

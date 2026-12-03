@@ -105,8 +105,8 @@ def test_a_request_alone_takes_the_minimum_cap():
     assert 16 < len(got) <= 48
 
 
-@pytest.mark.parametrize("rows,steps", [(5, 5), (20, 1), (320, 5)])
-def test_graph_replay(rows, steps):
+@pytest.mark.parametrize("rows,steps,launches", [(5, 5, 3), (8, 8, 3), (9, 9, 3), (20, 1, 4), (320, 5, 4)])
+def test_graph_replay(rows, steps, launches):
     from cuda.bindings import runtime
     n = rows // steps
     feeds = [(router_logits(rows, 1, shared=1.0), torch.arange(1, n + 1, dtype=torch.int32))]
@@ -117,7 +117,7 @@ def test_graph_replay(rows, steps):
     with torch.cuda.graph(graph):
         ids, w = fk.route_budget(lg, K, 4, 64, slots, steps, per_request=12)
     err, _, nodes = runtime.cudaGraphGetNodes(graph.raw_cuda_graph(), 0)
-    assert err == runtime.cudaError_t.cudaSuccess and nodes == 4  # the four launches: no memset, no host work
+    assert err == runtime.cudaError_t.cudaSuccess and nodes == launches
     for logits, sl in feeds:
         lg.copy_(logits)
         slots.copy_(sl)

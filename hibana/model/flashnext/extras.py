@@ -69,7 +69,11 @@ class FlashNextExtras:
     def _history(self, req, start: int) -> list[int]:
         """The two tokens before absolute position `start` of the request (EOS before the sequence)."""
         full = req.prompt_ids + req.output_ids
-        return [full[i] if i >= 0 else self.eos for i in (start - 2, start - 1)]
+        history = [full[i] if i >= 0 else self.eos for i in (start - 2, start - 1)]
+        vision = getattr(getattr(self, "model", None), "vision", None)
+        if getattr(req, "media", ()) and vision is not None:
+            history = [token if token >= 0 else vision.image_token for token in history]
+        return history
 
     def _decode_rows(self, reqs) -> torch.Tensor:
         """Table rows for each request's pending decode token (host gather) -> device uint8 [B, heads, row_bytes]."""
@@ -138,7 +142,11 @@ class FlashNextExtras:
             if req in self._prefetched or end >= len(req.prompt_ids):
                 continue
             self._prefetched.add(req)
-            ids = torch.tensor(req.prompt_ids[end:], dtype=torch.int64)
+            raw = req.prompt_ids[end:]
+            vision = getattr(getattr(self, "model", None), "vision", None)
+            if getattr(req, "media", ()) and vision is not None:
+                raw = [token if token >= 0 else vision.image_token for token in raw]
+            ids = torch.tensor(raw, dtype=torch.int64)
             history = torch.tensor(self._history(req, end), dtype=torch.int64)
             self.ple.table.prefetch(self.ple.ngram_ids(ids, history, self.eos).numpy())
 

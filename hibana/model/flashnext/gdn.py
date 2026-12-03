@@ -4,7 +4,17 @@ and a sigmoid output gate (`output_gate_type`)."""
 
 from __future__ import annotations
 
+import os
 import torch
+
+_GDN_Z_STREAM = None
+
+
+def _get_gdn_z_stream(device: torch.device) -> torch.cuda.Stream:
+    global _GDN_Z_STREAM
+    if _GDN_Z_STREAM is None:
+        _GDN_Z_STREAM = torch.cuda.Stream(device=device)
+    return _GDN_Z_STREAM
 
 from hibana.kernels.fla.layernorm_gated import rms_norm_gated
 from hibana.model.flashnext.linear import TrunkLinear
@@ -64,6 +74,54 @@ class FlashNextGdn(GatedDeltaNet):
             z = self.in_z(x)
         b, a = self._project_ba(x)
         return mixed_qkv, z, b, a
+
+    def verify(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
+        rows = x.reshape(-1, x.shape[-1]).shape[0]
+        if not (x.is_cuda and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows) and os.environ.get("HIBANA_GDN_CONV_OVERLAP", "1") != "0"):
+            return super().verify(x, ctx, x_q)
+        from hibana.kernels import w3
+        from hibana.kernels.verify_conv import verify_convolve
+        from hibana.model.gdn import _window, window_verify, gdn_verify, fused_sigmoid_gating_delta_rule_update
+        flat = x.reshape(-1, x.shape[-1]).contiguous()
+        xq, xs = w3.quant_groups(flat)
+        main = torch.cuda.current_stream(x.device)
+        side = _get_gdn_z_stream(x.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            z = w3.w3_linear(xq, self.in_z.w3, xs).reshape(*x.shape[:-1], self.in_z.out_features)
+            b, a = self._project_ba(x)
+        mixed_qkv = w3.w3_linear(xq, self.in_qkv.w3, xs).reshape(*x.shape[:-1], self.in_qkv.out_features)
+        s_len = ctx.verify_steps
+        ragged = ctx.verify_rows_seq is not None
+        conv_states = ctx.state_pool.conv[self.layer_id]
+        ssm_states = ctx.state_pool.ssm[self.layer_id]
+        conv = verify_convolve(mixed_qkv, conv_states, self.conv_weight, ctx.seq_slots,
+                               ctx.verify_conv_windows[self.layer_id], s_len,
+                               rows_seq=ctx.verify_rows_seq, rows_pos=ctx.verify_rows_pos)
+        q, k, v = self._split_heads(conv.reshape(1, mixed_qkv.shape[0], self.conv_dim))
+        main.wait_stream(side)
+        window = _window(ctx)
+        if window is not None:
+            ring = ctx.verify_replay[self.layer_id]
+            core = window_verify(window.layout, window.layer[self.layer_id], q, k, v, a, b, self.A_log, self.dt_bias,
+                                 ctx.seq_slots, s_len, ring["ring_k"], ring["ring_u"], ring["ring_g"],
+                                 norm=self._window_norm(z), cu_seqlens=ctx.cu_seqlens if ragged else None)
+            return self._window_out(core, z, x.shape[0], verify=True)
+        cuda = self.cuda_verify and gdn_verify.supports(k, v, ssm_states)
+        recurrence = gdn_verify.verify if cuda else fused_sigmoid_gating_delta_rule_update
+        core = recurrence(
+            A_log=self.A_log, dt_bias=self.dt_bias, softplus_beta=1.0, softplus_threshold=20.0,
+            q=q, k=k, v=v, a=a, b=b,
+            initial_state_source=ssm_states, initial_state_indices=ctx.seq_slots,
+            use_qk_l2norm_in_kernel=True, cu_seqlens=ctx.cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=ctx.inter_ssm.get(self.layer_id),
+            intermediate_state_indices=ctx.verify_scratch,
+            cache_steps=s_len,
+            ring_uses_scratch=bool(ctx.verify_replay),
+            **ctx.verify_replay.get(self.layer_id, {}),
+        )
+        return self._finish(core, z, x.shape[0], verify=True)
 
     def _window_norm(self, z):
         """The window kernel's epilogue: the gated RMS norm with this model's gate, then the input quantization of the out

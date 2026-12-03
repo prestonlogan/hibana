@@ -32,12 +32,20 @@ the round takes the host path.
 
 from __future__ import annotations
 
+from hibana.engine.think_guard import (
+    _CLOSE_ID as _TG_CLOSE_ID,
+    apply_think_guard as _apply_think_guard,
+    think_close_bias as _think_close_bias,
+)
+
+
 import time
 
 import torch
 
 from hibana.engine import graph_set
 from hibana.engine.accept import MAX_STOPS, accept_block
+from hibana.engine.rejection import gate_slots
 
 def enabled() -> bool:
     """HIBANA_DEVICE_ACCEPT."""
@@ -108,6 +116,8 @@ class AcceptGraphs:
             "rng": torch.zeros((b, 2), dtype=torch.int64, device=d),
             "host_params": torch.zeros((b, 8), dtype=torch.float32, pin_memory=pin),
             "host_rng": torch.zeros((b, 2), dtype=torch.int64, pin_memory=pin),
+            "think_bias": torch.zeros((b, 1), dtype=torch.bfloat16, device=d),
+            "host_think_bias": torch.zeros((b, 1), dtype=torch.bfloat16, pin_memory=pin),
             "z_s": torch.zeros((b, s), dtype=torch.int64, device=d),
             "flags_s": torch.zeros((b, k), dtype=torch.int64, device=d),
             "fit": torch.zeros(b, dtype=torch.int32, device=d),
@@ -124,6 +134,8 @@ class AcceptGraphs:
         vst = self.vg._st[b]
         s = self.s
         logits = vst["logits"][:b * s].view(b, s, -1)
+        with torch.inference_mode():
+            logits[:, :, _TG_CLOSE_ID].add_(st["think_bias"])
         values, index = logits.topk(SAMPLED_CANDIDATES, dim=-1)
         y = st["y"]
         accepted, correction, flags, fit = verify_candidates(values, index, y, st["params"], st["rng"], st["q"], st["support"])
@@ -207,10 +219,16 @@ class AcceptGraphs:
                 p = r.params
                 hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k), p.top_p
                 if p.relaxed:
-                    hp[i, 3], hp[i, 5] = 1.0, p.soft_scale
+                    hp[i, 3] = 1.0
+                    hp[i, 4], hp[i, 5], hp[i, 6], hp[i, 7] = gate_slots(p)
                 hr[i, 0], hr[i, 1] = r.rng_seed, o
             st["params"].copy_(hp, non_blocking=True)
             st["rng"].copy_(hr, non_blocking=True)
+            hb = st["host_think_bias"]
+            hb.zero_()
+            for i, r in enumerate(reqs):
+                hb[i, 0] = _think_close_bias(r)
+            st["think_bias"].copy_(hb, non_blocking=True)
             st["y"][:b].copy_(y[:, :k])
             if size > b:
                 st["y"][b:].zero_()
@@ -275,7 +293,7 @@ class AcceptGraphs:
         for i, r in enumerate(reqs):
             row = packet[i]
             y_l, z_l, a, count, flags = row[:k], row[k:k + s], row[k + s], row[k + s + 1], row[k + s + 2:]
-            emitted = (y_l[:a] + [z_l[a]])[:count]
+            emitted = _apply_think_guard(r, (y_l[:a] + [z_l[a]])[:count])
             assert len(emitted) == count and not r.finished
             outputs.append(emitted)
             if r.trace_rounds is not None:

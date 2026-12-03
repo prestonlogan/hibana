@@ -6,8 +6,19 @@ row attends over the pages its indexer selected (`kernels/qsa/attention.py`)."""
 
 from __future__ import annotations
 
+import os
 import torch
 
+_QKV_STREAM = None
+
+
+def _get_qkv_stream(device: torch.device) -> torch.cuda.Stream:
+    global _QKV_STREAM
+    if _QKV_STREAM is None:
+        _QKV_STREAM = torch.cuda.Stream(device=device)
+    return _QKV_STREAM
+
+from hibana.engine.config import current
 from hibana.kernels import ops
 from hibana.model.attention import Attention
 from hibana.model.flashnext.indexer import FlashNextIndexer
@@ -15,6 +26,18 @@ from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.norm import GemmaRMSNorm
 from hibana.weights.sharding import REPLICATED, ROW_PARALLEL, ColumnParallel
 
+
+
+QSA_GUIDE = {}
+
+
+def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
+    cfg = current()
+    if selected is not None and steps and cfg.mtp_qsa_guide and layer_id == cfg.qsa_guide_layer:
+        rows = int(selected[0].shape[0])
+        if (rows, steps) not in QSA_GUIDE:
+            print(f"qsa guide stash layer {layer_id} rows {rows} steps {steps}", flush=True)
+        QSA_GUIDE[rows, steps] = selected
 
 class FlashNextAttention(Attention):
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, rope, ragged: ops.RaggedAttention, target, precision: str,
@@ -45,6 +68,8 @@ class FlashNextAttention(Attention):
         return self.qkv.bytes + self.o.bytes + (self.indexer.bytes if self.indexer is not None else 0)
 
     def forward(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
+        if ctx.mrope_positions is not None:
+            return self._multimodal_forward(x, ctx)
         if self.indexer is None:
             return super().forward(x, ctx, x_q)
         token_pages = ctx.out_pages if ctx.mode == "decode" else ctx.pages
@@ -52,13 +77,33 @@ class FlashNextAttention(Attention):
         if side is None or side.qsa_seqs is None:  # graph replay (or no indexer bookkeeping)
             if side is None or side.qsa_members is None:
                 return super().forward(x, ctx, x_q)
+            if x.is_cuda and os.environ.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0":
+                main = torch.cuda.current_stream(x.device)
+                side = _get_qkv_stream(x.device)
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    q, k, v, gate = self._qkv(x, ctx.rope())
+                selected = self.indexer.replay(x, ctx, token_pages)
+                main.wait_stream(side)
+                stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
+                if selected is None:
+                    if ctx.mode == "decode":
+                        ctx.kv_pool.write(self.layer_id, token_pages, k, v)
+                        attn = ctx.decode_wrapper.run(q, ctx.kv_pool.cache(self.layer_id),
+                                                      kv_cache_sf=ctx.kv_pool.scales(self.layer_id)).view(x.shape[0], self.q_size)
+                    else:
+                        attn = self._prefill_attention(q, k, v, ctx)
+                    return self._finish(attn, gate)
+                return self._sparse(q, k, v, gate, selected, ctx, token_pages)
             selected = self.indexer.replay(x, ctx, token_pages)
+            stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
             if selected is None:  # every row inside the budget: dense attention
                 return super().forward(x, ctx, x_q)
-            q, k, v, gate = self._qkv(x, ctx.positions)
+            q, k, v, gate = self._qkv(x, ctx.rope())
             return self._sparse(q, k, v, gate, selected, ctx, token_pages)
-        q, k, v, gate = self._qkv(x, ctx.positions)
+        q, k, v, gate = self._qkv(x, ctx.rope())
         selected = self.indexer.run(x, ctx, token_pages)
+        stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
         if selected is None:  # every row sees at most the budget: the dense path is exact
             if ctx.mode == "decode":
                 ctx.kv_pool.write(self.layer_id, token_pages, k, v)
@@ -68,6 +113,35 @@ class FlashNextAttention(Attention):
                 attn = self._prefill_attention(q, k, v, ctx)
             return self._finish(attn, gate)
         return self._sparse(q, k, v, gate, selected, ctx, token_pages)
+
+    def _multimodal_forward(self, x: torch.Tensor, ctx) -> torch.Tensor:
+        """Eager Qwen M-RoPE path. Physical positions still drive QSA/page logic."""
+        from hibana.kernels.qk_norm_rope import qk_norm_rope
+        from hibana.model.flashnext.vision_positions import rotary_rows
+        if ctx.mode not in ("prefill", "decode", "verify"):
+            raise ValueError(f"multimodal attention does not run mode {ctx.mode}")
+        qkv = self.qkv(x)
+        t = qkv.shape[0]
+        gate = qkv[:, :self.q_size * 2].view(t, self.num_heads, 2 * self.head_dim)[..., self.head_dim:]
+        rows = rotary_rows(self.rope.cos_sin, ctx.mrope_positions)
+        q, k = qk_norm_rope(qkv, torch.arange(t, dtype=torch.int64, device=x.device), rows,
+                             self.q_norm.weight, self.k_norm.weight, self.num_heads, self.num_kv_heads,
+                             self.head_dim, self.rope.rotary_dim, self.eps)
+        v = qkv[:, self.q_size * 2 + self.kv_size:].view(t, self.num_kv_heads, self.head_dim).contiguous()
+        token_pages = ctx.out_pages if ctx.mode == "decode" else ctx.pages
+        if self.indexer is not None:
+            if ctx.extras is None or ctx.extras.qsa_seqs is None:
+                raise ValueError("multimodal attention requires eager QSA sequence metadata")
+            selected = self.indexer.run(x, ctx, token_pages)
+            if selected is not None:
+                return self._sparse(q, k, v, gate, selected, ctx, token_pages)
+        if ctx.mode == "decode":
+            ctx.kv_pool.write(self.layer_id, token_pages, k, v)
+            attn = ctx.decode_wrapper.run(q, ctx.kv_pool.cache(self.layer_id),
+                                         kv_cache_sf=ctx.kv_pool.scales(self.layer_id)).view(t, self.q_size)
+        else:
+            attn = self._prefill_attention(q, k, v, ctx)
+        return self._finish(attn, gate)
 
     def _sparse(self, q, k, v, gate, selected, ctx, token_pages) -> torch.Tensor:
         from hibana.kernels.qsa import sparse_attention

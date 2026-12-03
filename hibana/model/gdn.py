@@ -172,9 +172,32 @@ class GatedDeltaNet:
                 q=q, k=k, v=v, g=g, beta=beta,
                 state=ssm_states, plan=plan, triton_kernel=chunk_gated_delta_rule,
             )
-        # The quantized window uses the Triton prefill: its packed
-        # FP32 scratch slots and entering-chunk snapshots have separate indices
-        # from the persistent pool; the CuTe dispatcher handles FP32 pools only.
+        views = window.layer[self.layer_id]
+        from hibana.kernels.gdn_prefill import backend as gdn_prefill_backend
+        if t >= 256 and gdn_prefill_backend(q, k, v, ssm_states) == "cute":
+            from hibana.kernels.fla.l2norm import l2norm_fwd
+            from hibana.kernels.cute.gdn.delta_rule_sm120 import delta_rule_prefill_dsl
+            packed = ssm_states.contiguous()
+            snapshots = torch.empty(
+                (plan.checkpoint_count, *packed.shape[1:]), device=device, dtype=torch.float32,
+            ) if plan.checkpoint_count else None
+            out = torch.empty_like(v[0])
+            delta_rule_prefill_dsl(
+                out, packed, l2norm_fwd(q.contiguous())[0],
+                l2norm_fwd(k.contiguous())[0], v[0].contiguous(), packed,
+                g[0].exp().contiguous(), beta[0].float().contiguous(),
+                plan.cute_cu_seqlens, q.shape[-1] ** -0.5,
+                state_checkpoints=snapshots,
+                checkpoint_cu_starts=plan.checkpoint_cu_starts if snapshots is not None else None,
+                checkpoint_every_n_tokens=plan.checkpoint_interval,
+                chunk_size=32, coalesced_state_io=True,
+                indexed_checkpoints=True,
+            )
+            quantize(window.layout, views, packed, plan.cache_indices)
+            if snapshots is not None:
+                quantize(window.layout, views, snapshots.index_select(0, plan.checkpoint_indices),
+                         plan.checkpoint_destinations.to(torch.int32))
+            return out.unsqueeze(0)
         core, _, h = chunk_gated_delta_rule(
             q=q, k=k, v=v, g=g, beta=beta,
             initial_state=ssm_states,
@@ -185,7 +208,6 @@ class GatedDeltaNet:
             use_qk_l2norm_in_kernel=True,
         )
         # h[0, c] is the state entering chunk c, laid out per sequence.
-        views = window.layer[self.layer_id]
         quantize(window.layout, views, ssm_states, plan.cache_indices)
         if plan.checkpoints:
             quantize(window.layout, views, h[0, [chunk for _, _, chunk in plan.checkpoints]],

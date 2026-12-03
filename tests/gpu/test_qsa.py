@@ -8,19 +8,28 @@ import torch
 
 
 
-def test_sparse_attention_matches_torch():
-    from hibana.kernels.qsa import sparse_attention
+@pytest.mark.parametrize("rows", [9, 40])
+def test_sparse_attention_matches_torch(rows, monkeypatch):
+    from hibana.kernels.qsa import attention, sparse_attention
     g = torch.Generator(device="cuda").manual_seed(0)
-    pages, heads, kv_heads, dim, rows, width = 3000, 24, 2, 256, 40, 2051
+    pages, heads, kv_heads, dim, width = 3000, 24, 2, 256, 2051
     k_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
     v_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
     q = torch.randn(rows, heads, dim, generator=g, device="cuda").to(torch.bfloat16)
     counts = torch.randint(1, width + 1, (rows,), generator=g, device="cuda").to(torch.int32)
+    if rows == 9:
+        counts[:4] = torch.tensor([0, 32, 193, 2048], dtype=torch.int32, device=q.device)
+        monkeypatch.setattr(attention, "_SPLITK_WS", {})
+        part_o, _ = attention._splitk_ws(q.device, heads, dim)
+        part_o.fill_(torch.nan)
     sel = torch.full((rows, width), -1, dtype=torch.int32, device="cuda")
     for r in range(rows):
         sel[r, : counts[r]] = torch.randperm(pages, generator=g, device="cuda")[: counts[r]].to(torch.int32)
     out = sparse_attention(q, k_pool, v_pool, sel, counts, dim ** -0.5)
     for r in range(rows):
+        if counts[r] == 0:
+            assert torch.equal(out[r], torch.zeros_like(out[r]))
+            continue
         idx = sel[r, : counts[r]].long()
         k = k_pool[idx].float().repeat_interleave(heads // kv_heads, dim=1)  # [n, heads, dim]
         v = v_pool[idx].float().repeat_interleave(heads // kv_heads, dim=1)

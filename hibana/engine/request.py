@@ -9,6 +9,7 @@ from enum import Enum
 import torch
 
 from hibana.engine.sampler import SamplingParams
+from hibana.engine import think_close
 from hibana.cache.request_state import RequestState
 
 
@@ -87,6 +88,7 @@ class Request(RequestState):
             self.t_first_token = time.perf_counter()
             self.state = State.RUNNING
         self.output_ids.append(token)
+        think_close.note(self, token)
         if self.grammar is not None and not self.grammar.accept(token):
             self._finish("grammar")  # every path masks by the grammar, so this means a bug, not model output
         elif not self.params.ignore_eos and token in self.params.stop_token_ids:

@@ -246,7 +246,7 @@ def dequantize(w3: W3Weight) -> torch.Tensor:
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
@@ -267,6 +267,8 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (14336, 5120, 16): 1, (14336, 5120, 32): 1, (14336, 5120, 64): 1,
     (4096, 5120, 16): 4, (4096, 5120, 32): 4, (4096, 5120, 64): 2,
     (5120, 4096, 16): 4, (5120, 4096, 32): 1, (5120, 4096, 64): 2,
+    # Flash-Next trunk decode/verify shape tuned on GB10 (48 SMs)
+    (13312, 2560, 16): 4,
 }
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 
@@ -315,11 +317,12 @@ def wide_for(n: int, k: int, m: int) -> tuple[int, int] | None:
 
 
 def _workspace(device: torch.device, floats: int, blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
-    ws, counters = _WORKSPACE.get(device, (None, None))
+    key = (device, torch.cuda.current_stream(device).cuda_stream) if device.type == "cuda" else device
+    ws, counters = _WORKSPACE.get(key, (None, None))
     if ws is None or ws.numel() < floats or counters.numel() < blocks:
         ws = torch.empty(max(floats, 8 << 20), dtype=torch.float32, device=device)
         counters = torch.zeros(max(blocks, 4096), dtype=torch.int32, device=device)
-        _WORKSPACE[device] = (ws, counters)
+        _WORKSPACE[key] = (ws, counters)
     return ws, counters
 
 

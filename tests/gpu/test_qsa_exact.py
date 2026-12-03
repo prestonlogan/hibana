@@ -90,6 +90,9 @@ def test_topk_matches_torch(kind, cols, monkeypatch):
     counts = torch.empty(rows, dtype=torch.int32, device="cuda")
     load_exact_scorer().topk_pages_long(scores, table, base.long(), positions.long(), pages, counts)
     assert torch.equal(counts, want[1]) and torch.equal(pages, want[0])
+    scores.masked_fill_(torch.arange(cols, device="cuda")[None, :] >= visible[:, None], 1e9)
+    load_exact_scorer().topk_pages_visible(scores, table, base.long(), positions.long(), pages, counts)
+    assert torch.equal(counts, want[1]) and torch.equal(pages, want[0])
 
 
 @pytest.mark.parametrize("prefix,length", [(40960, 1024), (2048, 2048)])

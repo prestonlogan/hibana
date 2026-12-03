@@ -244,6 +244,7 @@ __device__ __forceinline__ void for_keys(const float* row, int cols, F f) {
   }
 }
 
+template <bool VisibleOnly>
 __global__ __launch_bounds__(LT) void topk_long_kernel(
     const float* __restrict__ scores, int64_t stride, int cols, const int32_t* __restrict__ table,
     const int64_t* __restrict__ base, const int64_t* __restrict__ positions, int32_t* pages, int32_t* counts) {
@@ -256,6 +257,7 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
   const int t = threadIdx.x, lane = t % 32, warp = t / 32;
   const int64_t row = blockIdx.x;
   const float* srow = scores + row * stride;
+  if constexpr (VisibleOnly) cols = min(cols, max(0, static_cast<int>((positions[row] + 1) / 4)));
   for (int i = t; i < BINS; i += LT) hist[i] = 0;
   for (int i = t; i < TOP; i += LT) winners[i] = 0;
   for (int i = t; i < WIDTH; i += LT) pages[row * WIDTH + i] = -1;
@@ -393,13 +395,14 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
   if (t == 0) counts[row] = target * 4 + tail;
 }
 
+template <bool VisibleOnly>
 void topk_pages_long(tvm::ffi::TensorView scores, tvm::ffi::TensorView table, tvm::ffi::TensorView base,
                      tvm::ffi::TensorView positions, tvm::ffi::TensorView pages, tvm::ffi::TensorView counts) {
   const auto dev = scores.device();
   tvm::ffi::CUDADeviceGuard guard(dev.device_id);
   auto stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(dev.device_type, dev.device_id));
   if (!scores.size(0)) return;
-  topk_long_kernel<<<scores.size(0), LT, 0, stream>>>(
+  topk_long_kernel<VisibleOnly><<<scores.size(0), LT, 0, stream>>>(
       static_cast<const float*>(scores.data_ptr()), scores.stride(0), scores.size(1),
       static_cast<const int32_t*>(table.data_ptr()), static_cast<const int64_t*>(base.data_ptr()),
       static_cast<const int64_t*>(positions.data_ptr()), static_cast<int32_t*>(pages.data_ptr()),
@@ -409,4 +412,5 @@ void topk_pages_long(tvm::ffi::TensorView scores, tvm::ffi::TensorView table, tv
 }
 }  // namespace qsa_exact
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(score, qsa_exact::score);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(topk_pages_long, qsa_exact::topk_pages_long);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(topk_pages_long, qsa_exact::topk_pages_long<false>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(topk_pages_visible, qsa_exact::topk_pages_long<true>);

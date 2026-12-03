@@ -29,8 +29,14 @@ TACTICS = {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25)}
 FP8_ROWS = 2048
 FP8_ALGOS = {(10240, 5120): 2, (6144, 5120): 2, (5120, 6144): 2, (14336, 5120): 0,
              (10240, 320): 3, (320, 10240): 0, (10240, 2560): 2, (6144, 2560): 3, (2560, 6144): 2, (13312, 2560): 2,
-             (2560, 640): 1}
-_fp8_checked: dict[tuple[int, int], bool] = {}
+             (2560, 640): 1,
+             (8192, 2560): 3, (4096, 2560): 1, (2560, 4096): 8}
+FP8_ALGOS_BY_ROWS: dict[int, dict[tuple[int, int], int]] = {
+    2048: FP8_ALGOS,
+    4096: {(8192, 2560): 2, (4096, 2560): 3, (2560, 4096): 7, (13312, 2560): 0, (320, 10240): 4, (1280, 2560): 2, (2560, 640): 15},
+    8192: {(8192, 2560): 1, (320, 10240): 1, (1280, 2560): 7, (2560, 640): 11},
+}
+_fp8_checked: dict[tuple[int, int, int], bool] = {}
 
 
 def tactic(m: int, n: int, k: int) -> int | None:
@@ -65,18 +71,21 @@ def _fp8_runner():
 def fp8_gemm(x_q: torch.Tensor, weight: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor) -> torch.Tensor | None:
     """x_q [M, K] @ weight [N, K]^T in FP8 with per-tensor scales, BF16 out, through the chosen cuBLASLt algorithm;
     None for torch._scaled_mm."""
+    m = x_q.shape[0]
     n, k = weight.shape
-    algo = FP8_ALGOS.get((n, k))
-    if algo is None or x_q.shape[0] != FP8_ROWS or _fp8_checked.get((n, k)) is False:
+    table = FP8_ALGOS_BY_ROWS.get(m)
+    algo = table.get((n, k)) if table is not None else None
+    key = (m, n, k)
+    if algo is None or _fp8_checked.get(key) is False:
         return None
     from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE, _get_cache_buf
-    out = torch.empty((1, FP8_ROWS, n), device=x_q.device, dtype=torch.bfloat16)
+    out = torch.empty((1, m, n), device=x_q.device, dtype=torch.bfloat16)
     workspace = _get_cache_buf("bmm_fp8_workspace", DEFAULT_WORKSPACE_SIZE, x_q.device)
     _fp8_runner().forward([x_q[None], weight.t()[None], scale_a.reshape(()), scale_b.reshape(()), out, workspace], tactic=algo)
-    if (n, k) not in _fp8_checked:  # once per shape: the same bits as the default dispatch, or keep the default
+    if key not in _fp8_checked:  # once per shape: the same bits as the default dispatch, or keep the default
         reference = torch._scaled_mm(x_q, weight.t(), scale_a=scale_a.reshape(1, 1), scale_b=scale_b.reshape(1, 1),
                                      out_dtype=torch.bfloat16)
-        _fp8_checked[n, k] = torch.equal(out[0].view(torch.int16), reference.view(torch.int16))
-        if not _fp8_checked[n, k]:
+        _fp8_checked[key] = torch.equal(out[0].view(torch.int16), reference.view(torch.int16))
+        if not _fp8_checked[key]:
             return reference
     return out[0]

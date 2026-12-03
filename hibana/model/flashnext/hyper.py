@@ -84,10 +84,23 @@ class HyperConnection:
             mixed = hyper_prefill.mix(normed.nq, normed.xs, normed.rstd, hyper, self.down, self.up, self.norm, self.hidden)
             return mixed, (hyper, normed)
         if self.fused:
+            import os as _hm_os
             from hibana.kernels import flashnext_fused as fk
-            # The norm writes its block maxima, so the down projection's FP8 quantization is one parallel launch (many
-            # rows) or none (the GEMV's own, few rows): the unfused chain's bits, faster.
             normed, parts = normed if normed is not None else fk.grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden, amax=True)
+            _hm_max = int(_hm_os.environ.get("HIBANA_HYPER_MIX_CUDA", "0"))
+            if (
+                _hm_max > 0
+                and 1 <= normed.shape[0] <= _hm_max
+                and self.hc == 4
+                and self.down.out_features == 320
+                and self.down.scale is not None
+                and self.up.scale is not None
+                and self.down.w3 is None
+                and self.up.w3 is None
+            ):
+                from hibana.kernels.hyper_mix_cuda import hyper_mix_fp8_cuda
+                mixed = hyper_mix_fp8_cuda(normed, self.down.weight, self.down.scale, self.up.weight, self.up.scale, self.hidden)
+                return mixed, (hyper, normed)
             mixed = fk.gate_mean(self.up(self.down(normed, amax_parts=parts), act=fk.ACT_SILU), normed, self.hc, self.hidden)
             return mixed, (hyper, normed)
         normed = grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden)

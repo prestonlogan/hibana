@@ -108,7 +108,8 @@ class FlashNext:
         if expert_layers and expert_layers != set(range(target.num_layers)):
             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
         # the experts dominate, and each rank loads its half
-        check_load_headroom((target.weight_load_peak_bytes - (_w3_expert_saving(target) if expert_layers else 0)) // tp.size)
+        check_load_headroom((target.weight_load_peak_bytes - (_w3_expert_saving(target) if expert_layers else 0)) // tp.size
+                            + (1_100_000_000 if current().vision else 0))
         self.device = torch.device(device)
         cfg = target.load_model_config(snap)
         types = target.layer_types_of(cfg)
@@ -150,6 +151,14 @@ class FlashNext:
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
                                         ColumnParallel((div_even(target.vocab_size, tp.size),)))
+        self.vision = None
+        if current().vision:
+            if tp.size != 1:
+                raise ValueError("Experimental Flash-Next vision currently supports one Spark")
+            from hibana.model.flashnext.vision import QwenVision
+            self.vision = QwenVision(w, snap, self.device)
+            if log:
+                log(f"  vision: Qwen image tower and projector ({self.vision.bytes / 2**30:.2f} GiB)")
         w.close()
         torch.cuda.synchronize()
         # Bytes one decode token streams: the trunk, the head, one embedding row and its routed experts.
@@ -206,7 +215,11 @@ class FlashNext:
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
         # a part the 3-bit format cannot hold (the shared down's 320 columns)
-        skipped = [name for name in names if linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128]
+        import os, re
+        skip_re = os.environ.get("HIBANA_W3_SKIP_REGEX", "").strip()
+        skip_pat = re.compile(skip_re) if skip_re else None
+        skipped = [name for name in names if (linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128)
+                   or (skip_pat is not None and skip_pat.search(name))]
         loads = [(name, linears[name], linears[name].shard) for name in names if name not in skipped]
         for (_, lin, _), w3 in zip(loads, calibrated.load_many(loads)):
             lin.w3 = w3
@@ -239,6 +252,8 @@ class FlashNext:
         if ctx.mode == "prefill":
             prepare_gdn_prefill(ctx, len(input_ids), input_ids.device)
         x = torch.nn.functional.embedding(input_ids, self.embed)
+        if ctx.media_rows is not None:
+            x.index_copy_(0, ctx.media_rows, ctx.media_embeds)
         hyper = torch.cat([x] * self.target.hc_count, dim=-1)
         ctx.capture = capture
         out: dict = {"input_ids": input_ids, "positions": ctx.positions}

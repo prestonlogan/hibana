@@ -13,7 +13,17 @@ Two expert formats, never both resident:
 
 from __future__ import annotations
 
+import os
 import torch
+
+_SHARED_STREAM = None
+
+
+def _get_shared_stream(device: torch.device) -> torch.cuda.Stream:
+    global _SHARED_STREAM
+    if _SHARED_STREAM is None:
+        _SHARED_STREAM = torch.cuda.Stream(device=device)
+    return _SHARED_STREAM
 
 from hibana.engine.config import current
 from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
@@ -176,17 +186,28 @@ class MoeLayer:
 
     def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
         x = x.contiguous()
-        ids, weights = self.route(x, ctx)
         from hibana.kernels.flashnext_fused import ACT_SILU_MUL, moe_combine, moe_combine_pairs
         if self.w3 is not None:
             # the 3-bit experts' per-pair outputs, summed by the combine itself: the same bits without the routed sum's round trip
             from hibana.kernels.w3_moe import w3_moe
             from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
-            pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
-            shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+            if x.is_cuda and x.shape[0] < WIDE_ROWS and os.environ.get("HIBANA_MOE_OVERLAP", "1") != "0":
+                main = torch.cuda.current_stream(x.device)
+                side = _get_shared_stream(x.device)
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+                ids, weights = self.route(x, ctx)
+                pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=False)
+                main.wait_stream(side)
+            else:
+                ids, weights = self.route(x, ctx)
+                pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
+                shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
+        ids, weights = self.route(x, ctx)
         routed = self.routed(x, ids, weights)
         shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)  # SiLU-mul inside the down projection's quantization
         return moe_combine(routed, shared, x, self.shared_gate_vec)

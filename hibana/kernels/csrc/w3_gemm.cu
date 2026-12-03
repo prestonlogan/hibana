@@ -1141,6 +1141,132 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
 // fc1 (FC1) or fc2 for 128 weight rows of one selected expert: blockIdx.y the distinct slot, blockIdx.x the row block.
 // MTMAX 1 serves calls of at most 16 rows (one pass, and the register budget of one row tile: a wider variant in
 // the same kernel costs decode about 15% in occupancy), 4 everything else.
+
+template <class S, bool FC1, int NW>
+__global__ void __launch_bounds__(NW * 32) gemm_decode_nw(const Params p) {
+  const int d = blockIdx.y;
+  if constexpr (FC1) grid_wait();
+  if (d >= __ldg(p.plan)) return;
+  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), rows = __ldg(p.plan + kPlanStart + d + 1) - s0;
+  const int* list = p.order + s0;
+  constexpr int kH = S::H, kI = S::I, kN1 = S::N1;
+  constexpr int N = FC1 ? kN1 : kH, K = FC1 ? kH : kI, KC = K / kChunk;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const uint32_t lut_lo = FC1 ? p.lut_lo : p.lut2_lo, lut_hi = FC1 ? p.lut_hi : p.lut2_hi;
+  const uint8_t* xbase = FC1 ? p.xq : p.hq;
+  const float* sbase = FC1 ? p.xs : p.hs;
+  const uint8_t* xr[1][2];
+  const float* xg[1][2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int m = g + 8 * half;
+    xr[0][half] = nullptr;
+    xg[0][half] = nullptr;
+    if (m < rows) {
+      const int q = __ldg(list + m), r = FC1 ? row_of(p, q) : q;
+      xr[0][half] = xbase + static_cast<size_t>(r) * K;
+      xg[0][half] = sbase + static_cast<size_t>(r) * (K / 32);
+    }
+  }
+  const int nb = blockIdx.x * NW + warp;
+  const size_t block = static_cast<size_t>(e) * (N / 32) + nb;
+  const uint4* wp = (FC1 ? p.planes13 : p.planes2) + block * KC * kPlaneWords + lane;
+  const uint4* sp = (FC1 ? p.scales13 : p.scales2) + block * KC * kScaleWords + 2 * t;
+
+  float acc[1][4][4];
+#pragma unroll
+  for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[0][nt][i] = 0.f;
+
+  uint4 w[2][3];
+  uint4 s[2][2];
+  auto load = [&](int c, uint4 (&wd)[3], uint4 (&sd)[2]) {
+    const uint4* q = wp + static_cast<size_t>(c) * kPlaneWords;
+    wd[0] = __ldcs(q);
+    wd[1] = __ldcs(q + 32);
+    wd[2] = __ldcs(q + 64);
+    sd[0] = __ldcs(sp + static_cast<size_t>(c) * kScaleWords);
+    sd[1] = __ldcs(sp + static_cast<size_t>(c) * kScaleWords + 1);
+  };
+  load(0, w[0], s[0]);
+  load(1, w[1], s[1]);
+  if constexpr (!FC1) grid_wait();
+  for (int c = 0; c < KC; c += 2) {
+#pragma unroll
+    for (int slot = 0; slot < 2; ++slot) {
+      const int cc = c + slot;
+      if (cc < KC) {
+        uint4 wl[3] = {w[slot][0], w[slot][1], w[slot][2]};
+        const uint4 sl[2] = {s[slot][0], s[slot][1]};
+        if (cc + 2 < KC) load(cc + 2, w[slot], s[slot]);
+        const uint32_t* wd = reinterpret_cast<const uint32_t*>(wl);
+        const uint8_t* sb = reinterpret_cast<const uint8_t*>(sl);
+        const int k0 = cc * kChunk;
+        group_rows<1, 0>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 1>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 2>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 3>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+      }
+    }
+  }
+  const float* rs = (FC1 ? p.row13 : p.row2) + static_cast<size_t>(e) * N + nb * 32;
+  if constexpr (!FC1) {
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int m = g + 8 * half;
+      if (m < rows) {
+        const size_t at = static_cast<size_t>(__ldg(list + m)) * kH + nb * 32;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          const int n = nt * 8 + 2 * t;
+          const float2 v = make_float2(acc[0][nt][2 * half] * rs[n], acc[0][nt][2 * half + 1] * rs[n + 1]);
+          if (p.yb) *reinterpret_cast<__nv_bfloat162*>(p.yb + at + n) = __float22bfloat162_rn(v);
+          else *reinterpret_cast<float2*>(p.y + at + n) = v;
+        }
+      }
+    }
+    return;
+  } else {
+    __shared__ float hsm[16][NW * 16 + 1];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int m = g + 8 * half;
+      if (m < rows) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int j = nt * 8 + 2 * t + i;
+            const float u = bf16r(acc[0][nt][2 * half + i] * rs[j]), gv = bf16r(acc[0][nt + 2][2 * half + i] * rs[16 + j]);
+            hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+          }
+      }
+    }
+    __syncthreads();
+    constexpr int kGrps = (NW * 16) / 32;
+    for (int i = tid; i < kGrps * rows; i += NW * 32) {
+      const int m = i / kGrps, grp = i % kGrps, q = __ldg(list + m);
+      float amax = 0.f;
+#pragma unroll
+      for (int c = 0; c < 32; ++c) amax = fmaxf(amax, fabsf(hsm[m][grp * 32 + c]));
+      const float sc = fmaxf(amax * (1.f / 448.f), 1e-12f), inv = 1.f / sc;
+      const int col = blockIdx.x * (NW * 16) + grp * 32;
+      p.hs[static_cast<size_t>(q) * (kI / 32) + col / 32] = sc;
+      uint32_t packed[8];
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const __nv_fp8x2_storage_t two = __nv_cvt_float2_to_fp8x2(
+            make_float2(hsm[m][grp * 32 + 2 * c] * inv, hsm[m][grp * 32 + 2 * c + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+        reinterpret_cast<uint16_t*>(packed)[c] = two;
+      }
+      uint4* dst = reinterpret_cast<uint4*>(p.hq + static_cast<size_t>(q) * kI + col);
+      dst[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+      dst[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    }
+  }
+}
+
 template <class S, bool FC1, int MTMAX>
 __global__ void __launch_bounds__(kWarps * 32) gemm_kernel(const Params p) {
   const int d = blockIdx.y;
@@ -1258,7 +1384,7 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   // Nemotron's decode calls chain their four launches (and the small-call kernels around them, `nemotron_moe.cu`) by
   // programmatic dependent launch; the arithmetic is the same either way
-  const bool pdl = !S::GATED && M <= 16;
+  const bool pdl = M <= 16;
   auto launch = [&](void (*kernel)(const Params), dim3 grid, dim3 block) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
@@ -1273,8 +1399,13 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   };
   launch(prep_kernel<S>, M + 1, 512);
   if (M <= 16) {
-    launch(gemm_kernel<S, true, 1>, dim3(kN1 / kBlockRows, slots), kWarps * 32);
-    launch(gemm_kernel<S, false, 1>, dim3(kH / kBlockRows, slots), kWarps * 32);
+    if constexpr (S::GATED) {
+      launch(gemm_decode_nw<S, true, 2>, dim3(kN1 / 64, slots), 64);
+      launch(gemm_decode_nw<S, false, 2>, dim3(kH / 64, slots), 64);
+    } else {
+      launch(gemm_kernel<S, true, 1>, dim3(kN1 / kBlockRows, slots), kWarps * 32);
+      launch(gemm_kernel<S, false, 1>, dim3(kH / kBlockRows, slots), kWarps * 32);
+    }
   } else if (wide) {
     gemm_pass_kernel<S, true><<<dim3(kN1 / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
     gemm_pass_kernel<S, false><<<dim3(kH / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
