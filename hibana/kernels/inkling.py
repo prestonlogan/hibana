@@ -1,5 +1,6 @@
-"""Inkling 2's CUDA kernels (`csrc/inkling.cu`), compiled on first use: decode and verification's attention, BF16 and
-FP8 projections and the steps between; `rms` and `combine` serve prefill too.
+"""Inkling 2's decode kernels: the CUDA kernels of `csrc/inkling.cu`, compiled on first use (BF16 and FP8
+projections and the steps between; `rms` and `combine` serve prefill too), and decode and verification's attention,
+the Triton kernel of `inkling_attention`, re-exported here.
 """
 
 from __future__ import annotations
@@ -11,12 +12,13 @@ from pathlib import Path
 
 import torch
 
+from hibana.kernels.inkling_attention import attention  # noqa: F401 (re-exported: kernels.attention)
+from hibana.kernels.nf12 import Nf12
+
 _SRC = Path(__file__).resolve().parent / "csrc" / "inkling.cu"
 MOE_ROWS = 64  # calls up to this many rows (decode, verification) route with `route`
-# Key splits a (row group, KV head): 12 fill one 96-key chunk a block on a sliding layer (four rows 23.2 against 27.3
-# us in 16); 16 on a full layer (1,024 keys 18.9 against 22.9 us in 32, equal at 32,000).
-LOCAL_SPLITS, GLOBAL_SPLITS = 12, 16
 GEMV_ROWS = 4  # rows `gemv` stages in a launch
+QKV_ROWS = 24  # rows `qkv` takes (from GEMV_ROWS + 1)
 
 
 @lru_cache(maxsize=1)
@@ -27,20 +29,6 @@ def _module():
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
     return load(name=f"hibana_inkling_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
-
-
-def attention(q: torch.Tensor, rel: tuple[torch.Tensor, torch.Tensor] | None, sink: torch.Tensor, caches: tuple[torch.Tensor, torch.Tensor],
-              indptr: torch.Tensor, indices: torch.Tensor, row_seq: torch.Tensor, row_len: torch.Tensor,
-              window: int | None, scale: float, gate: torch.Tensor | None = None, gate_offset: int = 0, steps: int = 1) -> torch.Tensor:
-    """q [R, heads, 128] BF16 -> [R, heads, 128] BF16; row r sees the first `row_len[r]` pages of sequence
-    `row_seq[r]` (its own key last), the last `window` of them in a sliding-window layer. `rel` = (the rows'
-    relative-position states [R, heads, d_rel] FP32, the bias projection [extent, d_rel] BF16), or None for no bias.
-    With `gate` (BF16 rows), the output is multiplied by the sigmoid of the row's values from `gate_offset`. Rows
-    come `steps` to a sequence (verification: the pending token and its drafts), which share their key loads."""
-    none = q.new_empty(0)
-    states, proj = rel if rel is not None else (none, none)
-    return _module().attention(q, states, proj, sink, caches[0], caches[1], indptr, indices, row_seq, row_len,
-                               window or 0, LOCAL_SPLITS if window else GLOBAL_SPLITS, scale, none if gate is None else gate, gate_offset, steps)
 
 
 def mix(states: torch.Tensor, count: int, partial: torch.Tensor, queries: torch.Tensor, outputs: int, weight: torch.Tensor,
@@ -58,6 +46,12 @@ def rms(x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 1e-6, 
     the FP32 norm without a weight, written to into[:, slot]."""
     none = x.new_empty(0)
     return _module().rms(x, none if weight is None else weight, eps, into is None, none if into is None else into, slot)
+
+
+def state(x: torch.Tensor, values: torch.Tensor, scales: torch.Tensor, slot: int, eps: float = 1e-6) -> None:
+    """A prefill block state (`prefill.States`): x [R, W] BF16 into values[:, slot] with its RMS scale in scales[:, slot],
+    so that values * scales is `rms(x, into=...)`'s FP32 state bit for bit."""
+    _module().state(x, values, scales, slot, eps)
 
 
 def conv(x: torch.Tensor, taps: torch.Tensor, state: torch.Tensor, slots: torch.Tensor, visit: int, offset: int, *, hidden: torch.Tensor | None = None,
@@ -98,14 +92,34 @@ def route_logits(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor:
     return _module().route_logits(x, router)
 
 
-def gemv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second: int | None = None,
+def _operands(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None, second: int | None,
+              scales: torch.Tensor | None) -> tuple:
+    """`gemv`'s and `qkv`'s matrix arguments for the extension: (w, first, second, scales, escapes), empty for none."""
+    if isinstance(weight, Nf12):
+        if (first, second, scales) != (None, None, None):
+            raise ValueError("an NF12 copy carries its own segments and scales")
+        return (weight.packed, *weight.bounds, weight.scales, weight.escapes)
+    n = weight.shape[0]
+    return (weight, n if first is None else first, n if second is None else second,
+            x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
+
+
+def gemv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
          scales: torch.Tensor | None = None) -> torch.Tensor:
     """x [M, K] BF16 (M <= GEMV_ROWS) and a matrix [N, K] -> x @ weight.T, BF16 [M, N], accumulated in FP32. The matrix
     may be up to three stacked ones, from rows `first` and `second`, each BF16 or E4M3 with its FP32 scale in
-    `scales`; with x [S, M, K] the second reads x[1] and the third x[2]."""
-    n = weight.shape[0]
-    return _module().gemv(x, weight, n if first is None else first, n if second is None else second,
-                          x.new_empty(0, dtype=torch.float32) if scales is None else scales)
+    `scales`; with x [S, M, K] the second reads x[1] and the third x[2]. Or `weight` is a BF16 matrix's 12-bit copy
+    (`nf12.Nf12`, its stacked parts the segments): the BF16 matrix's result bit for bit, from three quarters of the bytes."""
+    return _module().gemv(x, *_operands(x, weight, first, second, scales))
+
+
+def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
+        scales: torch.Tensor | None = None) -> torch.Tensor:
+    """`gemv` of GEMV_ROWS + 1 to QKV_ROWS rows on the tensor cores, activations kept BF16: x [M, K] or [S, M, K] and
+    one to three stacked matrices [N, K] (K a multiple of 256; rows from `first` and `second`), BF16 or E4M3 with
+    their `scales`, or a BF16 matrix's 12-bit copy (its parts the segments; the matrix's bits) -> BF16 [M, N]. Its
+    sums differ from `gemv`'s and cuBLAS's in FP32's order."""
+    return _module().qkv(x, *_operands(x, weight, first, second, scales))
 
 
 def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:
