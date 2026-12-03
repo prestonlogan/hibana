@@ -115,6 +115,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_REPORT_REPETITION_STOP` | off | Set to `1` to report `repetition` for visible guard stops. The default finish reason is `stop`. |
 | `HIBANA_TG_LONG_THINK_MIN_TOKENS` | 512 | Earliest activation of the thinking guard's long low-novelty detector. A matching restatement of the prompt is exempt from this detector. |
 | `HIBANA_QSA_QKV_OVERLAP`, `HIBANA_GDN_CONV_OVERLAP`, `HIBANA_MOE_OVERLAP` | on | Overlap Flash-Next projections or shared work where eligible (0 disables each path) |
+| `HIBANA_MOE_PAIR_BF16_ROWS` | 256 | Flash-Next W3 pair outputs round to BF16 from this many rows. Smaller eligible calls can overlap the shared expert. Set 1024 to keep FP32 pair outputs for calls of 256 to 1023 rows. The W3 kernel dispatch cutoff is independent. |
 | `HIBANA_HYPER_MIX_CUDA`, `HIBANA_W3_SKIP_REGEX` | 0, empty | Opt-in CUDA mixer row limit and regex of Flash-Next projections to keep out of W3 |
 | `HIBANA_MTP_WEIGHTS`, `HIBANA_MTP_W3_EXPERTS`, `HIBANA_MTP_W3_EXPERTS_PATH` | empty, off, empty | Flash-Next MTP head weight override, opt-in W3 experts, and optional packed expert directory |
 | `HIBANA_ROUTE_CANDIDATES`, `HIBANA_ROUTE_PARSEVAL`, `HIBANA_ROUTE_BETA` | 20, off, 0 | Flash-Next budgeted expert routing candidates and experimental scoring controls |
