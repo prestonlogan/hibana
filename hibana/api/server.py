@@ -35,7 +35,7 @@ from hibana.api.chat_template import ChatTemplate
 from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
-from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
+from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs, _thinking_budget
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
 from hibana.engine import think_close
 from hibana.engine.grammar import Grammars
@@ -517,6 +517,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         # OpenAI API, vLLM and SGLang: a fixed default cut off clients that leave it unset (Aider) mid-thought.
         limit = describe.get("context_length", targets.DEFAULT_TARGET.context_length)
         params = _sample(body, max_default=max(1, limit - len(ids)), chat=True)
+        params.thinking_budget = _thinking_budget(body, in_reasoning)
         params.message_boundary = boundary
         if spec is not None:
             params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning)
@@ -686,6 +687,9 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
         sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
         params = _sample({**sampling, "max_tokens": max_tokens}, chat=True)
+        thinking = body.get("thinking") or {}
+        native_budget = thinking.get("budget_tokens") if thinking.get("type") == "enabled" else None
+        params.thinking_budget = _thinking_budget(body, in_reasoning, native=native_budget)
         params.message_boundary = boundary
         if forced is not None:
             if not tools:

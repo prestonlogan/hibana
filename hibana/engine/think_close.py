@@ -123,6 +123,24 @@ def _flags(requests, decode) -> list[bool] | None:
     return flags if any(flags) else None
 
 
+def _force_budget_close(logits, requests, flags, open_rows, close_id: int, width: int) -> None:
+    rows = []
+    for i, (req, active) in enumerate(zip(requests, flags)):
+        budget = getattr(req.params, "thinking_budget", None)
+        if active and budget is not None:
+            remaining = max(0, budget - len(req.output_ids))
+            if remaining < width:
+                rows.append(i * width + remaining)
+    if rows:
+        # A close already in the accepted draft prefix takes precedence. When
+        # the forced token differs from the draft, acceptance ends at that row.
+        forced = torch.zeros_like(open_rows)
+        forced[rows] = True
+        forced &= open_rows
+        logits.masked_fill_(forced.unsqueeze(-1), float("-inf"))
+        logits[:, close_id].masked_fill_(forced, 0.0)
+
+
 def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None, dq=None) -> bool:
     """Mask CLOSE_ID in verify logits [b * s, V] where a real close cannot
     happen. `drafts` [b, k] are the round's proposals (s = k + 1); `prev` [b * s]
@@ -166,6 +184,7 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
     for eos in EOS_IDS:
         if eos < logits.shape[-1]:
             logits[:, eos].masked_fill_(open_flat, float("-inf"))
+    _force_budget_close(logits, requests, flags, open_flat, close_id, drafts.shape[1] + 1)
     return True
 
 
@@ -195,4 +214,5 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
     for eos in EOS_IDS:
         if eos < logits.shape[-1]:
             logits[:, eos].masked_fill_(committed, float("-inf"))
+    _force_budget_close(logits, requests, flags, committed, close_id, 1)
     return True

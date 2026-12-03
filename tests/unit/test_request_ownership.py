@@ -262,3 +262,52 @@ def test_thinking_guard_allows_early_and_restated_multiplier_schedules(start, re
         assert start < len(req.output_ids) <= len(trace)
     else:
         assert req.output_ids == trace
+
+
+def test_explicit_thinking_budget_forces_close_on_the_plain_path_without_a_newline():
+    from hibana.engine import think_close
+    from hibana.engine.config import current, using
+
+    with using(current().replace(think_open_id=62, think_close_id=63)):
+        req = Request([62, 7], SamplingParams(max_new_tokens=10, stop_token_ids=(), thinking_budget=0))
+        logits = torch.zeros((1, 64))
+        logits[0, 5] = 10
+        think_close.sample(logits, [req], [7], torch.zeros(64, dtype=torch.bool))
+        assert logits.argmax(-1).tolist() == [63]
+        req.push(63)
+        logits.zero_()
+        logits[0, 5] = 10
+        think_close.sample(logits, [req], [63], torch.zeros(64, dtype=torch.bool))
+        assert logits.argmax(-1).tolist() == [5]
+
+
+def test_explicit_budget_forces_the_right_verify_row_and_respects_an_earlier_close():
+    from hibana.engine import think_close
+    from hibana.engine.config import current, using
+
+    with using(current().replace(think_open_id=62, think_close_id=63)):
+        reqs = [Request([62], SamplingParams(max_new_tokens=20, stop_token_ids=())) for _ in range(2)]
+        for req in reqs:
+            req.params.thinking_budget = 5
+            for token in [2, 3, 4]:
+                req.push(token)
+        logits = torch.zeros((8, 64))
+        logits[:, 5] = 10
+        logits[4, 63] = 20
+        drafts = torch.tensor([[5, 6, 7], [63, 6, 7]])
+        prev = torch.tensor([4, 5, 6, 7, 4, 63, 6, 7])
+        newline = torch.zeros(64, dtype=torch.bool)
+        newline[4] = True
+        think_close.verify(logits, reqs, drafts, prev, newline)
+        assert logits.argmax(-1).view(2, 4).tolist() == [[5, 5, 63, 5], [63, 5, 5, 5]]
+
+
+def test_explicit_budget_replaces_the_legacy_fractional_cap():
+    from hibana.engine.config import current
+    from hibana.engine.think_guard import apply_think_guard
+
+    cfg = current()
+    req = Request([cfg.think_open_id], SamplingParams(max_new_tokens=1800, stop_token_ids=(cfg.think_eos_id,)))
+    req.params.thinking_budget = 1500
+    req.output_ids = list(range(3000, 4400))
+    assert apply_think_guard(req, [198], enabled_override=True) == [198]

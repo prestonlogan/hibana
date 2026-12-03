@@ -724,3 +724,28 @@ def test_chat_tool_call_in_unclosed_reasoning_is_a_tool_call(stream):
         assert choice['finish_reason'] == 'tool_calls' and not (choice['message']['content'] or '').strip()
         assert json.loads(choice['message']['tool_calls'][0]['function']['arguments']) == {'city': 'Paris', 'days': 2}
         assert choice['message']['reasoning_content'].strip() == 'Let me check.'
+
+
+@pytest.mark.parametrize("path,fields,expected", [
+    ("/v1/chat/completions", {"thinking_budget": 1500, "max_tokens": 24000}, 1500),
+    ("/v1/chat/completions", {"chat_template_kwargs": {"thinking_budget": 300}}, 300),
+    ("/v1/messages", {"thinking_budget": 1500, "max_tokens": 24000}, 1500),
+    ("/v1/messages", {"thinking": {"type": "enabled", "budget_tokens": 300}}, 300),
+    ("/v1/messages", {"thinking_budget": 0, "thinking": {"type": "enabled", "budget_tokens": 300}}, 0),
+    ("/v1/messages", {"thinking_budget": 300, "thinking": {"type": "disabled"}}, None),
+])
+def test_explicit_thinking_budget_reaches_the_engine(path, fields, expected):
+    response, engine, _ = post(body(**fields), path=path)
+    assert response.status_code == 200, response.text
+    params = engine.submit.await_args.args[1]
+    assert params.thinking_budget == expected
+    assert params.max_new_tokens == fields.get("max_tokens", 256)
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("budget", [-1, True, 1.5])
+def test_invalid_thinking_budget_is_rejected_before_admission(path, budget):
+    response, engine, _ = post(body(thinking_budget=budget), path=path)
+    assert response.status_code == 400
+    assert "thinking_budget" in response.text
+    engine.submit.assert_not_awaited()

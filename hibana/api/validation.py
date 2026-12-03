@@ -101,6 +101,17 @@ def _stops(body: dict) -> list[str]:
 _EFFORT = {"low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
 
 
+def _thinking_budget(body: dict, in_reasoning: bool, native=None) -> int | None:
+    kwargs = body.get("chat_template_kwargs") or {}
+    value = next((item for item in (body.get("thinking_budget"), native, kwargs.get("thinking_budget"))
+                  if item is not None), None)
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        value = int(value)
+    if value is not None and (type(value) is not int or value < 0):
+        raise InvalidRequest("thinking_budget must be a nonnegative integer")
+    return value if in_reasoning else None
+
+
 def _template_kwargs(body: dict) -> tuple[dict, bool]:
     """chat_template_kwargs without enable_thinking, and the thinking switch (default on).
 
@@ -108,6 +119,7 @@ def _template_kwargs(body: dict) -> tuple[dict, bool]:
     `output_config.effort`) selects the template's reasoning effort unless
     chat_template_kwargs sets it; unknown levels keep the template default."""
     kwargs = dict(body.get("chat_template_kwargs") or {})
+    kwargs.pop("thinking_budget", None)
     config = body.get("output_config")
     effort = body.get("reasoning_effort") or (config.get("effort") if isinstance(config, dict) else None)
     if "reasoning_effort" not in kwargs and isinstance(effort, str) and effort.lower() in _EFFORT:

@@ -428,15 +428,16 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
 
         # 2. Thinking budget cap (last line of defense, waits up to cfg.think_budget_grace tokens for newline/sentence end)
         budget_hit = False
-        budget = cfg.think_max_tokens
-        if max_tok >= 64:
-            budget = min(max(32, int(cfg.think_budget_frac * max_tok)), cfg.think_max_tokens)
-            if out_len >= budget:
-                if (emitted[-1] in _BOUNDARY_IDS) or (out_len >= budget + cfg.think_budget_grace) or (max_tok - out_len <= 64):
+        if getattr(params, "thinking_budget", None) is None:
+            budget = cfg.think_max_tokens
+            if max_tok >= 64:
+                budget = min(max(32, int(cfg.think_budget_frac * max_tok)), cfg.think_max_tokens)
+                if out_len >= budget:
+                    if (emitted[-1] in _BOUNDARY_IDS) or (out_len >= budget + cfg.think_budget_grace) or (max_tok - out_len <= 64):
+                        budget_hit = True
+            elif st.think_tokens >= cfg.think_max_tokens:
+                if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= cfg.think_max_tokens + cfg.think_budget_grace):
                     budget_hit = True
-        elif st.think_tokens >= cfg.think_max_tokens:
-            if (emitted[-1] in _BOUNDARY_IDS) or (st.think_tokens >= cfg.think_max_tokens + cfg.think_budget_grace):
-                budget_hit = True
 
         # 3. Multi-scale repetition check inside <think>
         rep_reason = st.win.push_and_check(emitted, mode="think", copy_source=getattr(r, "prompt_ids", None))
