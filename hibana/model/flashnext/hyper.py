@@ -43,8 +43,10 @@ class HyperConnection:
 
     def __init__(self, norm: torch.Tensor, down: torch.Tensor, up: torch.Tensor, inject: torch.Tensor | None, hc: int, hidden: int, eps: float,
                  precision: str = "bf16", fused: bool = True):
+        from hibana.engine.config import current
         from hibana.model.flashnext.linear import TrunkLinear
         self.hc, self.hidden, self.eps, self.fused = hc, hidden, eps, fused
+        self.cuda_mix_rows = current().hyper_mix_cuda
         self.norm = norm.contiguous()  # [hc*hidden]
         # The fused path folds the 1/hc of silu(down(x)/hc) and sigmoid(inject(x)/hc) into the matrices
         # (a power of two: exact in BF16).
@@ -88,6 +90,20 @@ class HyperConnection:
             # The norm writes its block maxima, so the down projection's FP8 quantization is one parallel launch (many
             # rows) or none (the GEMV's own, few rows): the unfused chain's bits, faster.
             normed, parts = normed if normed is not None else fk.grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden, amax=True)
+            if (
+                1 <= normed.shape[0] <= self.cuda_mix_rows
+                and self.hc == 4
+                and self.down.out_features in (256, 320)
+                and self.hidden % 16 == 0
+                and (4 * self.hidden) % 2048 == 0
+                and self.down.scale is not None
+                and self.up.scale is not None
+                and self.down.w3 is None
+                and self.up.w3 is None
+            ):
+                from hibana.kernels.hyper_mix_cuda import hyper_mix_fp8_cuda
+                mixed = hyper_mix_fp8_cuda(normed, self.down.weight, self.down.scale, self.up.weight, self.up.scale, self.hidden)
+                return mixed, (hyper, normed)
             mixed = fk.gate_mean(self.up(self.down(normed, amax_parts=parts), act=fk.ACT_SILU), normed, self.hc, self.hidden)
             return mixed, (hyper, normed)
         normed = grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden)
