@@ -229,7 +229,7 @@ class PleLayer:
         from hibana.distributed import get_tp_info
         from hibana.engine.config import current
         tp = get_tp_info()
-        if tp.size > 1 and current().ple_resident != "0":
+        if current().ple_resident == "1" or (tp.size > 1 and current().ple_resident != "0"):
             self.resident = ResidentRows(self.table, self.offsets, self.vocab_sizes, tp.rank, tp.size, device)
         self.state_len = (self.kernel - 1) * self.ngram  # conv window rows kept per sequence
         self._scratch: torch.Tensor | None = None  # stand-alone (no pool) window

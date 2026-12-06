@@ -40,7 +40,7 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         from hibana.model.flashnext import ple
         if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode rows (TrunkLinear); a BF16 trunk never calls it
             loaders.append(fp8_gemv_cuda._module)
-        if tp_size == 1 or cfg.ple_resident == "0":  # two Sparks hold the PLE table in device memory
+        if (tp_size == 1 and cfg.ple_resident != "1") or cfg.ple_resident == "0":  # two Sparks hold the PLE table in device memory
             loaders.append(ple._native)
     if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
         loaders.append(w3._module)

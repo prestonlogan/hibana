@@ -591,7 +591,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(values.get("HIBANA_BOLT_EXPERTS", "b12x") in ("bf16", "fp8", "b12x"), "HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x")
     _check(values.get("HIBANA_DRAFT_HEAD", "fp8") in ("fp8", "w3", "w2"), "HIBANA_DRAFT_HEAD must be fp8, w3 or w2")
     _check(values.get("HIBANA_QSA_SPARSE_GRAPHS", "1") in ("0", "1"), "HIBANA_QSA_SPARSE_GRAPHS must be 0 or 1")
-    _check(values.get("HIBANA_PLE_RESIDENT", "auto") in ("auto", "0"), "HIBANA_PLE_RESIDENT must be auto or 0")
+    _check(values.get("HIBANA_PLE_RESIDENT", "auto") in ("auto", "0", "1"), "HIBANA_PLE_RESIDENT must be auto, 0 or 1")
     ssm_states = SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
     _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1])
     kv_format = values.get("HIBANA_KV_FORMAT", "fp8")
