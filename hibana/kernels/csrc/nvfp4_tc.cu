@@ -7,6 +7,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -24,9 +25,15 @@ __device__ __forceinline__ float e2m1_to_f32(uint32_t nib) {
 }
 
 __device__ __forceinline__ uint32_t dequant_pair_bf16x2(uint32_t byte, float sf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte & 0xFFu), __NV_E2M1);
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+  const __nv_bfloat162 v = __floats2bfloat162_rn(f.x * sf, f.y * sf);
+#else
   const __nv_bfloat162 v = __floats2bfloat162_rn(
       e2m1_to_f32(byte & 0xFu) * sf,
       e2m1_to_f32((byte >> 4) & 0xFu) * sf);
+#endif
   return *reinterpret_cast<const uint32_t*>(&v);
 }
 

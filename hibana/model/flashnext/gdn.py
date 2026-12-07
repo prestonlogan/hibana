@@ -31,8 +31,15 @@ class FlashNextGdn(GatedDeltaNet):
         # a), whole heads of each, so a value head stays with its key head; out_proj is row-parallel.
         qkv_heads = ColumnParallel((self.key_dim, self.key_dim, self.value_dim))
         v_heads = ColumnParallel((self.num_v_heads,))
-        self.in_qkv = TrunkLinear.load(w, [f"{prefix}.in_proj_qkv.weight"], device, precision, qkv_heads)  # [q | k | v] head-first
-        self.in_z = TrunkLinear.load(w, [f"{prefix}.in_proj_z.weight"], device, precision, ColumnParallel((self.value_dim,)))
+        if precision == "nvfp4":
+            self.in_qkvz = TrunkLinear.load(w, [f"{prefix}.in_proj_qkv.weight", f"{prefix}.in_proj_z.weight"], device, precision,
+                                            ColumnParallel((self.key_dim, self.key_dim, self.value_dim, self.value_dim)))
+            self.in_qkv = None
+            self.in_z = None
+        else:
+            self.in_qkvz = None
+            self.in_qkv = TrunkLinear.load(w, [f"{prefix}.in_proj_qkv.weight"], device, precision, qkv_heads)  # [q | k | v] head-first
+            self.in_z = TrunkLinear.load(w, [f"{prefix}.in_proj_z.weight"], device, precision, ColumnParallel((self.value_dim,)))
         self.in_ba = torch.cat([v_heads(w.get(f"{prefix}.in_proj_b.weight")), v_heads(w.get(f"{prefix}.in_proj_a.weight"))], dim=0).to(device)
         self.conv_weight = qkv_heads(w.get(f"{prefix}.conv1d.weight").view(-1, target.linear_conv_kernel)).contiguous().to(device)
         self.A_log = v_heads(w.get(f"{prefix}.A_log")).to(device).float().contiguous()
@@ -44,7 +51,8 @@ class FlashNextGdn(GatedDeltaNet):
 
     @property
     def bytes(self) -> int:
-        return self.in_qkv.bytes + self.in_z.bytes + self.out.bytes + (self.in_ba.numel() + self.conv_weight.numel()) * 2
+        qkvz = self.in_qkvz.bytes if self.in_qkvz is not None else self.in_qkv.bytes + self.in_z.bytes
+        return qkvz + self.out.bytes + (self.in_ba.numel() + self.conv_weight.numel()) * 2
 
     @property
     def input_scale(self):
@@ -63,7 +71,11 @@ class FlashNextGdn(GatedDeltaNet):
 
     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
         rows = x.reshape(-1, x.shape[-1]).shape[0]
-        if self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):
+        if self.in_qkvz is not None:
+            qkvz = self.in_qkvz(x)
+            mixed_qkv, z = qkvz.split([self.conv_dim, self.value_dim], dim=-1)
+            mixed_qkv, z = mixed_qkv.contiguous(), z.contiguous()
+        elif self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):
             # both 3-bit copies read the same input: quantize it once (the bits each call's own quantization gives)
             from hibana.kernels import w3
             flat = x.reshape(-1, x.shape[-1]).contiguous()

@@ -51,8 +51,21 @@ class HyperConnection:
         # The fused path folds the 1/hc of silu(down(x)/hc) and sigmoid(inject(x)/hc) into the matrices
         # (a power of two: exact in BF16).
         scale = 1.0 / hc if fused else 1.0
-        self.down = TrunkLinear.from_bf16((down * scale).to(torch.bfloat16), precision)  # [rank, hc*hidden]
-        self.up = TrunkLinear.from_bf16(up, precision)  # [hc*hidden, rank]
+        trunk = "fp8" if precision == "nvfp4" else precision
+        self.down = TrunkLinear.from_bf16((down * scale).to(torch.bfloat16), trunk)  # [rank, hc*hidden]
+        self.up = TrunkLinear.from_bf16(up, trunk)  # [hc*hidden, rank]
+        if precision == "nvfp4":
+            # NVFP4 packs for decode rows: the FP8 copies stay for prefill widths (their shapes miss
+            # the trunk's nvfp4 guards, so pack_weight_mma runs here directly).
+            from hibana.kernels.nvfp4_tc import pack_weight_mma
+            for lin, mat in ((self.down, (down * scale).to(torch.bfloat16)), (self.up, up)):
+                mat = mat.contiguous()
+                n, k = mat.shape
+                if mat.is_cuda and n % 16 == 0 and k % 64 == 0:
+                    w_amax = mat.float().abs().amax().clamp_min(1e-12)
+                    gs = (2688.0 / w_amax).reshape(1)
+                    _, _, w_pack, sf_pack = pack_weight_mma(mat, gs)
+                    lin.nvfp4_tc = (w_pack, sf_pack, (1.0 / gs).reshape(1))
         # The inject matrix stays BF16: FP8 GEMMs need N % 16 == 0 and it has hc rows (80 KB, nothing to save).
         self.inject = TrunkLinear.from_bf16((inject * scale).to(torch.bfloat16), "bf16") if inject is not None else None  # [hc, hc*hidden]
 
@@ -90,6 +103,20 @@ class HyperConnection:
             # The norm writes its block maxima, so the down projection's FP8 quantization is one parallel launch (many
             # rows) or none (the GEMV's own, few rows): the unfused chain's bits, faster.
             normed, parts = normed if normed is not None else fk.grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden, amax=True)
+            if (
+                1 <= normed.shape[0] <= self.cuda_mix_rows
+                and self.hc == 4
+                and self.down.out_features in (256, 320)
+                and getattr(self.down, "nvfp4_tc", None) is not None
+                and getattr(self.up, "nvfp4_tc", None) is not None
+                and self.hidden % 16 == 0
+                and (4 * self.hidden) % 512 == 0
+                and self.down.w3 is None
+                and self.up.w3 is None
+            ):
+                from hibana.kernels.hyper_mix_cuda import hyper_mix_nvfp4_cuda
+                mixed = hyper_mix_nvfp4_cuda(normed, self.down.nvfp4_tc, self.up.nvfp4_tc, self.hidden)
+                return mixed, (hyper, normed)
             if (
                 1 <= normed.shape[0] <= self.cuda_mix_rows
                 and self.hc == 4

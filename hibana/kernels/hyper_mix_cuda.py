@@ -46,3 +46,11 @@ def hyper_mix_fp8_cuda(normed: torch.Tensor, w_down: torch.Tensor, s_down: torch
     if normed.shape[0] <= 4:
         return _module("hyper_mix_cuda.cu").hyper_mix_fp8(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
     return _module("hyper_mix_tc.cu").hyper_mix_tc(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
+
+
+def hyper_mix_nvfp4_cuda(normed: torch.Tensor, down: tuple, up: tuple, hidden: int) -> torch.Tensor:
+    """normed: BF16 [M<=16, 4 * hidden]; down/up: (w_pack, sf_pack, inv_gs) NVFP4 packs -> BF16 [M, hidden]."""
+    wdp, sdfp, gd = down
+    wup, sufp, gu = up
+    return _module_tc().hyper_mix_nvfp4_tc(normed.contiguous(), wdp, sdfp, gd.reshape(1).contiguous(),
+                                           wup, sufp, gu.reshape(1).contiguous(), int(hidden))
