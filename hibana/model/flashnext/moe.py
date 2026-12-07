@@ -126,7 +126,12 @@ class MoeLayer:
         return self.expert_bytes + self.router.numel() * 2 + self.shared_gate_up.bytes + self.shared_down.bytes
 
     def route(self, x: torch.Tensor, ctx) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = x @ self.router.T
+        if (x.is_cuda and x.dtype == torch.bfloat16 and 1 <= x.shape[0] <= 16
+                and self.router.shape[0] % 16 == 0 and x.shape[1] % 128 == 0):
+            from hibana.kernels import flashnext_fast
+            logits = flashnext_fast.bf16_small_gemm(x, self.router)
+        else:
+            logits = x @ self.router.T
         if self.keep and ctx.mode in ("decode", "verify"):
             if not self.budget:
                 from hibana.kernels.flashnext_fused import route_topk

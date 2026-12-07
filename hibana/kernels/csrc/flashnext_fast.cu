@@ -1,0 +1,481 @@
+// Fast SM120/121 CUDA kernels for Flash-Next small BF16 projections (router, in_ba),
+// single-launch budgeted MoE routing (route_budget), and PDL inject_combine_norm.
+
+#include <cuda_bf16.h>
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include <cstdint>
+
+namespace {
+
+__device__ __forceinline__ void mma_bf16_16x8x16(
+    float d[4], const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3,
+    const uint32_t b0, const uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+        "r"(b0), "r"(b1),
+        "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]));
+}
+
+// One-launch BF16 small-N GEMM: X [M, K] x W [N, K]^T -> Out [M, N] BF16, M <= 16, N % 16 == 0, K % 256 == 0.
+// Grid = (N / 16), 8 warps (256 threads) splitting K across 8 warps, streaming weights with __ldcs + PDL.
+template <int NT>
+__global__ void __launch_bounds__(256) bf16_small_gemm_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    int M, int N, int K) {
+  const int n0 = blockIdx.x * 16;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;  // 0..7
+  const int t = lane & 3;   // 0..3
+
+  // Weight A operand: m16n8k16 with A = W[16, 16] (row-major) and B = X[8, 16]^T (col-major, i.e. X row-major!)
+  // Lane (g, t) holds W rows g and g+8, cols (2t, 2t+1) and (2t+8, 2t+9).
+  const uint32_t* wr0 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g) * K);
+  const uint32_t* wr1 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g + 8) * K);
+
+  // Prefetch first weight chunk before waiting on producer (PDL).
+  const int k_start = warp * 16;
+  uint32_t a0_cur = __ldcs(wr0 + (k_start >> 1) + t);
+  uint32_t a1_cur = __ldcs(wr1 + (k_start >> 1) + t);
+  uint32_t a2_cur = __ldcs(wr0 + (k_start >> 1) + 4 + t);
+  uint32_t a3_cur = __ldcs(wr1 + (k_start >> 1) + 4 + t);
+
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+
+  const uint32_t* xr[NT];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m = nt * 8 + g;
+    xr[nt] = (m < M) ? reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(m) * K) : nullptr;
+  }
+
+  float acc[NT][4];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f;
+  }
+
+  for (int k = k_start; k < K; k += 128) {
+    const int kh = k >> 1;
+    uint32_t a0_nxt = 0u, a1_nxt = 0u, a2_nxt = 0u, a3_nxt = 0u;
+    if (k + 128 < K) {
+      const int kn = (k + 128) >> 1;
+      a0_nxt = __ldcs(wr0 + kn + t);
+      a1_nxt = __ldcs(wr1 + kn + t);
+      a2_nxt = __ldcs(wr0 + kn + 4 + t);
+      a3_nxt = __ldcs(wr1 + kn + 4 + t);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      uint32_t b0 = 0u, b1 = 0u;
+      if (xr[nt] != nullptr) {
+        b0 = xr[nt][kh + t];
+        b1 = xr[nt][kh + 4 + t];
+      }
+      mma_bf16_16x8x16(acc[nt], a0_cur, a1_cur, a2_cur, a3_cur, b0, b1);
+    }
+    a0_cur = a0_nxt; a1_cur = a1_nxt; a2_cur = a2_nxt; a3_cur = a3_nxt;
+  }
+
+  __shared__ float smem[8][16][16];  // [warp][n_local 0..15][m 0..15]
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m0 = nt * 8 + (t << 1);
+    smem[warp][g][m0] = acc[nt][0];
+    smem[warp][g][m0 + 1] = acc[nt][1];
+    smem[warp][g + 8][m0] = acc[nt][2];
+    smem[warp][g + 8][m0 + 1] = acc[nt][3];
+  }
+  __syncthreads();
+
+  for (int idx = threadIdx.x; idx < M * 16; idx += 256) {
+    const int c = idx & 15;
+    const int r = idx >> 4;
+    float sum = (smem[0][c][r] + smem[1][c][r]) + (smem[2][c][r] + smem[3][c][r])
+              + (smem[4][c][r] + smem[5][c][r]) + (smem[6][c][r] + smem[7][c][r]);
+    out[static_cast<size_t>(r) * N + n0 + c] = __float2bfloat16_rn(sum);
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
+// Single-block parallel-warp CUDA route_budget for R <= 16, E = 256, K <= 8, C = 20.
+// Launches R warps (1 warp per row, 8 experts per lane -> ZERO __syncthreads() in the 20-pass ranking loop!).
+constexpr int kRouteC = 20;
+
+__global__ void __launch_bounds__(512) route_budget_256_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    const int32_t* __restrict__ slots,
+    int32_t* __restrict__ ids_out,
+    float* __restrict__ w_out,
+    int R, int K, int keep, int budget, int per_request, int min_cap,
+    int steps, bool has_slots, bool repeat) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ int32_t s_cand[16][kRouteC];
+  __shared__ float s_prob[16][kRouteC];
+  __shared__ float s_score[256];
+  __shared__ uint32_t s_core[8];
+  __shared__ uint32_t s_sel[8];
+
+  if (tid < 256) s_score[tid] = 0.0f;
+  if (tid < 8) {
+    s_core[tid] = 0u;
+    s_sel[tid] = 0u;
+  }
+  __syncthreads();
+
+  // Stage 1 + 2: warp r owns row r (all R rows run IN PARALLEL!). Each lane holds 8 experts: lane + 32*j.
+  if (warp < R) {
+    const int r = warp;
+    const bool real = !has_slots || (slots[r / steps] != 0);
+    float vals[8];
+    int32_t keys[8];
+    float mx = -1e38f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int e = j * 32 + lane;
+      const float v = __bfloat162float(logits[r * 256 + e]);
+      vals[j] = v;
+      mx = fmaxf(mx, v);
+      uint32_t fbits = __float_as_uint(v);
+      int32_t hi = static_cast<int32_t>(fbits) >> 16;
+      if (hi == -32768) hi = 0;
+      keys[j] = ((hi ^ ((hi >> 15) & 0x7FFF)) << 16) + (255 - e);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+    float ev[8];
+    float sm = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      ev[j] = __expf(vals[j] - mx);
+      sm += ev[j];
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, off);
+    const float inv_sum = 1.0f / sm;
+
+    for (int c = 0; c < kRouteC; ++c) {
+      int32_t best = keys[0];
+#pragma unroll
+      for (int j = 1; j < 8; ++j) best = max(best, keys[j]);
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) best = max(best, __shfl_xor_sync(0xffffffffu, best, off));
+      const int e = 255 - (best & 0xFFFF);
+      const int ej = e >> 5;
+      if ((e & 31) == lane) {
+        float prob = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (j == ej) {
+            prob = ev[j] * inv_sum;
+            keys[j] = -2147483648;
+          }
+        }
+        s_cand[r][c] = e;
+        s_prob[r][c] = prob;
+        if (real && c < keep) atomicOr(&s_core[ej], 1u << lane);
+        if (real && c < K) atomicAdd(&s_score[e], prob);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Stage 3: select budget set across 256 experts (threads 0..255).
+  if (tid < 256) {
+    int cap = budget;
+    if (per_request > 0) {
+      int reqs = R / steps;
+      if (has_slots) {
+        reqs = 0;
+        for (int q = 0; q < R / steps; ++q) {
+          if (slots[q] != 0) ++reqs;
+        }
+      }
+      cap = min(budget, max(min_cap, per_request * reqs));
+    }
+    const bool incore = ((s_core[tid >> 5] >> (tid & 31)) & 1u) != 0;
+    int core_cnt = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) core_cnt += __popc(s_core[w]);
+    const int need = cap - core_cnt;
+    const float my_key = (incore || s_score[tid] <= 0.0f) ? -1.0f : s_score[tid];
+    s_score[tid] = my_key;
+    __syncthreads();
+    int rank = 0;
+    if (my_key > 0.0f) {
+      for (int j = 0; j < 256; ++j) {
+        const float kj = s_score[j];
+        if (kj > my_key || (kj == my_key && j < tid)) ++rank;
+      }
+    }
+    const bool sel = incore || (my_key > 0.0f && rank < need);
+    const uint32_t mask = __ballot_sync(0xffffffffu, sel);
+    if (lane == 0) s_sel[warp] = mask;
+  } else {
+    __syncthreads();
+  }
+  __syncthreads();
+
+  // Stage 4: threads 0..R-1 pick their row's top K candidates in s_sel.
+  if (tid < R) {
+    const int r = tid;
+    const bool real = !has_slots || (slots[r / steps] != 0);
+    int out_ids[8];
+    float out_w[8];
+    int got = 0;
+    float wsum = 0.0f;
+    if (real) {
+      for (int c = 0; c < kRouteC && got < K; ++c) {
+        const int e = s_cand[r][c];
+        if ((s_sel[e >> 5] >> (e & 31)) & 1u) {
+          out_ids[got] = e;
+          out_w[got] = s_prob[r][c];
+          wsum += s_prob[r][c];
+          ++got;
+        }
+      }
+    }
+    const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+    for (int j = 0; j < K; ++j) {
+      if (j < got) {
+        ids_out[r * K + j] = out_ids[j];
+        w_out[r * K + j] = out_w[j] * inv_w;
+      } else {
+        ids_out[r * K + j] = 256;
+        w_out[r * K + j] = 0.0f;
+      }
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
+// Fast PDL CUDA inject_combine_norm: grid = (T, hc), 256 threads per block, H = 2048.
+__global__ void __launch_bounds__(256) inject_norm_cuda_kernel(
+    const __nv_bfloat16* __restrict__ hyper,
+    const __nv_bfloat16* __restrict__ block_out,
+    const __nv_bfloat16* __restrict__ inj_logits,
+    const __nv_bfloat16* __restrict__ x_in,
+    const __nv_bfloat16* __restrict__ wi,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ y_out,
+    __nv_bfloat16* __restrict__ norm_out,
+    float* __restrict__ amax_out,
+    int H, int hc, int K, float eps, bool do_gemv) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int t = blockIdx.x;
+  const int s = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float sw[8];
+  __shared__ float s_inj;
+  __shared__ float s_inv;
+  float inj;
+  if (do_gemv) {
+    float dot = 0.0f;
+    const __nv_bfloat16* xp = x_in + static_cast<size_t>(t) * K;
+    const __nv_bfloat16* wp = wi + static_cast<size_t>(s) * K;
+    for (int k = tid * 4; k < K; k += 1024) {
+      const uint2 xv = *reinterpret_cast<const uint2*>(xp + k);
+      const uint2 wv = *reinterpret_cast<const uint2*>(wp + k);
+      const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+      const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+      dot += __low2float(x2[0]) * __low2float(w2[0]) + __high2float(x2[0]) * __high2float(w2[0]);
+      dot += __low2float(x2[1]) * __low2float(w2[1]) + __high2float(x2[1]) * __high2float(w2[1]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    if (lane == 0) sw[warp] = dot;
+    __syncthreads();
+    if (warp == 0) {
+      float v = (lane < 8) ? sw[lane] : 0.0f;
+      v += __shfl_xor_sync(0xffffffffu, v, 4);
+      v += __shfl_xor_sync(0xffffffffu, v, 2);
+      v += __shfl_xor_sync(0xffffffffu, v, 1);
+      if (lane == 0) s_inj = __bfloat162float(__float2bfloat16_rn(v));
+    }
+    __syncthreads();
+    inj = s_inj;
+  } else {
+    inj = __bfloat162float(inj_logits[t * hc + s]);
+  }
+
+  const float g = 2.0f / (1.0f + expf(-inj));
+  const size_t base = static_cast<size_t>(t) * hc * H + static_cast<size_t>(s) * H;
+  const size_t bbase = static_cast<size_t>(t) * H;
+  const size_t wbase = static_cast<size_t>(s) * H;
+
+  // H = 2048 -> 8 elements (two uint2 = 4 bf16x2) per thread, held in registers!
+  float vals[8];
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int col = (i * 256 + tid) * 4;
+    const uint2 rv = *reinterpret_cast<const uint2*>(hyper + base + col);
+    const uint2 bv = *reinterpret_cast<const uint2*>(block_out + bbase + col);
+    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    __nv_bfloat162 y2[2];
+    const float f0 = __low2float(r2[0]) + __low2float(b2[0]) * g;
+    const float f1 = __high2float(r2[0]) + __high2float(b2[0]) * g;
+    const float f2 = __low2float(r2[1]) + __low2float(b2[1]) * g;
+    const float f3 = __high2float(r2[1]) + __high2float(b2[1]) * g;
+    y2[0] = __floats2bfloat162_rn(f0, f1);
+    y2[1] = __floats2bfloat162_rn(f2, f3);
+    *reinterpret_cast<uint2*>(y_out + base + col) = *reinterpret_cast<const uint2*>(y2);
+    const float x0 = __low2float(y2[0]);
+    const float x1 = __high2float(y2[0]);
+    const float x2 = __low2float(y2[1]);
+    const float x3 = __high2float(y2[1]);
+    vals[i * 4 + 0] = x0; vals[i * 4 + 1] = x1; vals[i * 4 + 2] = x2; vals[i * 4 + 3] = x3;
+    sum_sq += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+  if (lane == 0) sw[warp] = sum_sq;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < 8) ? sw[lane] : 0.0f;
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    if (lane == 0) s_inv = rsqrtf(v * (1.0f / static_cast<float>(H)) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = s_inv;
+
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int col = (i * 256 + tid) * 4;
+    const uint2 wv = *reinterpret_cast<const uint2*>(weight + wbase + col);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    __nv_bfloat162 n2[2];
+    n2[0] = __floats2bfloat162_rn(vals[i * 4 + 0] * inv_rms * (1.0f + __low2float(w2[0])),
+                                  vals[i * 4 + 1] * inv_rms * (1.0f + __high2float(w2[0])));
+    n2[1] = __floats2bfloat162_rn(vals[i * 4 + 2] * inv_rms * (1.0f + __low2float(w2[1])),
+                                  vals[i * 4 + 3] * inv_rms * (1.0f + __high2float(w2[1])));
+    *reinterpret_cast<uint2*>(norm_out + base + col) = *reinterpret_cast<const uint2*>(n2);
+    amax = fmaxf(amax, fabsf(__low2float(n2[0])));
+    amax = fmaxf(amax, fabsf(__high2float(n2[0])));
+    amax = fmaxf(amax, fabsf(__low2float(n2[1])));
+    amax = fmaxf(amax, fabsf(__high2float(n2[1])));
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  if (lane == 0) sw[warp] = amax;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < 8) ? sw[lane] : 0.0f;
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    if (lane == 0) amax_out[t * hc + s] = v;
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
+template <typename Fn, typename... Args>
+void launch_pdl(Fn kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+}  // namespace
+
+torch::Tensor bf16_small_gemm(torch::Tensor x, torch::Tensor w) {
+  const int M = static_cast<int>(x.size(0));
+  const int K = static_cast<int>(x.size(1));
+  const int N = static_cast<int>(w.size(0));
+  TORCH_CHECK(M >= 1 && M <= 16 && N % 16 == 0 && K % 128 == 0 && x.is_contiguous() && w.is_contiguous(),
+              "bf16_small_gemm: shape/contiguity");
+  auto out = torch::empty({M, N}, x.options());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  const auto* wp = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
+  if (M <= 8) {
+    launch_pdl(bf16_small_gemm_kernel<1>, dim3(N / 16), dim3(256), stream, op, xp, wp, M, N, K);
+  } else {
+    launch_pdl(bf16_small_gemm_kernel<2>, dim3(N / 16), dim3(256), stream, op, xp, wp, M, N, K);
+  }
+  return out;
+}
+
+std::vector<torch::Tensor> route_budget_256(
+    torch::Tensor logits, int64_t k, int64_t keep, int64_t budget,
+    c10::optional<torch::Tensor> slots, int64_t steps, bool repeat,
+    int64_t per_request, int64_t min_cap) {
+  const int R = static_cast<int>(logits.size(0));
+  TORCH_CHECK(R >= 1 && R <= 16 && logits.size(1) == 256 && logits.is_contiguous() && k <= 8 && !repeat,
+              "route_budget_256: constraints");
+  auto ids = torch::empty({R, k}, logits.options().dtype(torch::kInt32));
+  auto w = torch::empty({R, k}, logits.options().dtype(torch::kFloat32));
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const int nthreads = (R > 8) ? 512 : 256;
+  launch_pdl(route_budget_256_kernel, dim3(1), dim3(nthreads), stream,
+             reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()),
+             slots ? slots->data_ptr<int32_t>() : nullptr,
+             ids.data_ptr<int32_t>(), w.data_ptr<float>(),
+             R, static_cast<int>(k), static_cast<int>(keep), static_cast<int>(budget),
+             static_cast<int>(per_request), static_cast<int>(min_cap),
+             static_cast<int>(steps), slots.has_value(), repeat);
+  return {ids, w};
+}
+
+std::vector<torch::Tensor> inject_combine_norm_cuda(
+    torch::Tensor hyper, torch::Tensor block_out,
+    c10::optional<torch::Tensor> inj_logits,
+    c10::optional<torch::Tensor> x_in, c10::optional<torch::Tensor> wi,
+    torch::Tensor weight, int64_t hc, int64_t hidden, double eps) {
+  const int T = static_cast<int>(hyper.size(0));
+  TORCH_CHECK(hidden == 2048 && hyper.is_contiguous() && block_out.is_contiguous() && weight.is_contiguous(),
+              "inject_combine_norm_cuda: H=2048 contiguous BF16");
+  auto y = torch::empty_like(hyper);
+  auto normed = torch::empty_like(hyper);
+  auto amax = torch::empty({T * hc}, hyper.options().dtype(torch::kFloat32));
+  const bool do_gemv = x_in.has_value() && wi.has_value();
+  const int K = do_gemv ? static_cast<int>(x_in->size(1)) : 0;
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  launch_pdl(inject_norm_cuda_kernel, dim3(T, static_cast<unsigned>(hc)), dim3(256), stream,
+             reinterpret_cast<const __nv_bfloat16*>(hyper.data_ptr()),
+             reinterpret_cast<const __nv_bfloat16*>(block_out.data_ptr()),
+             inj_logits ? reinterpret_cast<const __nv_bfloat16*>(inj_logits->data_ptr()) : nullptr,
+             do_gemv ? reinterpret_cast<const __nv_bfloat16*>(x_in->data_ptr()) : nullptr,
+             do_gemv ? reinterpret_cast<const __nv_bfloat16*>(wi->data_ptr()) : nullptr,
+             reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+             reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
+             reinterpret_cast<__nv_bfloat16*>(normed.data_ptr()),
+             amax.data_ptr<float>(),
+             static_cast<int>(hidden), static_cast<int>(hc), K, static_cast<float>(eps), do_gemv);
+  return {y, normed, amax};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("bf16_small_gemm", &bf16_small_gemm);
+  m.def("route_budget_256", &route_budget_256);
+  m.def("inject_combine_norm_cuda", &inject_combine_norm_cuda);
+}

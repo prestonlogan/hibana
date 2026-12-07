@@ -62,6 +62,11 @@ class FlashNextGdn(GatedDeltaNet):
         from hibana.engine.config import current
         cfg = current()
         rows = x.reshape(-1, x.shape[-1]).shape[0]
+        if (x.is_cuda and x.dtype == torch.bfloat16 and 1 <= rows <= 16 and not cfg.stable_numerics
+                and x.shape[-1] % 128 == 0 and self.in_ba.shape[0] % 16 == 0):
+            from hibana.kernels import flashnext_fast
+            ba = flashnext_fast.bf16_small_gemm(x.reshape(rows, -1), self.in_ba).reshape(*x.shape[:-1], self.in_ba.shape[0])
+            return ba.split([self.num_v_heads, self.num_v_heads], dim=-1)
         if (cfg.trunk_tc_rows >= rows > 4 and not cfg.stable_numerics
                 and x.shape[-1] % 256 == 0 and self.in_ba.shape[0] % 16 == 0 and x.dtype == torch.bfloat16):
             from hibana.kernels import inkling

@@ -236,6 +236,10 @@ def inject_combine_norm(hyper: torch.Tensor, block: torch.Tensor, inj, hc: int, 
     result is not read back): -> (hyper', normed, block maxima), each bitwise the two kernels'. `inj`: the logits
     [T, hc], or (x, W) when `inject_splits` covers the shape: x @ W^T computed inside, cuBLAS's bits."""
     t = hyper.shape[0]
+    if (hyper.is_cuda and hidden == 2048 and 1 <= t <= 32
+            and hyper.dtype == block.dtype == weight.dtype == torch.bfloat16):
+        from hibana.kernels import flashnext_fast
+        return flashnext_fast.inject_combine_norm_cuda(hyper, block, inj, hc, hidden, weight, eps)
     y = torch.empty_like(hyper)
     normed = torch.empty_like(hyper)
     parts = torch.empty((t * hc,), dtype=torch.float32, device=hyper.device)
@@ -506,6 +510,10 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     experts, renormalized over them. Four launches, no atomics (the same bits on every run), no host sync:
     graph-capturable."""
     r, e = logits.shape
+    if (logits.is_cuda and logits.dtype == torch.bfloat16 and 1 <= r <= 16
+            and e == 256 and k <= 8 and not repeat):
+        from hibana.kernels import flashnext_fast
+        return flashnext_fast.route_budget_256(logits, k, keep, budget, slots, steps, repeat, per_request, min_cap)
     block, cp = triton.next_power_of_2(e), triton.next_power_of_2(ROUTE_CANDIDATES)
     nw = block // 32
     dev = logits.device

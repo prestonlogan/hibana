@@ -46,8 +46,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
             from hibana.kernels import inkling
             loaders.append(inkling._module)
         if cfg.flashnext_trunk == "nvfp4":
-            from hibana.kernels import nvfp4_tc
+            from hibana.kernels import nvfp4_tc, flashnext_fast
             loaders.append(nvfp4_tc._module)
+            loaders.append(flashnext_fast.module)
         if cfg.hyper_mix_cuda > 0 and cfg.flashnext_trunk in ("fp8", "nvfp4"):
             from hibana.kernels import hyper_mix_cuda
             loaders.append(hyper_mix_cuda._module_small)
