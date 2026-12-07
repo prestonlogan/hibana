@@ -24,6 +24,26 @@ from hibana.engine import accept_graphs
 from hibana.engine.accept_graphs import AcceptGraphs
 
 
+def _parse_ngram(text: str) -> tuple[int, int]:
+    if not text:
+        return 0, 0
+    n, length = text.split(":", 1)
+    return int(n), int(length)
+
+
+def _ngram_match(history: list[int], n: int, max_len: int) -> list[int] | None:
+    if len(history) < n + 4:
+        return None
+    tail = history[-n:]
+    last_tok = tail[-1]
+    for pos in range(len(history) - n - 1, n - 2, -1):
+        if history[pos] == last_tok and history[pos - n + 1:pos + 1] == tail:
+            start = pos + 1
+            avail = len(history) - start
+            return history[start:start + min(avail, max_len)] if avail >= 4 else None
+    return None
+
+
 @dataclass
 class Verification:
     requests: list[Request]
@@ -81,6 +101,10 @@ class SpecDecoder:
         from hibana.engine.config import current
         from hibana.engine.depth import parse_depths
         from hibana.engine.graphs import capture_sizes
+        self._ngram_n, self._ngram_len = _parse_ngram(current().ngram_draft)
+        self.steps = max(self.k, self._ngram_len) + 1
+        if self._ngram_len > self.k and hasattr(proposer, "k"):
+            self.proposer.max_steps = self._ngram_len
         policy = parse_depths(current().spec_depths, capture_sizes(executor.max_batch), self.k)
         if policy is not None:  # depth per batch bucket: verify graphs only where a bucket uses the depth
             self.depth_policy = policy
@@ -115,6 +139,7 @@ class SpecDecoder:
             proposer.score_drafts = True
             self.short_drafts = False  # else the proposer's capability (`drafts_short`)
             self.verify_depths = self.depth_policy.verify_depths
+        self._ngram_extra_depth = (self._ngram_len if (self._ngram_len > 0 and self._ngram_len not in self.verify_depths) else 0)
         self.width_graphs = {}
         self.device = executor.device
         n = executor.max_batch
@@ -162,6 +187,10 @@ class SpecDecoder:
         # Per-row relaxed-acceptance thresholds (top-k, logit margin), uploaded only when a request asks for them.
         self._host_relax = torch.empty((2, n), dtype=torch.float32, pin_memory=self.device.type == "cuda")
         self.relaxed_accepts = 0  # emitted tokens accepted by the relaxed rule (not the argmax)
+        self.ngram_hits = 0
+        self.ngram_proposed = 0
+        self.ngram_accepted = 0
+        self._last_was_ngram = False
         self.rounds = 0
         self.proposed = 0
         self.accepted = 0
@@ -184,9 +213,15 @@ class SpecDecoder:
             graphs = VerifyGraphs(self, depth, sizes=policy.sizes_for(depth, capture_sizes(self.ex.max_batch)))
             graphs.capture(log=log)
             self.width_graphs[depth] = graphs
+        nd = getattr(self, "_ngram_extra_depth", 0)
+        if nd:
+            graphs = VerifyGraphs(self, nd, sizes=(1,))
+            graphs.capture(log=log)
+            self.width_graphs[nd] = graphs
         self.verify_graphs = (self.width_graphs.get(self.k) or self.width_graphs[max(self.width_graphs)]) if self.width_graphs else None
         if self.drafts_short:  # draft graphs at the verify graphs' (depth, buckets)
-            self.proposer.capture_graphs(log=log, depths={d: g.sizes for d, g in self.width_graphs.items()})
+            depths = {d: g.sizes for d, g in self.width_graphs.items() if d != getattr(self, "_ngram_extra_depth", 0)}
+            self.proposer.capture_graphs(log=log, depths=depths)
         else:
             self.proposer.capture_graphs(log=log)
         self.measure_costs(log=log)
@@ -202,6 +237,7 @@ class SpecDecoder:
 
     def reset_stats(self) -> None:
         self.rounds = self.proposed = self.accepted = self.emitted = self.relaxed_accepts = 0
+        self.ngram_hits = self.ngram_proposed = self.ngram_accepted = 0
         self.draft_seconds = self.verify_seconds = self.accept_seconds = 0.0
         self.accept_decide_seconds = self.accept_commit_seconds = self.accept_feedback_seconds = 0.0
 
@@ -215,6 +251,9 @@ class SpecDecoder:
             "round_ms": 1000 * (self.draft_seconds + self.verify_seconds + self.accept_seconds) / r,
             "relaxed_accepts": self.relaxed_accepts,
         }
+        if getattr(self, "_ngram_n", 0) > 0:
+            out.update({"ngram_hits": self.ngram_hits, "ngram_proposed": self.ngram_proposed,
+                        "ngram_accepted": self.ngram_accepted})
         policy = getattr(self, "depth_policy", None)
         if isinstance(policy, RowBudget):
             out["budget"] = policy.stats()
@@ -372,14 +411,30 @@ class SpecDecoder:
         toks_t, poss_t, slots_t = rows[0], rows[1], rows[2].to(torch.int32)
         inputs = StepInputs(toks_t, poss_t, slots_t)
         short = self.drafts_short
-        proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": k} if short else {}))
-        proposal = proposed if isinstance(proposed, Proposal) else Proposal(proposed)
+        copied = None
+        if getattr(self, "_ngram_n", 0) > 0 and b_sz == 1 and not packed:
+            copied = _ngram_match(reqs[0].prompt_ids + reqs[0].output_ids, self._ngram_n, self._ngram_len)
+        if copied is not None:
+            if len(copied) > k and self._ngram_len in self.width_graphs:
+                k = self._ngram_len
+            copied = copied[:k] + [copied[-1]] * max(0, k - len(copied))
+            if hasattr(self.proposer, "_feedback_enabled"):
+                self.proposer._feedback_enabled = ex.use_graphs
+            proposal = Proposal(torch.tensor([copied[:k]], dtype=torch.int64, device=d))
+            self.ngram_hits += 1
+            self.ngram_proposed += k
+            self._last_was_ngram = True
+        else:
+            self._last_was_ngram = False
+            proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": k} if short else {}))
+            proposal = proposed if isinstance(proposed, Proposal) else Proposal(proposed)
         if proposal.columns is not None:
             proposal.columns.on_wait = self.waiting
         y = proposal.tokens
         s_len = k + 1
         sampled = any(not r.params.greedy for r in reqs)
-        if (y.shape != (b_sz, k if short else self.k) or y.dtype != torch.int64 or y.device.type != self.device.type
+        width = k if (short or self._last_was_ngram) else self.k
+        if (y.shape != (b_sz, width) or y.dtype != torch.int64 or y.device.type != self.device.type
                 or (self.device.index is not None and y.device.index != self.device.index)):
             raise ValueError("proposer must return int64 [batch, k] on the target device")
         if getattr(self, "ragged_graphs", None) is not None and ex.use_graphs:
@@ -767,6 +822,8 @@ class SpecDecoder:
             depth = k if limits is None else limits[i]
             self.proposed += depth
             self.accepted += a
+            if getattr(self, "_last_was_ngram", False):
+                self.ngram_accepted += a
             self.emitted += len(emitted)
             if observe is not None:
                 observe(r, depth, a)

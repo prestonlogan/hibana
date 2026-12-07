@@ -40,6 +40,12 @@ class DraftFp8Linear:
             from hibana.kernels import w3
             if flat.shape[0] <= w3.MAX_ROWS:
                 return w3.w3_linear(flat, self.w3).reshape(*x.shape[:-1], self.weight.shape[0])
+        from hibana.engine.config import current
+        tc_rows = current().trunk_tc_rows
+        if (tc_rows >= flat.shape[0] > 4 and flat.shape[1] % 256 == 0
+                and self.weight.shape[0] % 16 == 0 and flat.dtype == torch.bfloat16 and flat.is_cuda):
+            from hibana.kernels import inkling
+            return inkling.qkv(flat, self.weight, scales=self.scale.reshape(1)).reshape(*x.shape[:-1], self.weight.shape[0])
         packed, scale = quant_dynamic(flat)
         out = torch._scaled_mm(packed, self.weight.T, scale_a=scale, scale_b=self.scale,
                                out_dtype=torch.bfloat16)

@@ -177,9 +177,10 @@ class FlashNext:
         self.mixer = HyperConnection.load(w, f"{PREFIX}.hyper_connection_mixer", target.hc_count, target.hidden_size, target.rms_norm_eps, self.device,
                                           combine=False)
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
-        self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
+        head_precision = "fp8" if (self.precision == "nvfp4" and expert_layers) else self.precision
+        self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, head_precision,
                                         ColumnParallel((div_even(target.vocab_size, tp.size),)),
-                                        keep_fp8=(self.precision == "nvfp4"))
+                                        keep_fp8=(head_precision == "nvfp4"))
         self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()
@@ -226,13 +227,17 @@ class FlashNext:
         """Calibrated 3-bit decode copies (hibana/weights/flashnext_w3_calibrate.py) over the FP8 trunk, by `linears()` name;
         calls of at most 64 rows then read them (`TrunkLinear.__call__`), prefill keeps the FP8 weights. The routed
         experts' entries (`layers.N.experts.*`) were loaded with the layers, or skipped."""
-        if self.precision != "fp8":
-            raise ValueError("calibrated 3-bit trunk copies go over the FP8 trunk (HIBANA_FLASHNEXT_TRUNK=fp8)")
         if isinstance(calibrated, (str, Path)):
             from hibana.weights.w3_checkpoint import CalibratedWeights
             calibrated = CalibratedWeights(calibrated, revision=self.full_target.model_revision)
-        linears = dict(self.linears())
         names = [name for name in calibrated.weights if ".experts." not in name]
+        if not names:
+            if log:
+                log(f"  w3: experts-only checkpoint from {calibrated.directory}")
+            return calibrated.identity
+        if self.precision != "fp8":
+            raise ValueError("calibrated 3-bit trunk copies go over the FP8 trunk (HIBANA_FLASHNEXT_TRUNK=fp8)")
+        linears = dict(self.linears())
         missing = sorted(set(names) - set(linears))
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")

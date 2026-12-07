@@ -293,6 +293,8 @@ class AcceptGraphs:
                 r.push(int(tok))
             spec.proposed += k
             spec.accepted += a
+            if getattr(spec, "_last_was_ngram", False):
+                spec.ngram_accepted += a
             spec.emitted += count
             if observe is not None:
                 observe(r, k, a)

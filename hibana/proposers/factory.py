@@ -67,7 +67,7 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
         from hibana.engine.config import current
         cfg = current()
-        if cfg.draft_head != "fp8" and not cfg.w3_decode and cls is ParallelDraftModel and model.target.name == "qwen4" \
+        if cfg.draft_head != "fp8" and getattr(model.lm_head, "w3", None) is None and cls is ParallelDraftModel and model.target.name == "qwen4" \
                 and not getattr(model, "tensor_parallel", False):
             # Qwen4 (no 3-bit decode copies): the selector's top-k from a low-bit copy of the lm_head, its shortlist
             # rescored by the FP8 rows; the shortlist is 4x the top-k, so the exact top-k is nearly always on it

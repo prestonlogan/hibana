@@ -703,8 +703,14 @@ class ParallelProposer:
         cut = (state.end if end is None else end) - self.recent
         n = -(-cut // PAGE)
         self._refresh_have(state)
-        avail = state.have[:n] if have is None else (state.have[:n] & have[:n])
-        order = np.argsort(-np.where(avail, mass[:n], -np.inf), kind='stable')
+        if n <= 0 or len(state.stored) == 0:
+            return
+        width = min(n, len(state.stored), len(state.have), mass.shape[0])
+        if width <= 0:
+            return
+        avail = state.have[:width] if have is None else (state.have[:width] & have[:width])
+        order = np.argsort(-np.where(avail, mass[:width], -np.inf), kind='stable')
+        n = width
         sizes = np.full(n, PAGE)
         sizes[-1] = cut - (n - 1) * PAGE
         fits = avail[order] & (np.cumsum(sizes[order]) <= self.budget - self.recent)
@@ -777,7 +783,7 @@ class ParallelProposer:
         for state in states:
             self._settle(state)
             self.kv.trim(state)
-            self.kv.ensure(state, state.end, state.end + self.k + 1)  # where the coming round's tokens are written
+            self.kv.ensure(state, state.end, state.end + max(self.k, getattr(self, "max_steps", self.k)) + 1)  # where the coming round's tokens are written
             if state.held is None:
                 # a request that lost its pick has only its recent tokens left, and grows a window again
                 history = self.kv.rows(state, max(state.low, state.end - self.window, min(state.blocks) * PAGE), state.end)
@@ -833,7 +839,7 @@ class ParallelProposer:
         counts = [len(tokens) for tokens in emitted]
         starts = [req.committed_len - count for req, count in zip(requests, counts)]
         states = [req.proposer_state for req in requests]
-        if (any(not 1 <= n <= self.k + 1 for n in counts)
+        if (any(not 1 <= n <= max(self.k, getattr(self, "max_steps", self.k)) + 1 for n in counts)
                 or any(not isinstance(s, DraftState) or not s.valid or s.end != start or start < 0
                        for s, start in zip(states, starts))
                 or len({s.slot for s in states}) != len(states)):
@@ -889,7 +895,7 @@ class ParallelProposer:
         if (any(not isinstance(s, DraftState) or not s.valid or s.end != req.committed_len or s.end < 0
                 for s, req in zip(states, requests))
                 or len({s.slot for s in states}) != len(states)
-                or any(any(req.committed_len < p < req.committed_len + self.k + 1 for p in req.private) for req in requests)):
+                or any(any(req.committed_len < p < req.committed_len + max(self.k, getattr(self, "max_steps", self.k)) + 1 for p in req.private) for req in requests)):
             raise ValueError('accepted rows do not follow private draft prefixes')
         return [req.committed_len for req in requests], [s.slot for s in states]
 
@@ -926,7 +932,7 @@ class ParallelProposer:
         """Advance the private draft prefixes after the device feedback pass landed."""
         for req, tokens in zip(requests, emitted):
             state = req.proposer_state
-            if not isinstance(state, DraftState) or not 1 <= len(tokens) <= self.k + 1 or state.end + len(tokens) != req.committed_len:
+            if not isinstance(state, DraftState) or not 1 <= len(tokens) <= max(self.k, getattr(self, "max_steps", self.k)) + 1 or state.end + len(tokens) != req.committed_len:
                 raise ValueError('accepted rows do not follow private draft prefixes')
             state.end = req.committed_len
             if self.pages:

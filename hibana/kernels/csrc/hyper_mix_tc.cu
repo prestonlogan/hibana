@@ -148,6 +148,7 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_tc_kernel(
   // Prefetch first weight chunk before consuming Kernel 1 partials.
   uint4 wv0_cur = __ldcs(reinterpret_cast<const uint4*>(w_row0 + t * 16));
   uint4 wv1_cur = __ldcs(reinterpret_cast<const uint4*>(w_row1 + t * 16));
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
 
   const int tid = threadIdx.x;
   const float sd_sc = *s_down;
@@ -251,24 +252,33 @@ torch::Tensor hyper_mix_tc(
       static_cast<const uint8_t*>(w_down.data_ptr()),
       M, N_down, K);
 
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(H / 16);
+  cfg.blockDim = dim3(128);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
   if (N_down == 256) {
-    hyper_up_gate_mean_tc_kernel<256><<<H / 16, 128, 0, stream>>>(
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_tc_kernel<256>,
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
         partials.data_ptr<float>(),
         s_down.data_ptr<float>(),
         static_cast<const uint8_t*>(w_up.data_ptr()),
         s_up.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
-        M, H);
+        M, H));
   } else {
-    hyper_up_gate_mean_tc_kernel<320><<<H / 16, 128, 0, stream>>>(
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_tc_kernel<320>,
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
         partials.data_ptr<float>(),
         s_down.data_ptr<float>(),
         static_cast<const uint8_t*>(w_up.data_ptr()),
         s_up.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
-        M, H);
+        M, H));
   }
   return out;
 }

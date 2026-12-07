@@ -265,6 +265,8 @@ __global__ void __launch_bounds__(kE) prep_and_quant_kernel(const Params p) {
     const int e = p.ids[i];
     if (e >= 0 && e < kE && p.wts[i] != 0.f) p.order[start[slot[e]] + atomicAdd(fill + e, 1)] = i;
   }
+  __syncthreads();
+  grid_launch();
 }
 
 template <int NT>
@@ -328,6 +330,7 @@ __device__ __forceinline__ void up_swiglu_warp(
 }
 
 __global__ void __launch_bounds__(kWarps * 32) up_swiglu_kernel(const Params p) {
+  grid_wait();
   __shared__ float hsm_u[kWarps][16][kMaxRows + 1];
   __shared__ float hsm_g[kWarps][16][kMaxRows + 1];
   const int warp = threadIdx.x >> 5;
@@ -384,6 +387,7 @@ __device__ __forceinline__ void down_warp(const Params& p, const uint8_t* w2, co
 }
 
 __global__ void __launch_bounds__(kWarps * 32) down_combine_kernel(const Params p) {
+  grid_wait();
   const int d = blockIdx.y;
   const int D = p.plan[0];
   __shared__ int last;
@@ -423,9 +427,22 @@ __global__ void __launch_bounds__(kWarps * 32) down_combine_kernel(const Params 
   if (threadIdx.x == 0 && D > 0) p.counters[blockIdx.x] = 0;
 }
 
-void launch(void (*kernel)(const Params), dim3 grid, dim3 block, cudaStream_t stream, const Params& p) {
-  kernel<<<grid, block, 0, stream>>>(p);
-  C10_CUDA_CHECK(cudaGetLastError());
+void launch(void (*kernel)(const Params), dim3 grid, dim3 block, cudaStream_t stream, const Params& p, bool pdl) {
+  if (!pdl) {
+    kernel<<<grid, block, 0, stream>>>(p);
+    C10_CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, p));
 }
 
 struct ScratchLayout {
@@ -507,9 +524,9 @@ torch::Tensor qwen4_routed_moe(
 
   const int d_max = std::min(kE, M * topk);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  launch(prep_and_quant_kernel, dim3(1), dim3(kE), stream, p);
-  launch(up_swiglu_kernel, dim3(d_max * (kI / kBlockRows)), dim3(kWarps * 32), stream, p);
-  launch(down_combine_kernel, dim3(kH / kBlockRows, d_max), dim3(kWarps * 32), stream, p);
+  launch(prep_and_quant_kernel, dim3(1), dim3(kE), stream, p, false);
+  launch(up_swiglu_kernel, dim3(d_max * (kI / kBlockRows)), dim3(kWarps * 32), stream, p, true);
+  launch(down_combine_kernel, dim3(kH / kBlockRows, d_max), dim3(kWarps * 32), stream, p, true);
   return out;
 }
 

@@ -131,7 +131,7 @@ class ParallelDraftModel:
                 if self.is_fp8_name(name):
                     self.fp8_weights[name] = DraftFp8Linear.from_bf16(self.weights.pop(name))
             from hibana.kernels import w3
-            if w3.enabled():  # the 3-bit decode copies cover the FP8 draft as well
+            if w3.enabled() and getattr(getattr(target, "lm_head", None), "w3", None) is not None:  # the 3-bit decode copies cover the FP8 draft as well
                 w3.attach_draft(self)
 
     @staticmethod

@@ -138,11 +138,20 @@ INJECT_K = 10240
 # (up to rows, splits, split length) for K = INJECT_K; cuBLAS's 23 splits hold to 123 rows, but past 32 the per-row
 # programs cost more than the launches they save
 INJECT_SPLITS = ((16, 40, 256), (32, 23, 448))
+QWEN4_INJECT_K = 8192
+QWEN4_INJECT_SPLITS = ((16, 22, 384),)
 
 
 def inject_splits(rows: int, k: int, device: torch.device):
     """(splits, length) of cuBLAS's split-K inject GEMM for `rows` x `k`, or None (cuBLAS keeps it)."""
-    if k != INJECT_K or rows < 2 or device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 1):
+    if rows < 2 or device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 1):
+        return None
+    if k == QWEN4_INJECT_K:
+        for top, splits, length in QWEN4_INJECT_SPLITS:
+            if rows <= top:
+                return splits, length
+        return None
+    if k != INJECT_K:
         return None
     for top, splits, length in INJECT_SPLITS:
         if rows <= top:
