@@ -109,7 +109,7 @@ class FlashNext:
         # MTP draft head is replicated and builds from the whole geometry.
         self.full_target = target
         self._extras = None
-        self.precision = precision or current().flashnext_trunk  # bf16 | fp8
+        self.precision = precision or current().flashnext_trunk  # bf16 | fp8 | nvfp4
         mix_rows = current().hyper_mix_cuda
         # Prefixes produced with these kernels use different arithmetic from the reference chain.
         identity = {"hyper_mix_cuda": mix_rows} if mix_rows else {}
@@ -117,6 +117,8 @@ class FlashNext:
             identity["trunk_tc_rows"] = current().trunk_tc_rows
         if current().flashnext_experts == "cuda":
             identity["flashnext_experts"] = "cuda"
+        if self.precision == "nvfp4":
+            identity["flashnext_trunk"] = "nvfp4"
         self.arithmetic_identity = identity or None
         # The calibrated 3-bit copies (HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT). When the checkpoint carries the
         # routed experts and HIBANA_FLASHNEXT_EXPERTS is not nvfp4, those are the only expert copy: the NVFP4
@@ -176,7 +178,8 @@ class FlashNext:
                                           combine=False)
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
-                                        ColumnParallel((div_even(target.vocab_size, tp.size),)))
+                                        ColumnParallel((div_even(target.vocab_size, tp.size),)),
+                                        keep_fp8=(self.precision == "nvfp4"))
         self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()

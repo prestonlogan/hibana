@@ -154,3 +154,30 @@ def silu_mul_nvfp4_quantize(gate_up: torch.Tensor, global_scale: torch.Tensor, p
     sf = _scale_buffer(m, k, gate_up.device)
     _launch(gate_up, global_scale, q, sf, m, k, k_pad_groups, silu_mul=True, pairs=pairs)
     return q, sf
+
+
+@triton.jit
+def _nvfp4_dynamic_scale_kernel(x_ptr, inv_gs_w_ptr, gs_x_ptr, alpha_ptr, n_elements, BLOCK: tl.constexpr):
+    amax = tl.zeros((), dtype=tl.float32)
+    offs = tl.arange(0, BLOCK)
+    for start in range(0, n_elements, BLOCK):
+        idx = start + offs
+        vals = tl.load(x_ptr + idx, mask=idx < n_elements, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(vals), axis=0))
+    gs_x = 2688.0 / tl.maximum(amax, 1e-6)
+    inv_gs_w = tl.load(inv_gs_w_ptr)
+    tl.store(gs_x_ptr, gs_x)
+    tl.store(alpha_ptr, inv_gs_w / gs_x)
+
+
+def nvfp4_dynamic_scale(x: torch.Tensor, inv_gs_w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic per-tensor NVFP4 activation global scale and GEMM alpha (1-element FP32 GPU tensors, graph-safe)."""
+    n = x.numel()
+    if n <= 65536:
+        gs_x = torch.empty((1,), dtype=torch.float32, device=x.device)
+        alpha = torch.empty((1,), dtype=torch.float32, device=x.device)
+        _nvfp4_dynamic_scale_kernel[(1,)](x, inv_gs_w, gs_x, alpha, n, BLOCK=2048, num_warps=8)
+        return gs_x, alpha
+    amax = x.abs().amax().float().clamp_min(1e-6)
+    gs_x = (2688.0 / amax).reshape(1)
+    return gs_x, (inv_gs_w / gs_x).reshape(1)

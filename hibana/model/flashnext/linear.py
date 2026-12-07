@@ -23,20 +23,40 @@ GEMV_MAX_ROWS = 4
 
 @dataclass
 class TrunkLinear:
-    weight: torch.Tensor  # [N, K] bf16, or float8_e4m3fn with `scale`
+    weight: torch.Tensor  # [N, K] bf16, float8_e4m3fn with `scale`, or uint8 packed NVFP4 with `nvfp4`
     scale: torch.Tensor | None = None  # [1, 1] fp32 weight scale (fp8 only)
     w3: object = None  # optional 3-bit decode copy (hibana.kernels.w3.W3Weight)
     nf12: object = None  # optional lossless 12-bit copy of a BF16 matrix, which Inkling's decode reads (hibana.kernels.nf12.Nf12)
+    nvfp4: tuple[torch.Tensor, ...] | None = None  # optional NVFP4 (w_fp4, w_sf_swz, w_pack, sf_pack, inv_gs_w, n_out, k_in)
     shard: Shard = REPLICATED  # which part of the checkpoint's matrix this rank holds (its 3-bit copy loads the same)
 
     @classmethod
-    def from_bf16(cls, weight: torch.Tensor, precision: str, shard: Shard = REPLICATED) -> "TrunkLinear":
+    def from_bf16(cls, weight: torch.Tensor, precision: str, shard: Shard = REPLICATED,
+                  keep_fp8: bool = False) -> "TrunkLinear":
         """`weight` is the checkpoint's whole matrix; this rank keeps its `shard`, quantized with the whole matrix's
-        FP8 scale, so every rank's part is exactly its rows or columns of the single-GPU copy."""
+        scale, so every rank's part is exactly its rows or columns of the single-GPU copy."""
         if weight.ndim != 2 or weight.dtype != torch.bfloat16:
             raise ValueError("trunk projections are BF16 matrices in the checkpoint")
         if precision == "bf16":
             return cls(shard(weight).contiguous(), shard=shard)
+        if precision == "nvfp4":
+            sharded = shard(weight).contiguous()
+            n, k = sharded.shape
+            if n >= 1024 and k >= 512 and n % 128 == 0 and k % 512 == 0 and sharded.is_cuda:
+                from hibana.kernels.nvfp4_tc import pack_weight_mma
+                w_amax = weight.float().abs().amax().clamp_min(1e-12)
+                gs_w = (2688.0 / w_amax).reshape(1)
+                w_fp4, w_sf_swz, w_pack, sf_pack = pack_weight_mma(sharded, gs_w)
+                inv_gs_w = (1.0 / gs_w).reshape(1)
+                if keep_fp8:
+                    # lm_head only runs M <= 16 in decode/verify; keep FP8 for ShortlistHead and M > 16 fallback.
+                    scale = (w_amax / FP8_MAX).clamp_min(1e-12).reshape(1, 1)
+                    packed = (sharded.float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+                    nv = (None, None, w_pack, sf_pack, inv_gs_w, n, k)
+                    return cls(packed.contiguous(), scale, nvfp4=nv, shard=shard)
+                nv = (w_fp4, w_sf_swz, w_pack, sf_pack, inv_gs_w, n, k)
+                return cls(w_fp4, None, nvfp4=nv, shard=shard)
+            precision = "fp8"
         if precision != "fp8":
             raise ValueError(f"unknown trunk precision {precision!r}")
         scale = (weight.float().abs().amax() / FP8_MAX).clamp_min(1e-12).reshape(1, 1)
@@ -44,7 +64,8 @@ class TrunkLinear:
         return cls(packed.contiguous(), scale, shard=shard)
 
     @classmethod
-    def load(cls, w, names: list[str], device, precision: str, shard: Shard = REPLICATED) -> "TrunkLinear":
+    def load(cls, w, names: list[str], device, precision: str, shard: Shard = REPLICATED,
+             keep_fp8: bool = False) -> "TrunkLinear":
         """One projection, or several fused along the output dimension; `shard` keeps this rank's part."""
         parts = [w.get(n).to(device) for n in names]
         weight = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
@@ -52,20 +73,24 @@ class TrunkLinear:
         keep = current().trunk_keep_bf16
         if keep and re.search(keep, names[0]):
             precision = "bf16"
-        return cls.from_bf16(weight, precision, shard)
+        return cls.from_bf16(weight, precision, shard, keep_fp8=keep_fp8)
 
     @property
     def out_features(self) -> int:
-        return self.weight.shape[0]
+        return self.nvfp4[5] if self.nvfp4 is not None else self.weight.shape[0]
 
     @property
     def in_features(self) -> int:
-        return self.weight.shape[1]
+        return self.nvfp4[6] if self.nvfp4 is not None else self.weight.shape[1]
 
     @property
     def bytes(self) -> int:
         copy = self.w3 if self.w3 is not None else self.nf12
-        return copy.bytes if copy is not None else self.weight.numel() * self.weight.element_size()
+        if copy is not None:
+            return copy.bytes
+        if self.nvfp4 is not None:
+            return self.nvfp4[2].numel() + self.nvfp4[3].numel()
+        return self.weight.numel() * self.weight.element_size()
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float() * self.scale.float() if self.scale is not None else self.weight.float()
@@ -85,6 +110,28 @@ class TrunkLinear:
         flat = x.reshape(-1, x.shape[-1])
         rows = flat.shape[0]
         k = self.in_features
+        if self.nvfp4 is not None and not self._uses_w3(rows):
+            w_fp4, w_sf_swz, w_pack, sf_pack, inv_gs_w, n_out, _ = self.nvfp4
+            if rows <= 16 and flat.dtype == torch.bfloat16:
+                if act == fk.ACT_SILU:
+                    flat = torch.nn.functional.silu(flat)
+                elif act == fk.ACT_SILU_MUL:
+                    flat = fk.silu_mul(flat)
+                from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc
+                out = nvfp4_w4a16_tc(flat.contiguous(), w_pack, sf_pack, inv_gs_w, n_out)
+                return out.reshape(*x.shape[:-1], n_out)
+            if w_fp4 is not None:
+                if act == fk.ACT_SILU:
+                    flat = torch.nn.functional.silu(flat)
+                elif act == fk.ACT_SILU_MUL:
+                    flat = fk.silu_mul(flat)
+                from flashinfer import mm_fp4
+                from hibana.kernels.nvfp4_quant import nvfp4_dynamic_scale, nvfp4_quantize
+                flat = flat.contiguous()
+                gs_x, alpha = nvfp4_dynamic_scale(flat, inv_gs_w)
+                x_fp4, x_sf = nvfp4_quantize(flat, gs_x)
+                out = mm_fp4(x_fp4, w_fp4.T, x_sf, w_sf_swz.T, alpha, torch.bfloat16, backend="cutlass")
+                return out.reshape(*x.shape[:-1], n_out)
         if self.scale is not None and act == fk.ACT_SILU_MUL and self._uses_w3(rows) and k % 32 == 0:
             # SiLU-mul straight into the 3-bit GEMM's grouped E4M3 input (one launch; the bits of silu_mul + quant_groups)
             from hibana.kernels import w3

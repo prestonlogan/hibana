@@ -92,6 +92,23 @@ def test_qwen4_routed_moe_matches_cutlass(rows):
     assert cos > 0.998, f"cosine {cos} below 0.998"
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8, 10, 16])
+@pytest.mark.parametrize("n,k", [(2048, 512), (4096, 2048)])
+def test_nvfp4_w4a16_tc_matches_bf16_reference(rows, n, k):
+    from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc, pack_weight_mma
+
+    g = torch.Generator(device="cuda").manual_seed(rows * 31 + n + k)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16, generator=g)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
+    gs_w = (2688.0 / w.float().abs().amax().clamp_min(1e-12)).reshape(1)
+    _, _, w_pack, sf_pack = pack_weight_mma(w, gs_w)
+    got = nvfp4_w4a16_tc(x, w_pack, sf_pack, (1.0 / gs_w).reshape(1), n)
+    ref = x.float() @ w.float().T
+    cos = F.cosine_similarity(got.float().flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.994, f"cosine {cos} below 0.994"
+
+
+
 @pytest.mark.parametrize("shape", [(1, 2560), (4, 6144), (3, 640)])
 def test_quant_small_matches_draft_quant(shape):
     from hibana.kernels.draft_fp8 import quant_dynamic

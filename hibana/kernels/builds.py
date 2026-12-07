@@ -40,12 +40,15 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         from hibana.model.flashnext import ple
         if spec and cfg.ssm_state == "fp32":
             loaders.append(gdn_verify.module)
-        if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode rows (TrunkLinear); a BF16 trunk never calls it
+        if cfg.flashnext_trunk in ("fp8", "nvfp4"):  # decode rows (TrunkLinear); a BF16 trunk never calls it
             loaders.append(fp8_gemv_cuda._module)
         if cfg.trunk_tc_rows > 0:
             from hibana.kernels import inkling
             loaders.append(inkling._module)
-        if cfg.hyper_mix_cuda > 0 and cfg.flashnext_trunk == "fp8":
+        if cfg.flashnext_trunk == "nvfp4":
+            from hibana.kernels import nvfp4_tc
+            loaders.append(nvfp4_tc._module)
+        if cfg.hyper_mix_cuda > 0 and cfg.flashnext_trunk in ("fp8", "nvfp4"):
             from hibana.kernels import hyper_mix_cuda
             loaders.append(hyper_mix_cuda._module_small)
             if cfg.hyper_mix_cuda > 4:
