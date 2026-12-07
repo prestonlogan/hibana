@@ -119,6 +119,13 @@ class TrunkLinear:
                 flat = torch.nn.functional.silu(flat)
             elif act == fk.ACT_SILU_MUL:
                 flat = fk.silu_mul(flat)
+            from hibana.engine.config import current
+            tc_rows = current().trunk_tc_rows
+            if (tc_rows >= rows > GEMV_MAX_ROWS and k % 256 == 0 and self.out_features % 16 == 0
+                    and flat.dtype == torch.bfloat16):
+                from hibana.kernels import inkling
+                out = inkling.qkv(flat.contiguous(), self.weight, scales=self.scale.reshape(1))
+                return out.reshape(*x.shape[:-1], self.out_features)
             pre = hyper_prefill.fp8_input(x) if act == fk.ACT_NONE else None
             if pre is not None:  # a hyper-connection's block input: its one shared FP8 copy
                 x_q, x_scale = pre

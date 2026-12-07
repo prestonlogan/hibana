@@ -111,8 +111,13 @@ class FlashNext:
         self._extras = None
         self.precision = precision or current().flashnext_trunk  # bf16 | fp8
         mix_rows = current().hyper_mix_cuda
-        # Prefixes produced with the CUDA mix use different arithmetic from the FP8 chain.
-        self.arithmetic_identity = {"hyper_mix_cuda": mix_rows} if mix_rows else None
+        # Prefixes produced with these kernels use different arithmetic from the reference chain.
+        identity = {"hyper_mix_cuda": mix_rows} if mix_rows else {}
+        if current().trunk_tc_rows:
+            identity["trunk_tc_rows"] = current().trunk_tc_rows
+        if current().flashnext_experts == "cuda":
+            identity["flashnext_experts"] = "cuda"
+        self.arithmetic_identity = identity or None
         # The calibrated 3-bit copies (HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT). When the checkpoint carries the
         # routed experts and HIBANA_FLASHNEXT_EXPERTS is not nvfp4, those are the only expert copy: the NVFP4
         # experts are never read. Under tensor parallelism each rank holds half of them, whole (expert parallel).
@@ -122,7 +127,7 @@ class FlashNext:
                 raise ValueError("Flash-Next's 3-bit copies are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT")
             from hibana.weights.w3_checkpoint import CalibratedWeights
             calibrated = CalibratedWeights(current().w3_checkpoint, revision=target.model_revision)
-        expert_layers = calibrated.expert_layers() if calibrated and current().flashnext_experts != "nvfp4" else set()
+        expert_layers = calibrated.expert_layers() if calibrated and current().flashnext_experts == "w3" else set()
         if expert_layers and expert_layers != set(range(target.num_layers)):
             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
         vision = current().vision

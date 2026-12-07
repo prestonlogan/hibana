@@ -38,13 +38,21 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         loaders.append(iq2_moe._module)
     if target.family == "flashnext":
         from hibana.model.flashnext import ple
+        if spec and cfg.ssm_state == "fp32":
+            loaders.append(gdn_verify.module)
         if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode rows (TrunkLinear); a BF16 trunk never calls it
             loaders.append(fp8_gemv_cuda._module)
+        if cfg.trunk_tc_rows > 0:
+            from hibana.kernels import inkling
+            loaders.append(inkling._module)
         if cfg.hyper_mix_cuda > 0 and cfg.flashnext_trunk == "fp8":
             from hibana.kernels import hyper_mix_cuda
             loaders.append(hyper_mix_cuda._module_small)
             if cfg.hyper_mix_cuda > 4:
                 loaders.append(hyper_mix_cuda._module_tc)
+        if cfg.flashnext_experts == "cuda":
+            from hibana.kernels import qwen4_moe
+            loaders.append(qwen4_moe._module)
         if (tp_size == 1 and cfg.ple_resident != "1") or cfg.ple_resident == "0":  # two Sparks hold the PLE table in device memory
             loaders.append(ple._native)
     if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head

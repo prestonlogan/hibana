@@ -60,6 +60,38 @@ def test_cuda_hyper_mix_matches_unquantized_activation_reference(hidden, rank, r
     _close(hyper_mix_fp8_cuda(x, w_down, s_down, w_up, s_up, hidden), expected)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 10, 16])
+def test_qwen4_routed_moe_matches_cutlass(rows):
+    from flashinfer.fused_moe import cutlass_fused_moe
+    from hibana.kernels.qwen4_moe import qwen4_routed_moe
+    from hibana.model.flashnext.moe import swizzle_block_scales_batched
+
+    dev = torch.device("cuda")
+    E, H, I, topk = 256, 2048, 512, 8
+    g = torch.Generator(device=dev).manual_seed(100 + rows)
+    x = torch.randn(rows, H, device=dev, dtype=torch.bfloat16, generator=g) * 0.5
+    w13 = torch.randint(0, 256, (E, 2 * I, H // 2), device=dev, dtype=torch.uint8, generator=g)
+    s13 = swizzle_block_scales_batched((torch.rand(E, 2 * I, H // 16, device=dev, generator=g) * 2.0 + 0.1).to(torch.float8_e4m3fn))
+    w2 = torch.randint(0, 256, (E, H, I // 2), device=dev, dtype=torch.uint8, generator=g)
+    s2 = swizzle_block_scales_batched((torch.rand(E, H, I // 16, device=dev, generator=g) * 2.0 + 0.1).to(torch.float8_e4m3fn))
+    g1 = torch.full((E,), 1e-3, device=dev, dtype=torch.float32)
+    g2 = torch.full((E,), 1e-3, device=dev, dtype=torch.float32)
+    gs1 = torch.tensor(20.0, device=dev, dtype=torch.float32)
+    gs2 = torch.tensor(20.0, device=dev, dtype=torch.float32)
+    ids = torch.stack([torch.randperm(24, device=dev, dtype=torch.int32, generator=g)[:topk] for _ in range(rows)])
+    wts = torch.softmax(torch.randn(rows, topk, device=dev, generator=g), dim=-1).float()
+    wts[:, 4:] = 0.0
+    ref = cutlass_fused_moe(
+        input=x, token_selected_experts=ids, token_final_scales=wts,
+        fc1_expert_weights=w13.view(torch.long), fc2_expert_weights=w2.view(torch.long),
+        output_dtype=torch.bfloat16, quant_scales=[gs1, s13, g1, gs2, s2, g2],
+        tune_max_num_tokens=max(1, 1 << (rows - 1).bit_length()),
+    )[0]
+    got = qwen4_routed_moe(x, ids, wts, w13, s13, w2, s2, g1, g2, gs1, gs2)
+    cos = F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item()
+    assert cos > 0.998, f"cosine {cos} below 0.998"
+
+
 @pytest.mark.parametrize("shape", [(1, 2560), (4, 6144), (3, 640)])
 def test_quant_small_matches_draft_quant(shape):
     from hibana.kernels.draft_fp8 import quant_dynamic

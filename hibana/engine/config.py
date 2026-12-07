@@ -108,9 +108,10 @@ class EngineConfig:
     ssm_compensators: int | None = None       # HIBANA_SSM_COMPENSATORS: FP16 rank-one outlier terms kept beside the quantized state (0-16; unset: 4, or 8 for int4)
     flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
+    trunk_tc_rows: int = 0                    # HIBANA_TRUNK_TC_ROWS: Flash-Next FP8 TrunkLinear calls of 5..N rows (<= 16) run via inkling.qkv BF16-act TC (0: off)
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     hyper_mix_cuda: int = 0                   # HIBANA_HYPER_MIX_CUDA: Flash-Next calls of at most this many rows (<= 16) mix in kernels/hyper_mix_cuda.py, BF16 activations (0: off)
-    flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
+    flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4 | cuda (SM120/121 Qwen4 NVFP4 MoE for <=16 rows)
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
     vision_max_pixels: int = 16_777_216       # HIBANA_VISION_MAX_PIXELS: the Qwen targets' resize cap per image (16,384 tokens)
@@ -175,6 +176,8 @@ class EngineConfig:
                              f"got {self.qsa_prefill_backend!r}")
         if not 0 <= self.hyper_mix_cuda <= 16:
             raise ValueError("HIBANA_HYPER_MIX_CUDA must be between 0 and 16")
+        if not 0 <= self.trunk_tc_rows <= 16:
+            raise ValueError("HIBANA_TRUNK_TC_ROWS must be between 0 and 16")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
@@ -220,6 +223,7 @@ class EngineConfig:
             ssm_compensators=_int(e, "HIBANA_SSM_COMPENSATORS", None),
             flashnext_trunk=_str(e, "HIBANA_FLASHNEXT_TRUNK", "fp8"),
             trunk_keep_bf16=_str(e, "HIBANA_TRUNK_KEEP_BF16"),
+            trunk_tc_rows=_int(e, "HIBANA_TRUNK_TC_ROWS", 0),
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
             hyper_mix_cuda=_int(e, "HIBANA_HYPER_MIX_CUDA", 0),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),

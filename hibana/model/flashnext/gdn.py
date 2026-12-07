@@ -13,7 +13,7 @@ from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 
 
 class FlashNextGdn(GatedDeltaNet):
-    cuda_verify = False  # the vendored Triton verify recurrence and replay
+    cuda_verify = True  # SM120/121 CUDA verify recurrence and bit-exact commit (kernels/gdn_verify.py)
 
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, target, precision: str):  # noqa: D107
         self.layer_id = layer_id
@@ -49,6 +49,17 @@ class FlashNextGdn(GatedDeltaNet):
     @property
     def input_scale(self):
         return None
+
+    def _project_ba(self, x):
+        from hibana.engine.config import current
+        cfg = current()
+        rows = x.reshape(-1, x.shape[-1]).shape[0]
+        if (cfg.trunk_tc_rows >= rows > 4 and not cfg.stable_numerics
+                and x.shape[-1] % 256 == 0 and self.in_ba.shape[0] % 16 == 0 and x.dtype == torch.bfloat16):
+            from hibana.kernels import inkling
+            ba = inkling.qkv(x.reshape(rows, -1).contiguous(), self.in_ba).reshape(*x.shape[:-1], self.in_ba.shape[0])
+            return ba.split([self.num_v_heads, self.num_v_heads], dim=-1)
+        return super()._project_ba(x)
 
     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
         rows = x.reshape(-1, x.shape[-1]).shape[0]

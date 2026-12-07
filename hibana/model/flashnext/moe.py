@@ -107,6 +107,8 @@ class MoeLayer:
         self.g2 = w2_in * nv["scale2_2"]
         self.quant_scales = [self.a13, self.s13, self.g1, self.a2, self.s2, self.g2]
         self.w13_long, self.w2_long = self.w13.view(torch.long), self.w2.view(torch.long)
+        self.use_cuda_moe = (cfg.flashnext_experts == "cuda" and self.experts == 256
+                             and self.hidden == 2048 and self.inter == 512 and self.topk <= 8)
 
     @property
     def expert_bytes(self) -> int:
@@ -130,13 +132,15 @@ class MoeLayer:
             # rows are request-major, verify_steps per request, and every request drafts the call's depth (adaptive
             # depth verifies the deepest any request wants), so every row of a real request is real.
             slots, steps = (ctx.slots, 1) if ctx.mode == "decode" else (ctx.seq_slots, ctx.verify_steps)
+            need_repeat = self.w3 is None and not (getattr(self, "use_cuda_moe", False) and x.shape[0] <= 16)
             return route_budget(logits, self.topk, self.guarantee(logits.shape[0], steps), self.budget, slots, steps,
-                                repeat=self.w3 is None, per_request=self.per_request, min_cap=self.MIN_CAP)
+                                repeat=need_repeat, per_request=self.per_request, min_cap=self.MIN_CAP)
         if x.shape[0] <= 64:
             from hibana.kernels.flashnext_fused import route_topk
             if ctx.mode in ("decode", "verify"):  # a graph's padded requests (dummy slot 0) read no extra experts
                 slots, steps = (ctx.slots, 1) if ctx.mode == "decode" else (ctx.seq_slots, ctx.verify_steps)
-                return route_topk(logits, self.topk, slots, steps, repeat=self.w3 is None)
+                need_repeat = self.w3 is None and not (getattr(self, "use_cuda_moe", False) and x.shape[0] <= 16)
+                return route_topk(logits, self.topk, slots, steps, repeat=need_repeat)
             return route_topk(logits, self.topk)
         probs = torch.softmax(logits.float(), dim=-1)
         weights, ids = torch.topk(probs, self.topk, dim=-1)
@@ -162,6 +166,10 @@ class MoeLayer:
         if self.w3 is not None:
             from hibana.kernels.w3_moe import w3_moe
             return w3_moe(self.w3, x, ids, weights)
+        if getattr(self, "use_cuda_moe", False) and x.shape[0] <= 16 and x.dtype == torch.bfloat16:
+            from hibana.kernels.qwen4_moe import qwen4_routed_moe
+            return qwen4_routed_moe(x, ids, weights, self.w13, self.s13, self.w2, self.s2,
+                                    self.g1, self.g2, self.a13, self.a2)
         from flashinfer.fused_moe import cutlass_fused_moe
         m = x.shape[0]
         routed = cutlass_fused_moe(
