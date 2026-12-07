@@ -191,7 +191,12 @@ class MoeLayer:
             from hibana.kernels.w3_moe import w3_moe
             from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
-            pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
+            max_slots = 0
+            if self.budget and self.keep and ctx.mode in ("decode", "verify"):
+                steps = 1 if ctx.mode == "decode" else ctx.verify_steps
+                cap = min(self.budget, max(self.MIN_CAP, self.per_request * (x.shape[0] // steps))) if self.per_request else self.budget
+                max_slots = max(cap, x.shape[0] * self.guarantee(x.shape[0], steps))
+            pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS, max_slots=max_slots)
             shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)

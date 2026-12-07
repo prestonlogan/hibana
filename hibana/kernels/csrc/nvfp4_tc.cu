@@ -63,8 +63,8 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     __nv_bfloat16* __restrict__ out,
     __nv_bfloat16* __restrict__ out2,
     int M, int N, int n1, int n2, int K) {
-  const int tile_n = blockIdx.x;
-  const int row0 = tile_n * 16;
+  const int tile0 = blockIdx.x * 2;
+  const int row0 = tile0 * 16;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int g = lane >> 2;  // 0..7
@@ -75,9 +75,12 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
   const int s0 = warp * steps_per_split;
   const int s1 = s0 + steps_per_split;
 
-  const size_t tile_base = static_cast<size_t>(tile_n) * steps_total;
-  const uint4* __restrict__ wp = w_pack + (tile_base + s0) * 32 + lane;
-  const uint32_t* __restrict__ sfp = sf_pack + (tile_base + s0) * 16 + (lane & 15);
+  const size_t tb0 = static_cast<size_t>(tile0) * steps_total;
+  const size_t tb1 = static_cast<size_t>(tile0 + 1) * steps_total;
+  const uint4* __restrict__ wp0 = w_pack + (tb0 + s0) * 32 + lane;
+  const uint4* __restrict__ wp1 = w_pack + (tb1 + s0) * 32 + lane;
+  const uint32_t* __restrict__ sfp0 = sf_pack + (tb0 + s0) * 16 + (lane & 15);
+  const uint32_t* __restrict__ sfp1 = sf_pack + (tb1 + s0) * 16 + (lane & 15);
 
   const uint16_t* __restrict__ x_row[NT];
 #pragma unroll
@@ -86,82 +89,119 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     x_row[nt] = (m < M) ? (x + static_cast<size_t>(m) * K) : nullptr;
   }
 
-  float acc[NT][4];
+  float acc0[NT][4], acc1[NT][4];
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
-    acc[nt][0] = 0.f;
-    acc[nt][1] = 0.f;
-    acc[nt][2] = 0.f;
-    acc[nt][3] = 0.f;
+    acc0[nt][0] = 0.f; acc0[nt][1] = 0.f; acc0[nt][2] = 0.f; acc0[nt][3] = 0.f;
+    acc1[nt][0] = 0.f; acc1[nt][1] = 0.f; acc1[nt][2] = 0.f; acc1[nt][3] = 0.f;
   }
 
-  // Prefetch next step while computing current 4 MMAs.
-  uint4 w_cur = __ldg(wp);
-  uint32_t sf_cur = (lane < 16) ? __ldg(sfp) : 0u;
+  // Prefetch next step while computing current 4 MMAs; stream weights (__ldcs) under PDL overlap.
+  uint4 w0_cur = __ldcs(wp0);
+  uint4 w1_cur = __ldcs(wp1);
+  uint32_t sf0_cur = (lane < 16) ? __ldcs(sfp0) : 0u;
+  uint32_t sf1_cur = (lane < 16) ? __ldcs(sfp1) : 0u;
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
   for (int st = s0; st < s1; ++st) {
-    uint4 w_next;
-    uint32_t sf_next = 0u;
+    uint4 w0_next, w1_next;
+    uint32_t sf0_next = 0u, sf1_next = 0u;
     if (st + 1 < s1) {
-      w_next = __ldg(wp + 32);
-      if (lane < 16) sf_next = __ldg(sfp + 16);
+      w0_next = __ldcs(wp0 + 32);
+      w1_next = __ldcs(wp1 + 32);
+      if (lane < 16) {
+        sf0_next = __ldcs(sfp0 + 16);
+        sf1_next = __ldcs(sfp1 + 16);
+      }
     }
-    const uint32_t sf0_word = __shfl_sync(0xffffffffu, sf_cur, g);
-    const uint32_t sf1_word = __shfl_sync(0xffffffffu, sf_cur, g + 8);
-    const uint32_t words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+    const uint32_t s0a = __shfl_sync(0xffffffffu, sf0_cur, g);
+    const uint32_t s0b = __shfl_sync(0xffffffffu, sf0_cur, g + 8);
+    const uint32_t s1a = __shfl_sync(0xffffffffu, sf1_cur, g);
+    const uint32_t s1b = __shfl_sync(0xffffffffu, sf1_cur, g + 8);
+    const uint32_t w0v[4] = {w0_cur.x, w0_cur.y, w0_cur.z, w0_cur.w};
+    const uint32_t w1v[4] = {w1_cur.x, w1_cur.y, w1_cur.z, w1_cur.w};
     const int k_base = (st << 6) + (t << 1);
 
 #pragma unroll
     for (int sub = 0; sub < 4; ++sub) {
-      const float sc0 = fp8_e4m3_to_f32(sf0_word >> (sub * 8));
-      const float sc1 = fp8_e4m3_to_f32(sf1_word >> (sub * 8));
-      const uint32_t packed = words[sub];
-      const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
-      const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
-      const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
-      const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
       const int k_off = k_base + (sub << 4);
-
+      uint32_t b0[NT], b1[NT];
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) {
-        uint32_t b0 = 0u, b1 = 0u;
         if (x_row[nt] != nullptr) {
-          b0 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
-          b1 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+          b0[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
+          b1[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+        } else {
+          b0[nt] = 0u;
+          b1[nt] = 0u;
         }
-        mma_m16n8k16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], a0, a1, a2, a3, b0, b1);
+      }
+      {
+        const float sc0 = fp8_e4m3_to_f32(s0a >> (sub * 8));
+        const float sc1 = fp8_e4m3_to_f32(s0b >> (sub * 8));
+        const uint32_t packed = w0v[sub];
+        const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+        const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+        const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+        const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          mma_m16n8k16(acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+        }
+      }
+      {
+        const float sc0 = fp8_e4m3_to_f32(s1a >> (sub * 8));
+        const float sc1 = fp8_e4m3_to_f32(s1b >> (sub * 8));
+        const uint32_t packed = w1v[sub];
+        const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+        const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+        const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+        const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          mma_m16n8k16(acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+        }
       }
     }
-    w_cur = w_next;
-    sf_cur = sf_next;
-    wp += 32;
-    sfp += 16;
+    w0_cur = w0_next;
+    w1_cur = w1_next;
+    sf0_cur = sf0_next;
+    sf1_cur = sf1_next;
+    wp0 += 32;
+    wp1 += 32;
+    sfp0 += 16;
+    sfp1 += 16;
   }
 
-  __shared__ float red[kSplitK][16][kMaxRows + 1];
+  __shared__ float red[kSplitK][32][kMaxRows + 1];
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     const int c0 = nt * 8 + (t << 1);
-    red[warp][g][c0] = acc[nt][0];
-    red[warp][g][c0 + 1] = acc[nt][1];
-    red[warp][g + 8][c0] = acc[nt][2];
-    red[warp][g + 8][c0 + 1] = acc[nt][3];
+    red[warp][g][c0] = acc0[nt][0];
+    red[warp][g][c0 + 1] = acc0[nt][1];
+    red[warp][g + 8][c0] = acc0[nt][2];
+    red[warp][g + 8][c0 + 1] = acc0[nt][3];
+    red[warp][16 + g][c0] = acc1[nt][0];
+    red[warp][16 + g][c0 + 1] = acc1[nt][1];
+    red[warp][24 + g][c0] = acc1[nt][2];
+    red[warp][24 + g][c0 + 1] = acc1[nt][3];
   }
   __syncthreads();
 
   const float scale = __ldg(inv_gs_w);
-  for (int idx = threadIdx.x; idx < 16 * M; idx += kSplitK * 32) {
-    const int r = idx & 15;
-    const int m = idx >> 4;
+  for (int idx = threadIdx.x; idx < 32 * M; idx += kSplitK * 32) {
+    const int r = idx & 31;
+    const int m = idx >> 5;
     float sum = 0.f;
 #pragma unroll
     for (int w = 0; w < kSplitK; ++w) sum += red[w][r][m];
     const __nv_bfloat16 val = __float2bfloat16_rn(sum * scale);
     if constexpr (SPLIT2) {
-      if (row0 < n1) {
+      if (row0 + r < n1) {
         out[static_cast<size_t>(m) * n1 + row0 + r] = val;
       } else {
-        out2[static_cast<size_t>(m) * n2 + (row0 - n1) + r] = val;
+        out2[static_cast<size_t>(m) * n2 + (row0 + r - n1)] = val;
       }
     } else {
       out[static_cast<size_t>(m) * N + row0 + r] = val;
@@ -173,7 +213,7 @@ void launch_nvfp4_tc(
     const uint16_t* xp, const uint4* wp, const uint32_t* sfp, const float* gp,
     __nv_bfloat16* op, __nv_bfloat16* op2, int M, int N, int n1, int n2, int K, bool split2) {
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(N / 16);
+  cfg.gridDim = dim3(N / 32);
   cfg.blockDim = dim3(kSplitK * 32);
   cfg.stream = c10::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute attr[1];
@@ -204,7 +244,7 @@ torch::Tensor nvfp4_w4a16_tc(
   const int K = static_cast<int>(x.size(1));
   const int N = static_cast<int>(n_out);
   TORCH_CHECK(M >= 1 && M <= kMaxRows, "nvfp4_w4a16_tc supports M in 1..16");
-  TORCH_CHECK(N % 16 == 0 && K % (kSplitK * 64) == 0, "unexpected nvfp4_w4a16_tc shape");
+  TORCH_CHECK(N % 32 == 0 && K % (kSplitK * 64) == 0, "unexpected nvfp4_w4a16_tc shape");
   TORCH_CHECK(w_pack.is_cuda() && w_pack.is_contiguous() && w_pack.nbytes() == static_cast<size_t>(N) * (K / 2),
               "w_pack byte size mismatch");
   TORCH_CHECK(sf_pack.is_cuda() && sf_pack.is_contiguous() && sf_pack.nbytes() == static_cast<size_t>(N) * (K / 16),
@@ -238,7 +278,7 @@ std::tuple<torch::Tensor, torch::Tensor> nvfp4_w4a16_tc_split2(
   const int n2 = static_cast<int>(n2_out);
   const int N = n1 + n2;
   TORCH_CHECK(M >= 1 && M <= kMaxRows, "nvfp4_w4a16_tc_split2 supports M in 1..16");
-  TORCH_CHECK(n1 > 0 && n2 > 0 && n1 % 16 == 0 && n2 % 16 == 0 && K % (kSplitK * 64) == 0,
+  TORCH_CHECK(n1 > 0 && n2 > 0 && n1 % 16 == 0 && n2 % 16 == 0 && N % 32 == 0 && K % (kSplitK * 64) == 0,
               "unexpected nvfp4_w4a16_tc_split2 shape");
   TORCH_CHECK(w_pack.is_cuda() && w_pack.is_contiguous() && w_pack.nbytes() == static_cast<size_t>(N) * (K / 2),
               "w_pack byte size mismatch");

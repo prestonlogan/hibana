@@ -166,7 +166,7 @@ def calibrate(w13, s13, scale2_13, w2, s2, scale2_2, codebook="lloyd", ratios=RA
 # ------------------------------------------------------------------ the kernel
 
 def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pairs: bool = False,
-           pairs_bf16: bool = False) -> torch.Tensor:
+           pairs_bf16: bool = False, max_slots: int = 0) -> torch.Tensor:
     """Routed experts for x [M, 2560] bf16 with the router's ids [M, k] int32 and weights [M, k] fp32 (k <= 10) -> bf16
     [M, 2560], the weighted sum in selection order (no shared expert). Nemotron's experts (`gated` false): x is the
     latent [M, 1024], k <= 22, the result [M, 1024]; Inkling's: x [M, 2304], k <= 8. Graph-capturable and deterministic. When
@@ -187,7 +187,8 @@ def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torc
         order = torch.sort(key, stable=True).indices.to(torch.int32)
     return w3._module().w3_moe(x.contiguous(), ids, weights.float().contiguous(), order,
                                experts.planes13, experts.scales13, experts.row13, experts.planes2, experts.scales2, experts.row2,
-                               experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS, (2 if pairs else 3) if pairs_bf16 else int(pairs))
+                               experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS,
+                               (2 if pairs else 3) if pairs_bf16 else int(pairs), int(max_slots))
 
 
 def quant_e4m3(t: torch.Tensor, stage: str) -> torch.Tensor:
