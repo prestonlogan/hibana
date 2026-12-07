@@ -20,7 +20,13 @@ import torch
 
 
 def draft_vocab(snapshot: Path, size: int, vocab_size: int) -> torch.Tensor:
-    tok = json.loads((Path(snapshot) / "tokenizer.json").read_text())
-    specials = [a["id"] for a in tok.get("added_tokens", []) if a["id"] < vocab_size]
+    snap = Path(snapshot)
+    tok_json = snap / "tokenizer.json"
+    if tok_json.is_file():
+        tok = json.loads(tok_json.read_text())
+        specials = [a["id"] for a in tok.get("added_tokens", []) if a["id"] < vocab_size]
+    else:
+        cfg = json.loads((snap / "tokenizer_config.json").read_text())
+        specials = [int(k) for k in cfg.get("added_tokens_decoder", {}) if int(k) < vocab_size]
     ranked = list(dict.fromkeys(specials + list(range(vocab_size))))
     return torch.tensor(sorted(ranked[:size]), dtype=torch.int64)

@@ -101,6 +101,20 @@ class TrunkLinear:
         from hibana.kernels import w3
         return rows <= w3.NARROW_ROWS  # Flash-Next's trunk keeps the narrow kernel's 64 rows (the wide kernel is the 27B's)
 
+    def split2(self, x: torch.Tensor, n1: int, n2: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """y1, y2 = (x @ W^T).split([n1, n2], dim=-1) without a post-GEMM contiguous copy when NVFP4 TC runs."""
+        flat = x.reshape(-1, x.shape[-1])
+        rows = flat.shape[0]
+        if (self.nvfp4 is not None and not self._uses_w3(rows)
+                and 1 <= rows <= 16 and flat.dtype == torch.bfloat16 and flat.is_cuda
+                and n1 % 16 == 0 and n2 % 16 == 0):
+            _, _, w_pack, sf_pack, inv_gs_w, _, _ = self.nvfp4
+            from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc_split2
+            o1, o2 = nvfp4_w4a16_tc_split2(flat.contiguous(), w_pack, sf_pack, inv_gs_w, n1, n2)
+            return o1.reshape(*x.shape[:-1], n1), o2.reshape(*x.shape[:-1], n2)
+        o1, o2 = self(x).split([n1, n2], dim=-1)
+        return o1.contiguous(), o2.contiguous()
+
     def __call__(self, x: torch.Tensor, act: int = 0, amax_parts: torch.Tensor | None = None) -> torch.Tensor:
         """y = act(x) @ W^T. `act` (`flashnext_fused.ACT_*`) applies SiLU, or SiLU-mul to a [gate | up] input of
         twice the width, inside the FP8 quantization where it can (the BF16 activation is then never written);

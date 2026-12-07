@@ -72,9 +72,7 @@ class FlashNextGdn(GatedDeltaNet):
     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
         rows = x.reshape(-1, x.shape[-1]).shape[0]
         if self.in_qkvz is not None:
-            qkvz = self.in_qkvz(x)
-            mixed_qkv, z = qkvz.split([self.conv_dim, self.value_dim], dim=-1)
-            mixed_qkv, z = mixed_qkv.contiguous(), z.contiguous()
+            mixed_qkv, z = self.in_qkvz.split2(x, self.conv_dim, self.value_dim)
         elif self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):
             # both 3-bit copies read the same input: quantize it once (the bits each call's own quantization gives)
             from hibana.kernels import w3

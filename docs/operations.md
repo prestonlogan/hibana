@@ -119,7 +119,8 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_SSM_COMPENSATORS` | 4 (8 for `int4`) | With an `int8` or `int4` recurrent state: FP16 rank-one outlier terms kept beside it (0 to 16) |
 | `HIBANA_GDN_PREFILL` | `auto` | GDN prefill kernels: `auto` (CuTe on SM12x where supported), `cute` or `triton` |
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
-| `HIBANA_TRUNK_TC_ROWS` | `0` | Flash-Next FP8 `TrunkLinear`, DFlash2 FP8 linears and GDN `in_ba` calls of 5 to `N` rows (up to 16) run on BF16-activation tensor cores (`inkling.qkv`) instead of FP8 dynamic quant + cuBLAS (`0`: off) |
+| `HIBANA_TRUNK_TC_ROWS` | `0` | Flash-Next FP8 `TrunkLinear`, DFlash2 FP8 and BF16 linears and GDN `in_ba` calls of 5 to `N` rows (up to 16) run on BF16-activation tensor cores (`inkling.qkv`) instead of FP8 dynamic quant + cuBLAS (`0`: off) |
+| `HIBANA_DRAFT_VOCAB` | `0` | Reduced draft vocabulary size for Flash-Next MTP and Qwen4 DFlash2 `ShortlistHead` (`0`: full vocabulary) |
 | `HIBANA_FLASHNEXT_TRUNK` | `fp8` (`bf16` on `exact`) | Flash-Next trunk projection format: `bf16`, `fp8`, or `nvfp4` (quantizes large trunk projections, `HyperConnection` mixers (`hyper_mix_nvfp4_tc`), fused GDN `in_proj_qkv`+`in_proj_z`, and `lm_head` unless 3-bit experts keep `lm_head` in FP8) |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
 | `HIBANA_EXIT_ON_FAILURE` | off | `1` ends the process when the engine fails (a CUDA error, say), so a supervisor (Docker's restart policy, systemd's `Restart=`) can start it again; off, the server stays up and `/health` answers 503 until restarted by hand. On two Sparks a failure always ends it |

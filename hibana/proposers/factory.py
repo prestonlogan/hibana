@@ -67,14 +67,16 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
         from hibana.engine.config import current
         cfg = current()
-        if cfg.draft_head != "fp8" and getattr(model.lm_head, "w3", None) is None and cls is ParallelDraftModel and model.target.name == "qwen4" \
+        if (cfg.draft_head != "fp8" or cfg.draft_vocab) and getattr(model.lm_head, "w3", None) is None and cls is ParallelDraftModel and model.target.name == "qwen4" \
                 and not getattr(model, "tensor_parallel", False):
             # Qwen4 (no 3-bit decode copies): the selector's top-k from a low-bit copy of the lm_head, its shortlist
             # rescored by the FP8 rows; the shortlist is 4x the top-k, so the exact top-k is nearly always on it
             # (verification is unchanged). Flash-Next's DFlash2 keeps the head the verify reads.
             from hibana.proposers.draft_head import ShortlistHead
+            from hibana.proposers.draft_vocab import draft_vocab
+            ids = draft_vocab(model.target.snapshot_dir(), cfg.draft_vocab, model.lm_head.out_features) if cfg.draft_vocab else None
             top_k = json.loads((snapshot / 'config.json').read_text())['dflash_config']['selector_top_k']
-            adapter.model.draft_head = ShortlistHead(model.lm_head, None, cfg.draft_head, max(cfg.draft_head_rescore, 4 * top_k))
+            adapter.model.draft_head = ShortlistHead(model.lm_head, ids, cfg.draft_head, max(cfg.draft_head_rescore, 4 * top_k))
         calibration = dict(model.target.draft_calibration).get(proposer)
         if draft_dir is None and calibration is not None:  # the pinned draft's own fit; --draft checkpoints score raw
             adapter.calibration = calibration

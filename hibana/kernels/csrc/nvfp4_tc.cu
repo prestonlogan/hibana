@@ -54,14 +54,15 @@ __device__ __forceinline__ void mma_m16n8k16(
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <int NT>
+template <int NT, bool SPLIT2>
 __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     const uint16_t* __restrict__ x,
     const uint4* __restrict__ w_pack,
     const uint32_t* __restrict__ sf_pack,
     const float* __restrict__ inv_gs_w,
     __nv_bfloat16* __restrict__ out,
-    int M, int N, int K) {
+    __nv_bfloat16* __restrict__ out2,
+    int M, int N, int n1, int n2, int K) {
   const int tile_n = blockIdx.x;
   const int row0 = tile_n * 16;
   const int warp = threadIdx.x >> 5;
@@ -155,7 +156,37 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     float sum = 0.f;
 #pragma unroll
     for (int w = 0; w < kSplitK; ++w) sum += red[w][r][m];
-    out[static_cast<size_t>(m) * N + row0 + r] = __float2bfloat16_rn(sum * scale);
+    const __nv_bfloat16 val = __float2bfloat16_rn(sum * scale);
+    if constexpr (SPLIT2) {
+      if (row0 < n1) {
+        out[static_cast<size_t>(m) * n1 + row0 + r] = val;
+      } else {
+        out2[static_cast<size_t>(m) * n2 + (row0 - n1) + r] = val;
+      }
+    } else {
+      out[static_cast<size_t>(m) * N + row0 + r] = val;
+    }
+  }
+}
+
+void launch_nvfp4_tc(
+    const uint16_t* xp, const uint4* wp, const uint32_t* sfp, const float* gp,
+    __nv_bfloat16* op, __nv_bfloat16* op2, int M, int N, int n1, int n2, int K, bool split2) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(N / 16);
+  cfg.blockDim = dim3(kSplitK * 32);
+  cfg.stream = c10::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  if (split2) {
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+  } else {
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
   }
 }
 
@@ -182,30 +213,54 @@ torch::Tensor nvfp4_w4a16_tc(
               "inv_gs_w must be 1-element FP32 tensor");
 
   auto out = torch::empty({M, N}, x.options());
-  cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(N / 16);
-  cfg.blockDim = dim3(kSplitK * 32);
-  cfg.stream = c10::cuda::getCurrentCUDAStream();
-  cudaLaunchAttribute attr[1];
-  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = attr;
-  cfg.numAttrs = 1;
-
-  const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
-  const auto* wp = reinterpret_cast<const uint4*>(w_pack.data_ptr());
-  const auto* sfp = reinterpret_cast<const uint32_t*>(sf_pack.data_ptr());
-  const float* gp = inv_gs_w.data_ptr<float>();
-  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
-
-  if (M <= 8) {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1>, xp, wp, sfp, gp, op, M, N, K));
-  } else {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2>, xp, wp, sfp, gp, op, M, N, K));
-  }
+  launch_nvfp4_tc(
+      reinterpret_cast<const uint16_t*>(x.data_ptr()),
+      reinterpret_cast<const uint4*>(w_pack.data_ptr()),
+      reinterpret_cast<const uint32_t*>(sf_pack.data_ptr()),
+      inv_gs_w.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+      nullptr, M, N, N, 0, K, false);
   return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> nvfp4_w4a16_tc_split2(
+    torch::Tensor x,
+    torch::Tensor w_pack,
+    torch::Tensor sf_pack,
+    torch::Tensor inv_gs_w,
+    int64_t n1_out,
+    int64_t n2_out) {
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 && x.scalar_type() == at::kBFloat16,
+              "x must be contiguous BF16 [M, K]");
+  const int M = static_cast<int>(x.size(0));
+  const int K = static_cast<int>(x.size(1));
+  const int n1 = static_cast<int>(n1_out);
+  const int n2 = static_cast<int>(n2_out);
+  const int N = n1 + n2;
+  TORCH_CHECK(M >= 1 && M <= kMaxRows, "nvfp4_w4a16_tc_split2 supports M in 1..16");
+  TORCH_CHECK(n1 > 0 && n2 > 0 && n1 % 16 == 0 && n2 % 16 == 0 && K % (kSplitK * 64) == 0,
+              "unexpected nvfp4_w4a16_tc_split2 shape");
+  TORCH_CHECK(w_pack.is_cuda() && w_pack.is_contiguous() && w_pack.nbytes() == static_cast<size_t>(N) * (K / 2),
+              "w_pack byte size mismatch");
+  TORCH_CHECK(sf_pack.is_cuda() && sf_pack.is_contiguous() && sf_pack.nbytes() == static_cast<size_t>(N) * (K / 16),
+              "sf_pack byte size mismatch");
+  TORCH_CHECK(inv_gs_w.is_cuda() && inv_gs_w.scalar_type() == at::kFloat && inv_gs_w.numel() == 1,
+              "inv_gs_w must be 1-element FP32 tensor");
+
+  auto out1 = torch::empty({M, n1}, x.options());
+  auto out2 = torch::empty({M, n2}, x.options());
+  launch_nvfp4_tc(
+      reinterpret_cast<const uint16_t*>(x.data_ptr()),
+      reinterpret_cast<const uint4*>(w_pack.data_ptr()),
+      reinterpret_cast<const uint32_t*>(sf_pack.data_ptr()),
+      inv_gs_w.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(out1.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(out2.data_ptr()),
+      M, N, n1, n2, K, true);
+  return std::make_tuple(out1, out2);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nvfp4_w4a16_tc", &nvfp4_w4a16_tc, "SM120/121 BF16-act x packed NVFP4-weight tensor-core GEMM (1..16 rows)");
+  m.def("nvfp4_w4a16_tc_split2", &nvfp4_w4a16_tc_split2, "SM120/121 BF16-act x packed NVFP4-weight split-2 GEMM (1..16 rows)");
 }

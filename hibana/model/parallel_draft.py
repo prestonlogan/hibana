@@ -153,10 +153,20 @@ class ParallelDraftModel:
                 weights[prefix + output] = torch.cat([weights.pop(prefix + name) for name in members])
         return weights
 
+    def _bf16_linear(self, x, weight):
+        flat = x.reshape(-1, x.shape[-1])
+        rows = flat.shape[0]
+        from hibana.engine.config import current
+        if (current().trunk_tc_rows >= rows > 4 and flat.dtype == torch.bfloat16 and flat.is_cuda
+                and flat.shape[1] % 256 == 0 and weight.shape[0] % 16 == 0):
+            from hibana.kernels import inkling
+            return inkling.qkv(flat.contiguous(), weight).reshape(*x.shape[:-1], weight.shape[0])
+        return x @ weight.T
+
     def _linear(self, x, name):
         if name in self.fp8_weights:
             return self.fp8_weights[name](x)
-        return x @ self.weights[name].T
+        return self._bf16_linear(x, self.weights[name])
 
     @property
     def bytes(self):
@@ -172,17 +182,17 @@ class ParallelDraftModel:
         """The target's rows at the draft's taps ({layer: [N, W]}, and its final norm [N, W] when the draft taps it)
         -> the draft's context rows [N, hidden]."""
         joined = torch.cat([features[i] for i in self.features] + ([norm] if self.final_norm else []), dim=-1)
-        return rms(joined @ self.weights['fc.weight'].T, self.weights['hidden_norm.weight'])
+        return rms(self._bf16_linear(joined, self.weights['fc.weight']), self.weights['hidden_norm.weight'])
 
     def context_kv(self, hidden, positions, caches, pages):
         for layer, (keys, values) in enumerate(caches):
             p = f'layers.{layer}.self_attn.'
-            k, v = (hidden @ self.weights[p + 'kv'].T).chunk(2, dim=-1)
+            k, v = self._bf16_linear(hidden, self.weights[p + 'kv']).chunk(2, dim=-1)
             k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'k_norm.weight'])
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
 
     def _prepare_conv(self, hidden, name):
-        coefficients = (hidden @ self.weights[name + '.kernel_projection.weight'].T).view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
+        coefficients = self._bf16_linear(hidden, self.weights[name + '.kernel_projection.weight']).view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
         return convolve(hidden, coefficients[:, :, 0], self.weights[name + '.base_kernel'][0]), coefficients[:, :, 1]
 
     def _finish_conv(self, hidden, coefficients, name):
@@ -208,7 +218,7 @@ class ParallelDraftModel:
             x, coefficients = self._prepare_conv(x, p + 'attention_conv')
             flat = x.view(-1, self.hidden)
             q = rms(self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim), self.weights[p + 'self_attn.q_norm.weight'])
-            k, v = (flat @ self.weights[p + 'self_attn.kv'].T).chunk(2, dim=-1)
+            k, v = self._bf16_linear(flat, self.weights[p + 'self_attn.kv']).chunk(2, dim=-1)
             k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'self_attn.k_norm.weight'])
             q = rotate(q, positions, self.cos, self.sin)
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, caches[layer], pages)
