@@ -32,16 +32,41 @@ def _parse_ngram(text: str) -> tuple[int, int]:
 
 
 def _ngram_match(history: list[int], n: int, max_len: int) -> list[int] | None:
-    if len(history) < n + 4:
+    h = len(history)
+    if h < n + 4:
         return None
-    tail = history[-n:]
+    tail = history[h - n:h]
     last_tok = tail[-1]
-    for pos in range(len(history) - n - 1, n - 2, -1):
+    best_len = 0
+    best_start = -1
+    hi = min(12, h - 4)
+    for pos in range(h - n - 1, n - 2, -1):
         if history[pos] == last_tok and history[pos - n + 1:pos + 1] == tail:
-            start = pos + 1
-            avail = len(history) - start
-            return history[start:start + min(avail, max_len)] if avail >= 4 else None
-    return None
+            m = n
+            while m < hi and pos - m >= 0 and history[pos - m] == history[h - 1 - m]:
+                m += 1
+            if m > best_len and h - (pos + 1) >= 4:
+                best_len = m
+                best_start = pos + 1
+                if m == hi:
+                    break
+    if best_start < 0:
+        return None
+    avail = h - best_start
+    return history[best_start:best_start + min(avail, max_len)]
+
+
+def _recent_repeat(ids: list[int], n: int = 4, window: int = 128) -> bool:
+    """True when the request's last n emitted tokens already appeared in its recent output window."""
+    if len(ids) < n + 4:
+        return False
+    tail = ids[-n:]
+    lo = max(0, len(ids) - window)
+    last = tail[-1]
+    for pos in range(len(ids) - n - 1, lo + n - 2, -1):
+        if ids[pos] == last and ids[pos - n + 1:pos + 1] == tail:
+            return True
+    return False
 
 
 @dataclass
@@ -712,7 +737,10 @@ class SpecDecoder:
         k, s_len = y.shape[1], y.shape[1] + 1
         observe = getattr(getattr(self, "depth_policy", None), "observe", None)  # adaptive depth learns each request's rate
         # ---- accept ----
+        is_ngram = getattr(self, "_last_was_ngram", False)
         if proposal is None:
+            if is_ngram:
+                relaxed = None
             exact = (y == z[:, :k])
             match = exact if relaxed is None else (exact | relaxed)
             if limits is not None:  # a request's drafts past its own depth were not verified for it
@@ -739,7 +767,13 @@ class SpecDecoder:
             acc_rows, corr_rows, target_rows, flag_rows = [], [], [], []
             batched = None
             if (proposal.probabilities is None) == (proposal.support is None):  # point masses, or a sparse law on its support
-                batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities, proposal.support,
+                need_exact = [is_ngram or (r.params.accept_soft > 0 and _recent_repeat(r.output_ids)) for r in reqs]
+                if any(need_exact):
+                    from dataclasses import replace
+                    verify_params = [replace(r.params, accept_soft=0.0) if ex_i else r.params for r, ex_i in zip(reqs, need_exact)]
+                else:
+                    verify_params = [r.params for r in reqs]
+                batched = verify_batch(y, z, verify_params, [r.generator for r in reqs], proposal.probabilities, proposal.support,
                                        rng=[[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))])
             if batched is not None:
                 acc_b, corr_b, flags_b, argmax_b = batched
@@ -760,9 +794,10 @@ class SpecDecoder:
                     flag_rows.append(torch.zeros_like(match))
                 else:
                     p = distribution(z[i], req.params)
+                    ex_i = is_ngram or (req.params.accept_soft > 0 and _recent_repeat(req.output_ids))
                     a_t, c_t, rx_t = verify_rows(y[i], p, proposal.probabilities[i] if proposal.probabilities is not None else None,
                                                  proposal.support[i] if proposal.support is not None else None, req.generator,
-                                                 soft_scale=req.params.soft_scale, gate=req.params.soft_gate)
+                                                 soft_scale=1.0 if ex_i else req.params.soft_scale, gate=req.params.soft_gate)
                     acc_rows.append(a_t)
                     corr_rows.append(c_t)
                     flag_rows.append(rx_t.to(torch.int64))

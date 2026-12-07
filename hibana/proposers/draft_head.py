@@ -85,7 +85,11 @@ class ShortlistHead:
         self.real_rows = None if self.ids is None else self.ids.numel()  # rows past it repeat the last id (_pad_rows)
         if fmt != "fp8" and self.ids is not None:
             self.ids = _pad_rows(self.ids, 128)
-        rows = lm_head if self.ids is None else TrunkLinear(lm_head.weight[self.ids].contiguous(), lm_head.scale)
+        if fmt == "fp8" and self.ids is not None and lm_head.nvfp4 is not None and self.ids.numel() % 128 == 0:
+            w_sub = (lm_head.weight[self.ids].float() * lm_head.scale.float()).to(torch.bfloat16)
+            rows = TrunkLinear.from_bf16(w_sub, "nvfp4")
+        else:
+            rows = lm_head if self.ids is None else TrunkLinear(lm_head.weight[self.ids].contiguous(), lm_head.scale)
         self.head, self.w3 = (None, pack_head(rows, fmt)) if fmt != "fp8" else (rows, None)
         # Shortlist: the low-bit logits pick `rescore` candidates and the target head's own FP8 rows
         # (already resident) choose among them, so the pick is the full head's whenever its

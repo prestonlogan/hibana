@@ -269,8 +269,8 @@ __device__ __forceinline__ float fp8e4m3_f32(uint32_t raw) {
   return static_cast<float>(v);
 }
 
-// Kernel 1: [M, K] BF16 x [N_down, K]^T NVFP4 -> [kSplitKNv4, M, N_down] FP32 partials.
-// Grid = (N_down / 16, 4), 8 warps per block (64 blocks on SM121: faster & half the partials vs 128 blocks).
+// Kernel 1: [M, K] BF16 x [N_down, K]^T NVFP4 -> [2 * kSplitKNv4, M, N_down] FP32 partials.
+// Grid = (N_down / 16, 4), 8 warps per block (64 blocks on SM121: 1.316ms/81 cold vs 2.037ms for 4-warp).
 constexpr int kSplitKNv4 = 4;
 
 template <int NT>
@@ -300,7 +300,6 @@ __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
   uint4 w_cur = __ldcs(wp);
   uint32_t sf_cur = (lane < 16) ? __ldcs(sfp) : 0u;
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
   const uint16_t* x_row[NT];
 #pragma unroll
@@ -364,9 +363,9 @@ __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
     red[warp][g + 8][c0 + 1] = acc[nt][3];
   }
   __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
   const int row0 = tile_n * 16;
-  // Write 2 four-warp partials per block (8 total) to match kSplitK=8 FP32 reduction order bit-for-bit.
   for (int idx = threadIdx.x; idx < 16 * M; idx += 256) {
     const int r = idx & 15;
     const int m = idx >> 4;
@@ -377,14 +376,45 @@ __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
   }
 }
 
+// Stage 1b: reduce the 8 down partials once and apply SiLU -> [M, rank] BF16 (5 KB).
+template <int K_RANK>
+__global__ void __launch_bounds__(128) hyper_reduce_silu_kernel(
+    __nv_bfloat16* __restrict__ sd_out,
+    const float* __restrict__ partials,
+    const float* __restrict__ inv_gs_down,
+    int M) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int m = blockIdx.x;
+  const float dsc = *inv_gs_down;
+  const size_t split_stride = (static_cast<size_t>(M) * K_RANK) >> 2;
+  const size_t row_off = (static_cast<size_t>(m) * K_RANK) >> 2;
+  const float4* p4 = reinterpret_cast<const float4*>(partials);
+  uint2* out4 = reinterpret_cast<uint2*>(sd_out);
+  const int c4 = threadIdx.x;
+  if (c4 < (K_RANK >> 2)) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int sk = 0; sk < 2 * kSplitKNv4; ++sk) {
+      const float4 v = p4[sk * split_stride + row_off + c4];
+      acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    acc.x *= dsc; acc.y *= dsc; acc.z *= dsc; acc.w *= dsc;
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc.x / (1.0f + __expf(-acc.x)), acc.y / (1.0f + __expf(-acc.y)));
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc.z / (1.0f + __expf(-acc.z)), acc.w / (1.0f + __expf(-acc.w)));
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&b0);
+    packed.y = *reinterpret_cast<const uint32_t*>(&b1);
+    out4[row_off + c4] = packed;
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
 
-// Kernel 2: reduce the down partials, silu, then [M, K_RANK] x up [4H, K_RANK]^T NVFP4 per stream,
+// Kernel 2: load pre-reduced sd [M, K_RANK] BF16 (5 KB, L2 hit), then [M, K_RANK] x up [4H, K_RANK]^T NVFP4 per stream,
 // sigmoid gate by normed and average over the 4 streams. Grid = H / 32, 8 warps = 2 col tiles x 4 streams, PDL.
 template <int K_RANK, int NT>
 __global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
     __nv_bfloat16* __restrict__ out,
-    const float* __restrict__ partials,
-    const float* __restrict__ inv_gs_down,
+    const __nv_bfloat16* __restrict__ sd_in,
     const uint4* __restrict__ w_pack,
     const uint32_t* __restrict__ sf_pack,
     const float* __restrict__ inv_gs_up,
@@ -411,16 +441,10 @@ __global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
   const int tid = threadIdx.x;
-  const float dsc = *inv_gs_down;
-  const int total = M * K_RANK;
-  const size_t split_stride = static_cast<size_t>(M) * K_RANK;
-  for (int i = tid; i < total; i += 256) {
-    float v = 0.0f;
-#pragma unroll
-    for (int sk = 0; sk < 2 * kSplitKNv4; ++sk) v += partials[sk * split_stride + i];
-    v *= dsc;
-    sd[i] = __float2bfloat16(v / (1.0f + __expf(-v)));
-  }
+  const int n_vec = (M * K_RANK) >> 3;  // 8 bf16 = 1 uint4 (K_RANK is 256 or 320, multiple of 8)
+  const uint4* sd_src = reinterpret_cast<const uint4*>(sd_in);
+  uint4* sd_dst = reinterpret_cast<uint4*>(sd);
+  for (int i = tid; i < n_vec; i += 256) sd_dst[i] = sd_src[i];
   __syncthreads();
 
   const uint16_t* x_row[NT];
@@ -529,6 +553,7 @@ torch::Tensor hyper_mix_nvfp4_tc(
 
   auto stream = c10::cuda::getCurrentCUDAStream();
   auto partials = torch::empty({2 * kSplitKNv4, M, rank}, normed.options().dtype(at::kFloat));
+  auto sd_buf = torch::empty({M, rank}, normed.options().dtype(at::kBFloat16));
   auto out = torch::empty({M, H}, normed.options().dtype(at::kBFloat16));
 
   cudaLaunchAttribute attr[1];
@@ -552,6 +577,22 @@ torch::Tensor hyper_mix_nvfp4_tc(
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_down, hyper_down_nvfp4_tc_kernel<2>, partials.data_ptr<float>(), xp, wdp, sdfp, M, rank, K));
   }
 
+  cudaLaunchConfig_t cfg_red = {};
+  cfg_red.gridDim = dim3(M);
+  cfg_red.blockDim = dim3(128);
+  cfg_red.stream = stream;
+  cfg_red.attrs = attr;
+  cfg_red.numAttrs = 1;
+
+  auto* sdp = reinterpret_cast<__nv_bfloat16*>(sd_buf.data_ptr());
+  const float* dp = partials.data_ptr<float>();
+  const float* gd = inv_gs_down.data_ptr<float>();
+  if (rank == 256) {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_red, hyper_reduce_silu_kernel<256>, sdp, dp, gd, M));
+  } else {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_red, hyper_reduce_silu_kernel<320>, sdp, dp, gd, M));
+  }
+
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(H / 32);
   cfg.blockDim = dim3(256);
@@ -560,19 +601,17 @@ torch::Tensor hyper_mix_nvfp4_tc(
   cfg.numAttrs = 1;
 
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
-  const float* dp = partials.data_ptr<float>();
-  const float* gd = inv_gs_down.data_ptr<float>();
   const auto* wup = reinterpret_cast<const uint4*>(w_up_pack.data_ptr());
   const auto* sufp = reinterpret_cast<const uint32_t*>(sf_up_pack.data_ptr());
   const float* gu = inv_gs_up.data_ptr<float>();
   const auto* np16 = reinterpret_cast<const uint16_t*>(normed.data_ptr());
 
   if (rank == 256) {
-    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 1>, op, dp, gd, wup, sufp, gu, np16, M, H));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 2>, op, dp, gd, wup, sufp, gu, np16, M, H));
+    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 1>, op, sdp, wup, sufp, gu, np16, M, H));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 2>, op, sdp, wup, sufp, gu, np16, M, H));
   } else {
-    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<320, 1>, op, dp, gd, wup, sufp, gu, np16, M, H));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<320, 2>, op, dp, gd, wup, sufp, gu, np16, M, H));
+    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<320, 1>, op, sdp, wup, sufp, gu, np16, M, H));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<320, 2>, op, sdp, wup, sufp, gu, np16, M, H));
   }
   return out;
 }

@@ -1045,6 +1045,7 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
 
   const float* rs = (FC1 ? p.row13 : p.row2) + static_cast<size_t>(e) * N + nb * 32;
   if (!FC1) {  // y[pair, n] in FP32, or BF16
+    if constexpr (!STAGED) grid_launch();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
@@ -1120,6 +1121,7 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
       }
     }
   __syncthreads();
+  if constexpr (!STAGED) grid_launch();
   for (int i = tid; i < 2 * rows; i += kWarps * 32) {
     const int m = i >> 1, grp = i & 1, q = __ldg(list + m);
     float amax = 0.f;
@@ -1272,7 +1274,7 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   // Nemotron's decode calls chain their four launches (and the small-call kernels around them, `nemotron_moe.cu`) by
   // programmatic dependent launch; the arithmetic is the same either way
-  const bool pdl = !S::GATED && M <= 16;
+  const bool pdl = M <= 16;
   auto launch = [&](void (*kernel)(const Params), dim3 grid, dim3 block) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;

@@ -64,7 +64,7 @@ class DecoderLayer:
             self.mixer = FlashNextAttention(w, f"{p}.self_attn", index, device, rope, ragged, target, precision)
         else:
             self.mixer = FlashNextGdn(w, f"{p}.linear_attn", index, device, target, precision)
-        self.moe = MoeLayer(w, f"{p}.mlp", device, target, TrunkLinear, precision, w3=experts3)
+        self.moe = MoeLayer(w, f"{p}.mlp", device, target, TrunkLinear, precision, w3=experts3, layer_index=index)
 
     @property
     def bytes(self) -> int:

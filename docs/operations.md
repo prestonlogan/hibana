@@ -271,6 +271,9 @@ Four of the knobs take more than the table shows:
   row's other top-22 experts ride along when the forward reads them anyway, and fills the cap by summed routing weight
   ([how](nemotron.md#serving)). Inkling (8 of 128) selects as Nemotron does: `fast` and `throughput` keep 4 with 12 a request up to 48, with either
   drafter ([numbers](inkling.md#expert-sharing)).
+- **`HIBANA_MOE_EDGE_LAYERS=N`** (Flash-Next, default `0`): when `HIBANA_MOE_BUDGET=P:B` is set, the first `N` and last
+  `N` decoder layers add 4 to their per-request expert budget `P` (up to `B`), keeping extra routing capacity on the
+  sensitive boundary layers while interior layers run the tighter budget.
 - **`HIBANA_SSM_STATE=fp32|int8|int4|fp16_sr`**: the integer formats quantize each recurrent layer's state per window as
   in LeapQuant ([arXiv 2609.38166](https://arxiv.org/abs/2609.38166); `hibana/cache/ssm_format.py`), a fraction of
   FP32's memory per slot, and need `HIBANA_VERIFY_STATE=reconstruct` (with `snapshots` the state stays FP32). The

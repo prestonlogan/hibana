@@ -66,7 +66,8 @@ def load_nvfp4_experts(w, prefix: str, experts: int, device, rows=None, cols=Non
 
 
 class MoeLayer:
-    def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None):
+    def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None,
+                 layer_index: int = -1):
         """`w3`: this layer's 3-bit experts (kernels/w3_moe.W3Experts, from the W3 checkpoint); the NVFP4 experts are
         then not read at all."""
         self.device = device
@@ -91,6 +92,9 @@ class MoeLayer:
         self.keep = cfg.moe_keep if cfg.moe_keep < self.topk else 0
         self.budget = cfg.moe_budget if self.keep else 0
         self.per_request = cfg.moe_budget_per_request
+        if (cfg.moe_edge_layers > 0 and self.per_request > 0 and layer_index >= 0
+                and (layer_index < cfg.moe_edge_layers or layer_index >= target.num_layers - cfg.moe_edge_layers)):
+            self.per_request = min(self.budget, self.per_request + 4)
         self.w3 = w3
         if w3 is not None:
             if w3.base + w3.experts > self.experts:

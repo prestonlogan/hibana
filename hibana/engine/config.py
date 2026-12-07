@@ -169,6 +169,7 @@ class EngineConfig:
     moe_keep: int = 0                         # HIBANA_MOE_KEEP=k: top experts a token is guaranteed in decode and verify (0, or k >= the top-k: all)
     moe_budget: int = 0                       # HIBANA_MOE_BUDGET=[P:]B: distinct experts a decode or verify forward reads, min(B, P x requests); 0: off (moe.py route_budget)
     moe_budget_per_request: int = 0           # the P of HIBANA_MOE_BUDGET=P:B
+    moe_edge_layers: int = 0                  # HIBANA_MOE_EDGE_LAYERS: first/last N layers keep +4 per-request MoE budget (0: uniform)
 
     def __post_init__(self) -> None:
         if self.bolt_experts not in ("bf16", "fp8", "b12x"):
@@ -184,7 +185,8 @@ class EngineConfig:
             raise ValueError(f"HIBANA_FLASHNEXT_TRUNK must be bf16, fp8 or nvfp4; got {self.flashnext_trunk!r}")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
-        for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
+        for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget),
+                        ("HIBANA_MOE_EDGE_LAYERS", self.moe_edge_layers)):
             if v < 0:
                 raise ValueError(f"{name}={v}: a count of experts, or 0 (off)")
         if self.reasoning_effort not in ("", *REASONING_EFFORTS):
@@ -288,6 +290,7 @@ class EngineConfig:
             moe_keep=_int(e, "HIBANA_MOE_KEEP", 0),
             moe_budget=budget[1],
             moe_budget_per_request=budget[0],
+            moe_edge_layers=_int(e, "HIBANA_MOE_EDGE_LAYERS", 0),
         )
 
     def replace(self, **changes) -> EngineConfig:

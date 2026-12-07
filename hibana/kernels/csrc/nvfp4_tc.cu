@@ -209,11 +209,114 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
   }
 }
 
+// 1N-tile variant for small N (N <= 2048, e.g. shared_gu 1024, gdn_out/attn_o/shared_dn/dflash 2048):
+// Grid = N / 16 (64 blocks for N=1024, 128 blocks for N=2048 -> eliminates idle SMs and tail waves) and half smem.
+template <int NT>
+__global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_1n_kernel(
+    const uint16_t* __restrict__ x,
+    const uint4* __restrict__ w_pack,
+    const uint32_t* __restrict__ sf_pack,
+    const float* __restrict__ inv_gs_w,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+  const int tile0 = blockIdx.x;
+  const int row0 = tile0 * 16;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int steps_total = K >> 6;
+  const int steps_per_split = steps_total / kSplitK;
+  const int s0 = warp * steps_per_split;
+  const int s1 = s0 + steps_per_split;
+
+  const size_t tb0 = static_cast<size_t>(tile0) * steps_total;
+  const uint4* __restrict__ wp0 = w_pack + (tb0 + s0) * 32 + lane;
+  const uint32_t* __restrict__ sfp0 = sf_pack + (tb0 + s0) * 16 + (lane & 15);
+
+  const uint16_t* __restrict__ x_row[NT];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m = nt * 8 + g;
+    x_row[nt] = (m < M) ? (x + static_cast<size_t>(m) * K) : nullptr;
+  }
+
+  float acc0[NT][4];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    acc0[nt][0] = 0.f; acc0[nt][1] = 0.f; acc0[nt][2] = 0.f; acc0[nt][3] = 0.f;
+  }
+
+  uint4 w0_cur = __ldcs(wp0);
+  uint32_t sf0_cur = (lane < 16) ? __ldcs(sfp0) : 0u;
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+
+  for (int st = s0; st < s1; ++st) {
+    uint4 w0_next;
+    uint32_t sf0_next = 0u;
+    if (st + 1 < s1) {
+      w0_next = __ldcs(wp0 + 32);
+      if (lane < 16) sf0_next = __ldcs(sfp0 + 16);
+    }
+    const uint32_t s0a = __shfl_sync(0xffffffffu, sf0_cur, g);
+    const uint32_t s0b = __shfl_sync(0xffffffffu, sf0_cur, g + 8);
+    const uint32_t w0v[4] = {w0_cur.x, w0_cur.y, w0_cur.z, w0_cur.w};
+    const int k_base = (st << 6) + (t << 1);
+
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+      const int k_off = k_base + (sub << 4);
+      const float sc0 = fp8_e4m3_to_f32(s0a >> (sub * 8));
+      const float sc1 = fp8_e4m3_to_f32(s0b >> (sub * 8));
+      const uint32_t packed = w0v[sub];
+      const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+      const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+      const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+      const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+        uint32_t b0 = 0u, b1 = 0u;
+        if (x_row[nt] != nullptr) {
+          b0 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
+          b1 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+        }
+        mma_m16n8k16(acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], a0, a1, a2, a3, b0, b1);
+      }
+    }
+    w0_cur = w0_next;
+    sf0_cur = sf0_next;
+    wp0 += 32;
+    sfp0 += 16;
+  }
+
+  __shared__ float red[kSplitK][16][kMaxRows + 1];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int c0 = nt * 8 + (t << 1);
+    red[warp][g][c0] = acc0[nt][0];
+    red[warp][g][c0 + 1] = acc0[nt][1];
+    red[warp][g + 8][c0] = acc0[nt][2];
+    red[warp][g + 8][c0 + 1] = acc0[nt][3];
+  }
+  __syncthreads();
+
+  const float scale = __ldg(inv_gs_w);
+  for (int idx = threadIdx.x; idx < 16 * M; idx += kSplitK * 32) {
+    const int r = idx & 15;
+    const int m = idx >> 4;
+    float sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < kSplitK; ++w) sum += red[w][r][m];
+    out[static_cast<size_t>(m) * N + row0 + r] = __float2bfloat16_rn(sum * scale);
+  }
+}
+
 void launch_nvfp4_tc(
     const uint16_t* xp, const uint4* wp, const uint32_t* sfp, const float* gp,
     __nv_bfloat16* op, __nv_bfloat16* op2, int M, int N, int n1, int n2, int K, bool split2) {
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(N / 32);
   cfg.blockDim = dim3(kSplitK * 32);
   cfg.stream = c10::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute attr[1];
@@ -221,6 +324,13 @@ void launch_nvfp4_tc(
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
+  if (!split2 && N <= 1024) {
+    cfg.gridDim = dim3(N / 16);
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<1>, xp, wp, sfp, gp, op, M, N, K));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<2>, xp, wp, sfp, gp, op, M, N, K));
+    return;
+  }
+  cfg.gridDim = dim3(N / 32);
   if (split2) {
     if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
     else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
