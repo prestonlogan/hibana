@@ -6,7 +6,6 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <torch/extension.h>
-#include <cstdlib>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
@@ -274,7 +273,7 @@ __device__ __forceinline__ float fp8e4m3_f32(uint32_t raw) {
 // Grid = (N_down / 16, 4), 8 warps per block (64 blocks on SM121: 1.316ms/81 cold vs 2.037ms for 4-warp).
 constexpr int kSplitKNv4 = 4;
 
-template <int NT, int PFA = 0>
+template <int NT>
 __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
     float* __restrict__ partials,
     const uint16_t* __restrict__ x,
@@ -298,22 +297,8 @@ __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
   const uint4* wp = w_pack + (tile_base + s0) * 32 + lane;
   const uint32_t* sfp = sf_pack + (tile_base + s0) * 16 + (lane & 15);
 
-  // PFA > 0 (HIBANA_HYPER_PF=1): all PFA k-steps of the warp's weights in flight before the dependency wait, the same
-  // MMAs in the same order (bitwise the PFA = 0 kernel's).
-  uint4 w_cur;
-  uint32_t sf_cur = 0u;
-  uint4 wa[PFA > 0 ? PFA : 1];
-  uint32_t sfa[PFA > 0 ? PFA : 1];
-  if constexpr (PFA > 0) {
-#pragma unroll
-    for (int i = 0; i < PFA; ++i) {
-      wa[i] = __ldcs(wp + 32 * i);
-      sfa[i] = (lane < 16) ? __ldcs(sfp + 16 * i) : 0u;
-    }
-  } else {
-    w_cur = __ldcs(wp);
-    sf_cur = (lane < 16) ? __ldcs(sfp) : 0u;
-  }
+  uint4 w_cur = __ldcs(wp);
+  uint32_t sf_cur = (lane < 16) ? __ldcs(sfp) : 0u;
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 
   const uint16_t* x_row[NT];
@@ -329,15 +314,10 @@ __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
     acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f;
   }
 
-#pragma unroll
-  for (int si = 0; si < (PFA > 0 ? PFA : s1 - s0); ++si) {
-    const int st = s0 + si;
+  for (int st = s0; st < s1; ++st) {
     uint4 w_next;
     uint32_t sf_next = 0u;
-    if constexpr (PFA > 0) {
-      w_cur = wa[si];
-      sf_cur = sfa[si];
-    } else if (st + 1 < s1) {
+    if (st + 1 < s1) {
       w_next = __ldcs(wp + 32);
       if (lane < 16) sf_next = __ldcs(sfp + 16);
     }
@@ -367,12 +347,10 @@ __global__ void __launch_bounds__(256) hyper_down_nvfp4_tc_kernel(
         mma_bf16w(acc[nt], a0, a1, a2, a3, b0, b1);
       }
     }
-    if constexpr (PFA == 0) {
-      w_cur = w_next;
-      sf_cur = sf_next;
-      wp += 32;
-      sfp += 16;
-    }
+    w_cur = w_next;
+    sf_cur = sf_next;
+    wp += 32;
+    sfp += 16;
   }
 
   __shared__ float red[8][16][16];
@@ -433,7 +411,7 @@ __global__ void __launch_bounds__(128) hyper_reduce_silu_kernel(
 
 // Kernel 2: load pre-reduced sd [M, K_RANK] BF16 (5 KB, L2 hit), then [M, K_RANK] x up [4H, K_RANK]^T NVFP4 per stream,
 // sigmoid gate by normed and average over the 4 streams. Grid = H / 16 (128 blocks -> no 48+16 tail wave), 4 warps = 4 streams, PDL.
-template <int K_RANK, int NT, int PFA = 0>
+template <int K_RANK, int NT>
 __global__ void __launch_bounds__(128) hyper_up_gate_mean_nvfp4_tc_kernel(
     __nv_bfloat16* __restrict__ out,
     const __nv_bfloat16* __restrict__ sd_in,
@@ -455,22 +433,8 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_nvfp4_tc_kernel(
   const uint4* wp = w_pack + tile_base * 32 + lane;
   const uint32_t* sfp = sf_pack + tile_base * 16 + (lane & 15);
 
-  // PFA > 0 (HIBANA_HYPER_PF=1): all PFA k-steps of the warp's weights in flight before the dependency wait, the same
-  // MMAs in the same order (bitwise the PFA = 0 kernel's).
-  uint4 w_cur;
-  uint32_t sf_cur = 0u;
-  uint4 wa[PFA > 0 ? PFA : 1];
-  uint32_t sfa[PFA > 0 ? PFA : 1];
-  if constexpr (PFA > 0) {
-#pragma unroll
-    for (int i = 0; i < PFA; ++i) {
-      wa[i] = __ldcs(wp + 32 * i);
-      sfa[i] = (lane < 16) ? __ldcs(sfp + 16 * i) : 0u;
-    }
-  } else {
-    w_cur = __ldcs(wp);
-    sf_cur = (lane < 16) ? __ldcs(sfp) : 0u;
-  }
+  uint4 w_cur = __ldcs(wp);
+  uint32_t sf_cur = (lane < 16) ? __ldcs(sfp) : 0u;
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
@@ -498,10 +462,7 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_nvfp4_tc_kernel(
   for (int st = 0; st < steps_total; ++st) {
     uint4 w_next;
     uint32_t sf_next = 0u;
-    if constexpr (PFA > 0) {
-      w_cur = wa[st];
-      sf_cur = sfa[st];
-    } else if (st + 1 < steps_total) {
+    if (st + 1 < steps_total) {
       w_next = __ldcs(wp + 32);
       if (lane < 16) sf_next = __ldcs(sfp + 16);
     }
@@ -531,12 +492,10 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_nvfp4_tc_kernel(
         mma_bf16w(acc[nt], a0, a1, a2, a3, b0, b1);
       }
     }
-    if constexpr (PFA == 0) {
-      w_cur = w_next;
-      sf_cur = sf_next;
-      wp += 32;
-      sfp += 16;
-    }
+    w_cur = w_next;
+    sf_cur = sf_next;
+    wp += 32;
+    sfp += 16;
   }
 
   const float su = *inv_gs_up;
@@ -607,13 +566,7 @@ torch::Tensor hyper_mix_nvfp4_tc(
   const auto* wdp = reinterpret_cast<const uint4*>(w_down_pack.data_ptr());
   const auto* sdfp = reinterpret_cast<const uint32_t*>(sf_down_pack.data_ptr());
   const bool small = M <= 8;
-  const char* pf_env = std::getenv("HIBANA_HYPER_PF");  // read per call; graphs capture it once
-  const bool pf = pf_env && pf_env[0] == '1';
-  const bool pf_down = pf && (K / 64 / kSplitKNv4 / 8) == 4 && (K / 64) % (kSplitKNv4 * 8) == 0;
-  if (pf_down) {
-    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_down, hyper_down_nvfp4_tc_kernel<1, 4>, partials.data_ptr<float>(), xp, wdp, sdfp, M, rank, K));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_down, hyper_down_nvfp4_tc_kernel<2, 4>, partials.data_ptr<float>(), xp, wdp, sdfp, M, rank, K));
-  } else if (small) {
+  if (small) {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_down, hyper_down_nvfp4_tc_kernel<1>, partials.data_ptr<float>(), xp, wdp, sdfp, M, rank, K));
   } else {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg_down, hyper_down_nvfp4_tc_kernel<2>, partials.data_ptr<float>(), xp, wdp, sdfp, M, rank, K));
@@ -648,13 +601,7 @@ torch::Tensor hyper_mix_nvfp4_tc(
   const float* gu = inv_gs_up.data_ptr<float>();
   const auto* np16 = reinterpret_cast<const uint16_t*>(normed.data_ptr());
 
-  if (pf && rank == 256) {
-    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 1, 4>, op, sdp, wup, sufp, gu, np16, M, H));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 2, 4>, op, sdp, wup, sufp, gu, np16, M, H));
-  } else if (pf && rank == 320) {
-    if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<320, 1, 5>, op, sdp, wup, sufp, gu, np16, M, H));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<320, 2, 5>, op, sdp, wup, sufp, gu, np16, M, H));
-  } else if (rank == 256) {
+  if (rank == 256) {
     if (small) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 1>, op, sdp, wup, sufp, gu, np16, M, H));
     else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_nvfp4_tc_kernel<256, 2>, op, sdp, wup, sufp, gu, np16, M, H));
   } else {
