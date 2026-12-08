@@ -34,9 +34,9 @@ class ParallelGraphs:
                           kv=torch.zeros(batch + 1, dtype=torch.int32, device=device),
                           indices=torch.zeros(batch * (p.window + s), dtype=torch.int32, device=device),
                           last=torch.ones(batch, dtype=torch.int32, device=device),
-                          lat_params=torch.tensor([[1.0, 0.0, 1.0, 1.0]] * batch, dtype=torch.float32, device=device),
+                          lat_params=torch.tensor([[1.0, 0.0, 1.0, 1.0, 1.0, 0.0]] * batch, dtype=torch.float32, device=device),
                           lat_rng=torch.zeros((batch, 2), dtype=torch.int64, device=device),
-                          host_lat_params=torch.empty((batch, 4), dtype=torch.float32, pin_memory=True),
+                          host_lat_params=torch.empty((batch, 6), dtype=torch.float32, pin_memory=True),
                           host_lat_rng=torch.empty((batch, 2), dtype=torch.int64, pin_memory=True))
                 # each pair its own wrapper: a graph keeps the plan (and kernel) it was captured with
                 st['wrapper'] = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
@@ -89,6 +89,7 @@ class ParallelGraphs:
             hr = st['host_lat_rng']
             for i, row in enumerate(lat_params):
                 hp[i, 0], hp[i, 1], hp[i, 2], hp[i, 3] = row[0], row[1], row[2], row[3]
+                hp[i, 4], hp[i, 5] = (row[4], row[5]) if len(row) > 5 else (1.0, 0.0)
             for i, row in enumerate(lat_rng):
                 hr[i, 0], hr[i, 1] = row[0], row[1]
             if size > batch:
@@ -96,6 +97,8 @@ class ParallelGraphs:
                 hp[batch:, 1] = 0.0
                 hp[batch:, 2] = 1.0
                 hp[batch:, 3] = 1.0
+                hp[batch:, 4] = 1.0
+                hp[batch:, 5] = 0.0
                 hr[batch:].zero_()
             st['lat_params'].copy_(hp, non_blocking=True)
             st['lat_rng'].copy_(hr, non_blocking=True)

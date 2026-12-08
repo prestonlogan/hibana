@@ -92,11 +92,17 @@ def _draft_law_params(params, w: int) -> list:
     """A sampled request's draft law parameters (temperature, top_k or 0, top_p, greedy) over the lattice's W candidates.
     HIBANA_DRAFT_TEMP_SCALE=s draws the drafts at s times the request's temperature (0: the lattice's argmax path,
     a point mass). Rejection sampling verifies against the realized law q it returns, whatever it is, so the output
-    distribution stays the target's; only how often a draft is accepted changes. Default 1: the request's own law."""
+    distribution stays the target's; only how often a draft is accepted changes. Default 1: the request's own law.
+    HIBANA_DRAFT_TEMP_FLAT=thr limits the scale to steps whose law at the request's temperature has top probability
+    under thr (flat steps, where the draft is less sure than the target), via row columns 4-5 (scale, thr)."""
     scale = float(os.environ.get("HIBANA_DRAFT_TEMP_SCALE", "1"))
+    flat = float(os.environ.get("HIBANA_DRAFT_TEMP_FLAT", "0"))
     if scale <= 0:
-        return [1.0, 0.0, 1.0, 1.0]
-    return [max(params.temperature * scale, 1e-6), params.top_k if 0 < params.top_k < w else 0, params.top_p, float(params.greedy)]
+        return [1.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+    top_k = params.top_k if 0 < params.top_k < w else 0
+    if flat > 0:
+        return [max(params.temperature, 1e-6), top_k, params.top_p, float(params.greedy), scale, flat]
+    return [max(params.temperature * scale, 1e-6), top_k, params.top_p, float(params.greedy), 1.0, 0.0]
 
 
 @dataclass
@@ -519,7 +525,7 @@ class ParallelProposer:
                         tokens, positions, torch.cat(write), histories, lat_params=lp, lat_rng=lr, **extra)
                     return Proposal(tokens_s, acceptance=self.acceptance(candidates, scores, tokens_s) if self.score_drafts else None,
                                     probabilities=laws, support=candidates)
-                lp = [[1.0, 0.0, 1.0, 1.0] for _ in requests]
+                lp = [[1.0, 0.0, 1.0, 1.0, 1.0, 0.0] for _ in requests]
                 lr = [[0, 0] for _ in requests]
                 hidden, candidates, scores, tokens_g, _ = self.graphs.run(
                     tokens, positions, torch.cat(write), histories, lat_params=lp, lat_rng=lr, **extra)
