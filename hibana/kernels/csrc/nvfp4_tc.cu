@@ -440,7 +440,12 @@ void launch_nvfp4_tc(
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  if (!split2 && (N <= 1024 || (N <= 2048 && K <= 512))) {
+  // HIBANA_NVFP4_TC_1N_MAXN (default 1024): one 16-row tile per block up to this N. A tile's arithmetic is the two-tile
+  // kernel's (same K split, MMA order and reduction), so outputs are bitwise equal; N = 2048 runs 128 blocks on 48 SMs
+  // instead of 64 (busiest SM 3 tiles vs 2.67 average, not 4 vs 2.67).
+  int max_1n = 1024;
+  if (const char* v = std::getenv("HIBANA_NVFP4_TC_1N_MAXN")) max_1n = std::atoi(v);
+  if (!split2 && (N <= max_1n || (N <= 2048 && K <= 512))) {
     cfg.gridDim = dim3(N / 16);
     if (silu_mul) {
       if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<1, true>, xp, wp, sfp, gp, op, M, N, K));
