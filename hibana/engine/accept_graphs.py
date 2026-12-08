@@ -79,6 +79,7 @@ class AcceptGraphs:
             or getattr(spec.proposer, "sample_width", 0) > 0
         )
         # HIBANA_MTP_SAMPLE or DFlash2: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
+        self.point_mass = os.environ.get("HIBANA_NGRAM_DEVICE_ACCEPT") == "1"
         self.q_width = (
             spec.proposer.sample_width
             if self.sampled and (spec.proposer.requirements.name != "mtp" or getattr(spec.proposer, "sample", False))
@@ -97,6 +98,9 @@ class AcceptGraphs:
         if self.q_width:  # the captured decision reads q on W candidates
             law = (proposal.probabilities is not None and proposal.support is not None
                    and proposal.support.shape[-1] == self.q_width and proposal.probabilities.shape == proposal.support.shape)
+            # HIBANA_NGRAM_DEVICE_ACCEPT=1: point-mass drafts (n-gram copies) as the law q = 1 on the draft (`round`),
+            # the same rule the host path applies to a proposal without a law, instead of that host path.
+            law = law or (self.point_mass and proposal.probabilities is None and proposal.support is None)
         else:
             law = proposal.probabilities is None and proposal.support is None
         return (self.sampled and law
@@ -248,7 +252,15 @@ class AcceptGraphs:
             st["y"][:b].copy_(y[:, :k])
             if size > b:
                 st["y"][b:].zero_()
-            if self.q_width:
+            if self.q_width and batch.proposal.probabilities is None:  # a point mass on each draft (eligible_sampled)
+                st["q"][:b].zero_()
+                st["q"][:b, :, 0] = 1.0
+                st["support"][:b].fill_(-3)  # no candidate token
+                st["support"][:b, :, 0].copy_(y[:, :k])
+                if size > b:
+                    st["q"][b:].zero_()
+                    st["support"][b:].zero_()
+            elif self.q_width:
                 st["q"][:b].copy_(batch.proposal.probabilities[:, :k])
                 st["support"][:b].copy_(batch.proposal.support[:, :k])
                 if size > b:
