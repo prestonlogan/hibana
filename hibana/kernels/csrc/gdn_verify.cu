@@ -16,6 +16,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAException.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -315,6 +316,176 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
   asm volatile("griddepcontrol.launch_dependents;");
 }
 
+// LPR lanes per value row (HIBANA_GDN_VERIFY_LPR=2|4, FP32 states): lane q of a row holds components
+// [q C, q C + C) of each of the row's 32 key float4s (C = 4 / LPR), i.e. exactly the entries that feed `step`'s and
+// `dot`'s in-lane FMA chains a_{qC} .. a_{qC+C-1}. Each chain runs in the same order over i, and the pairwise sum
+// (a0 + a1) + (a2 + a3) is formed from the same pairs by lane shuffles (x + y == y + x exactly), so every output,
+// ring entry and intermediate state is bitwise the one-lane-per-row kernel's. 2x / 4x the lanes, 1/2 / 1/4 the
+// registers and the serial per-token work of each.
+template <int LPR>
+struct Part {
+  static constexpr int C = 4 / LPR;
+  float h[32][C];
+  __device__ __forceinline__ float combine(const float (&a)[C]) const {
+    if constexpr (LPR == 4) {
+      const float t = a[0] + __shfl_xor_sync(0xffffffffu, a[0], 1);
+      return t + __shfl_xor_sync(0xffffffffu, t, 2);
+    } else if constexpr (LPR == 2) {
+      const float t = a[0] + a[1];
+      return t + __shfl_xor_sync(0xffffffffu, t, 1);
+    } else {
+      return (a[0] + a[1]) + (a[2] + a[3]);
+    }
+  }
+  __device__ __forceinline__ float step(const float* __restrict__ kn, int q, float eg, float v, float beta) {
+    float a[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) a[c] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+#pragma unroll
+      for (int c = 0; c < C; ++c) {
+        h[i][c] *= eg;
+        a[c] = fmaf(h[i][c], kn[4 * i + q * C + c], a[c]);
+      }
+    const float vp = (v - combine(a)) * beta;
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+#pragma unroll
+      for (int c = 0; c < C; ++c) h[i][c] = fmaf(kn[4 * i + q * C + c], vp, h[i][c]);
+    return vp;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x, int q) const {
+    float a[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) a[c] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+#pragma unroll
+      for (int c = 0; c < C; ++c) a[c] = fmaf(h[i][c], x[4 * i + q * C + c], a[c]);
+    return combine(a);
+  }
+  __device__ __forceinline__ void load(const float* __restrict__ row, int q) {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      if constexpr (C == 2) {
+        const float2 x = __ldcs(reinterpret_cast<const float2*>(row + 4 * i + 2 * q));
+        h[i][0] = x.x; h[i][1] = x.y;
+      } else {
+        h[i][0] = __ldcs(row + 4 * i + q);
+      }
+    }
+  }
+  __device__ __forceinline__ void store(float* __restrict__ row, int q) const {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      if constexpr (C == 2) *reinterpret_cast<float2*>(row + 4 * i + 2 * q) = make_float2(h[i][0], h[i][1]);
+      else row[4 * i + q] = h[i][0];
+    }
+  }
+  __device__ __forceinline__ void store(__nv_bfloat16* __restrict__ row, int q) const {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      if constexpr (C == 2) *reinterpret_cast<__nv_bfloat162*>(row + 4 * i + 2 * q) = __floats2bfloat162_rn(h[i][0], h[i][1]);
+      else row[4 * i + q] = __float2bfloat16_rn(h[i][0]);
+    }
+  }
+};
+
+template <int LPR>
+__global__ void __launch_bounds__(THREADS * LPR) verify_lpr_kernel(const VerifyParams p) {
+  constexpr int BT = THREADS * LPR, NW = BT / 32;
+  __shared__ __align__(16) float sk[TB][K], sq[TB][K];
+  __shared__ float sg[TB], sbeta[TB];
+  const int n = blockIdx.x, hv = blockIdx.y / VSPLIT, vs = blockIdx.y % VSPLIT, head = hv / (p.HV / p.H);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, q = threadIdx.x % LPR;
+  const int row = vs * THREADS + threadIdx.x / LPR;
+  int bos, T;
+  if (p.cu_seqlens) {
+    bos = p.cu_seqlens[n];
+    T = p.cu_seqlens[n + 1] - bos;
+  } else {
+    bos = n * p.T;
+    T = p.T;
+  }
+  const int64_t slot = p.h0_indices[n];
+  const int64_t ring_slot = p.ring_k ? p.ring_indices[n] : -1;
+  const int64_t inter_slot = p.inter ? p.inter_indices[n] : -1;
+  const float neg_a = -__expf(p.A_log[hv]);
+  const float dtb = p.dt_bias_f ? p.dt_bias_f[hv] : __bfloat162float(p.dt_bias[hv]);
+  const bool ring_head = (vs == 0) && (hv % (p.HV / p.H) == 0);
+  Part<LPR> st;
+  if (slot >= 0) {
+    st.load(static_cast<const float*>(p.h0) + slot * p.h0_stride + (static_cast<int64_t>(hv) * V + row) * K, q);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+#pragma unroll
+      for (int c = 0; c < Part<LPR>::C; ++c) st.h[i][c] = 0.f;
+  }
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  for (int t0 = 0; t0 < T; t0 += TB) {
+    const int tn = min(TB, T - t0);
+    for (int j = warp; j < 2 * tn; j += NW) {
+      const int t = t0 + (j >> 1);
+      const bool isq = j & 1;
+      const int64_t tok = bos + t;
+      const __nv_bfloat16* src = (isq ? p.q + tok * p.stride_q : p.k + tok * p.stride_k) + head * K + 4 * lane;
+      const uint2 raw = *reinterpret_cast<const uint2*>(src);
+      const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+      float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
+      if (!isq && ring_slot >= 0 && t < p.ring_len && ring_head)
+        *reinterpret_cast<uint2*>(p.ring_k + ring_slot * p.ring_k_slot + (static_cast<int64_t>(head) * p.ring_len + t) * K + 4 * lane) = raw;
+      l2norm4(x);
+      if (isq) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] *= p.scale;
+      }
+      *reinterpret_cast<float4*>((isq ? sq[j >> 1] : sk[j >> 1]) + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
+    }
+    if (threadIdx.x < tn) {
+      const int t = t0 + threadIdx.x;
+      const int64_t tok = bos + t;
+      const float x = bf(p.a + tok * p.stride_a + hv) + dtb;
+      const float bx = p.softplus_beta * x;
+      const float sp = bx <= p.softplus_threshold ? (1.f / p.softplus_beta) * logf(1.f + __expf(bx)) : x;
+      const float g = neg_a * sp;
+      const float beta = 1.f / (1.f + __expf(-bf(p.b + tok * p.stride_b + hv)));
+      sg[threadIdx.x] = g;
+      sbeta[threadIdx.x] = beta;
+      if (vs == 0 && ring_slot >= 0 && t < p.ring_len) {
+        p.ring_g[ring_slot * p.ring_g_slot + static_cast<int64_t>(hv) * p.ring_len + t] = g;
+        p.ring_beta[ring_slot * p.ring_beta_slot + static_cast<int64_t>(hv) * p.ring_len + t] = beta;
+      }
+    }
+    __nv_bfloat16 vraw[TB];
+#pragma unroll
+    for (int j = 0; j < TB; ++j) {
+      const int t = t0 + j;
+      if (j < tn) {
+        vraw[j] = p.v[(bos + t) * p.stride_v + static_cast<int64_t>(hv) * V + row];
+        if (q == 0 && ring_slot >= 0 && t < p.ring_len)
+          p.ring_v[ring_slot * p.ring_v_slot + (static_cast<int64_t>(hv) * p.ring_len + t) * V + row] = vraw[j];
+      }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int j = 0; j < tn; ++j) {
+      const int t = t0 + j;
+      st.step(sk[j], q, __expf(sg[j]), __bfloat162float(vraw[j]), sbeta[j]);
+      const float o = st.dot(sq[j], q);
+      if (q == 0) p.o[((bos + t) * p.HV + hv) * V + row] = __float2bfloat16(o);
+      if (inter_slot >= 0) {
+        const int64_t at = ((inter_slot * p.inter_steps + t) * p.HV + hv) * V * K + static_cast<int64_t>(row) * K;
+        if (p.inter_bf16) st.store(static_cast<__nv_bfloat16*>(p.inter) + at, q);
+        else st.store(static_cast<float*>(p.inter) + at, q);
+      }
+    }
+    __syncthreads();
+  }
+  asm volatile("griddepcontrol.launch_dependents;");
+}
+
 // The commit: the first counts[row] ring tokens of each accepted row over its committed state, every layer.
 struct CommitParams {
   void* state;              // [layers] x layer pitch, slot pitch, then [HV, V, K] (FP32 or FP16)
@@ -444,8 +615,16 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attr;
   config.numAttrs = 1;
+  int lpr = 1;  // HIBANA_GDN_VERIFY_LPR (FP32 states; read per call, graphs capture it once)
+  if (const char* e = std::getenv("HIBANA_GDN_VERIFY_LPR")) lpr = std::atoi(e);
   if (h0.dtype() == torch::kHalf) {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&config, verify_kernel<__half>, p));
+  } else if (lpr == 2) {
+    config.blockDim = dim3(THREADS * 2);
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&config, verify_lpr_kernel<2>, p));
+  } else if (lpr == 4) {
+    config.blockDim = dim3(THREADS * 4);
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&config, verify_lpr_kernel<4>, p));
   } else {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&config, verify_kernel<float>, p));
   }

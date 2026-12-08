@@ -10,6 +10,8 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
 #include <torch/extension.h>
 
 namespace {
@@ -63,7 +65,7 @@ __device__ __forceinline__ uint32_t silu_mul_bf16x2(uint32_t g_bits, uint32_t u_
   return *reinterpret_cast<const uint32_t*>(&r);
 }
 
-template <int NT, bool SPLIT2, bool SILU_MUL = false>
+template <int NT, bool SPLIT2, bool SILU_MUL = false, int PF = 1>
 __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     const uint16_t* __restrict__ x,
     const uint4* __restrict__ w_pack,
@@ -105,89 +107,179 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     acc1[nt][0] = 0.f; acc1[nt][1] = 0.f; acc1[nt][2] = 0.f; acc1[nt][3] = 0.f;
   }
 
-  // Prefetch next step while computing current 4 MMAs; stream weights (__ldcs) under PDL overlap.
-  uint4 w0_cur = __ldcs(wp0);
-  uint4 w1_cur = __ldcs(wp1);
-  uint32_t sf0_cur = (lane < 16) ? __ldcs(sfp0) : 0u;
-  uint32_t sf1_cur = (lane < 16) ? __ldcs(sfp1) : 0u;
-  asm volatile("griddepcontrol.wait;\n" ::: "memory");
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-
-  for (int st = s0; st < s1; ++st) {
-    uint4 w0_next, w1_next;
-    uint32_t sf0_next = 0u, sf1_next = 0u;
-    if (st + 1 < s1) {
-      w0_next = __ldcs(wp0 + 32);
-      w1_next = __ldcs(wp1 + 32);
-      if (lane < 16) {
-        sf0_next = __ldcs(sfp0 + 16);
-        sf1_next = __ldcs(sfp1 + 16);
+  if constexpr (PF > 1) {
+    // HIBANA_NVFP4_TC_PF: PF steps of each tile in flight per warp (ring of registers), the same MMAs in the same order.
+    uint4 w0r[PF], w1r[PF];
+    uint32_t sf0r[PF], sf1r[PF];
+#pragma unroll
+    for (int i = 0; i < PF; ++i) {
+      if (s0 + i < s1) {
+        w0r[i] = __ldcs(wp0 + i * 32);
+        w1r[i] = __ldcs(wp1 + i * 32);
+        sf0r[i] = (lane < 16) ? __ldcs(sfp0 + i * 16) : 0u;
+        sf1r[i] = (lane < 16) ? __ldcs(sfp1 + i * 16) : 0u;
       }
     }
-    const uint32_t s0a = __shfl_sync(0xffffffffu, sf0_cur, g);
-    const uint32_t s0b = __shfl_sync(0xffffffffu, sf0_cur, g + 8);
-    const uint32_t s1a = __shfl_sync(0xffffffffu, sf1_cur, g);
-    const uint32_t s1b = __shfl_sync(0xffffffffu, sf1_cur, g + 8);
-    const uint32_t w0v[4] = {w0_cur.x, w0_cur.y, w0_cur.z, w0_cur.w};
-    const uint32_t w1v[4] = {w1_cur.x, w1_cur.y, w1_cur.z, w1_cur.w};
-    const int k_base = (st << 6) + (t << 1);
-
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+    for (int sb = s0; sb < s1; sb += PF) {
 #pragma unroll
-    for (int sub = 0; sub < 4; ++sub) {
-      const int k_off = k_base + (sub << 4);
-      uint32_t b0[NT], b1[NT];
-#pragma unroll
-      for (int nt = 0; nt < NT; ++nt) {
-        if (x_row[nt] != nullptr) {
-          if constexpr (SILU_MUL) {
-            b0[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off),
-                                     *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off));
-            b1[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8),
-                                     *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off + 8));
-          } else {
-            b0[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
-            b1[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+      for (int slot = 0; slot < PF; ++slot) {
+        const int st = sb + slot;
+        if (st < s1) {
+          const uint4 w0_cur = w0r[slot], w1_cur = w1r[slot];
+          const uint32_t sf0_cur = sf0r[slot], sf1_cur = sf1r[slot];
+          if (st + PF < s1) {
+            const int ahead = st + PF - s0;
+            w0r[slot] = __ldcs(wp0 + ahead * 32);
+            w1r[slot] = __ldcs(wp1 + ahead * 32);
+            sf0r[slot] = (lane < 16) ? __ldcs(sfp0 + ahead * 16) : 0u;
+            sf1r[slot] = (lane < 16) ? __ldcs(sfp1 + ahead * 16) : 0u;
           }
-        } else {
-          b0[nt] = 0u;
-          b1[nt] = 0u;
-        }
-      }
-      {
-        const float sc0 = fp8_e4m3_to_f32(s0a >> (sub * 8));
-        const float sc1 = fp8_e4m3_to_f32(s0b >> (sub * 8));
-        const uint32_t packed = w0v[sub];
-        const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
-        const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
-        const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
-        const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-          mma_m16n8k16(acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
-        }
-      }
-      {
-        const float sc0 = fp8_e4m3_to_f32(s1a >> (sub * 8));
-        const float sc1 = fp8_e4m3_to_f32(s1b >> (sub * 8));
-        const uint32_t packed = w1v[sub];
-        const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
-        const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
-        const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
-        const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-          mma_m16n8k16(acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+          const uint32_t s0a = __shfl_sync(0xffffffffu, sf0_cur, g);
+          const uint32_t s0b = __shfl_sync(0xffffffffu, sf0_cur, g + 8);
+          const uint32_t s1a = __shfl_sync(0xffffffffu, sf1_cur, g);
+          const uint32_t s1b = __shfl_sync(0xffffffffu, sf1_cur, g + 8);
+          const uint32_t w0v[4] = {w0_cur.x, w0_cur.y, w0_cur.z, w0_cur.w};
+          const uint32_t w1v[4] = {w1_cur.x, w1_cur.y, w1_cur.z, w1_cur.w};
+          const int k_base = (st << 6) + (t << 1);
+
+      #pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const int k_off = k_base + (sub << 4);
+            uint32_t b0[NT], b1[NT];
+      #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+              if (x_row[nt] != nullptr) {
+                if constexpr (SILU_MUL) {
+                  b0[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off),
+                                           *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off));
+                  b1[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8),
+                                           *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off + 8));
+                } else {
+                  b0[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
+                  b1[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+                }
+              } else {
+                b0[nt] = 0u;
+                b1[nt] = 0u;
+              }
+            }
+            {
+              const float sc0 = fp8_e4m3_to_f32(s0a >> (sub * 8));
+              const float sc1 = fp8_e4m3_to_f32(s0b >> (sub * 8));
+              const uint32_t packed = w0v[sub];
+              const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+              const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+              const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+              const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+      #pragma unroll
+              for (int nt = 0; nt < NT; ++nt) {
+                mma_m16n8k16(acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+              }
+            }
+            {
+              const float sc0 = fp8_e4m3_to_f32(s1a >> (sub * 8));
+              const float sc1 = fp8_e4m3_to_f32(s1b >> (sub * 8));
+              const uint32_t packed = w1v[sub];
+              const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+              const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+              const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+              const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+      #pragma unroll
+              for (int nt = 0; nt < NT; ++nt) {
+                mma_m16n8k16(acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+              }
+            }
+          }
         }
       }
     }
-    w0_cur = w0_next;
-    w1_cur = w1_next;
-    sf0_cur = sf0_next;
-    sf1_cur = sf1_next;
-    wp0 += 32;
-    wp1 += 32;
-    sfp0 += 16;
-    sfp1 += 16;
+  } else {
+    // Prefetch next step while computing current 4 MMAs; stream weights (__ldcs) under PDL overlap.
+    uint4 w0_cur = __ldcs(wp0);
+    uint4 w1_cur = __ldcs(wp1);
+    uint32_t sf0_cur = (lane < 16) ? __ldcs(sfp0) : 0u;
+    uint32_t sf1_cur = (lane < 16) ? __ldcs(sfp1) : 0u;
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+
+    for (int st = s0; st < s1; ++st) {
+      uint4 w0_next, w1_next;
+      uint32_t sf0_next = 0u, sf1_next = 0u;
+      if (st + 1 < s1) {
+        w0_next = __ldcs(wp0 + 32);
+        w1_next = __ldcs(wp1 + 32);
+        if (lane < 16) {
+          sf0_next = __ldcs(sfp0 + 16);
+          sf1_next = __ldcs(sfp1 + 16);
+        }
+      }
+      const uint32_t s0a = __shfl_sync(0xffffffffu, sf0_cur, g);
+      const uint32_t s0b = __shfl_sync(0xffffffffu, sf0_cur, g + 8);
+      const uint32_t s1a = __shfl_sync(0xffffffffu, sf1_cur, g);
+      const uint32_t s1b = __shfl_sync(0xffffffffu, sf1_cur, g + 8);
+      const uint32_t w0v[4] = {w0_cur.x, w0_cur.y, w0_cur.z, w0_cur.w};
+      const uint32_t w1v[4] = {w1_cur.x, w1_cur.y, w1_cur.z, w1_cur.w};
+      const int k_base = (st << 6) + (t << 1);
+
+  #pragma unroll
+      for (int sub = 0; sub < 4; ++sub) {
+        const int k_off = k_base + (sub << 4);
+        uint32_t b0[NT], b1[NT];
+  #pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          if (x_row[nt] != nullptr) {
+            if constexpr (SILU_MUL) {
+              b0[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off),
+                                       *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off));
+              b1[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8),
+                                       *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off + 8));
+            } else {
+              b0[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
+              b1[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+            }
+          } else {
+            b0[nt] = 0u;
+            b1[nt] = 0u;
+          }
+        }
+        {
+          const float sc0 = fp8_e4m3_to_f32(s0a >> (sub * 8));
+          const float sc1 = fp8_e4m3_to_f32(s0b >> (sub * 8));
+          const uint32_t packed = w0v[sub];
+          const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+          const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+          const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+          const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+  #pragma unroll
+          for (int nt = 0; nt < NT; ++nt) {
+            mma_m16n8k16(acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+          }
+        }
+        {
+          const float sc0 = fp8_e4m3_to_f32(s1a >> (sub * 8));
+          const float sc1 = fp8_e4m3_to_f32(s1b >> (sub * 8));
+          const uint32_t packed = w1v[sub];
+          const uint32_t a0 = dequant_pair_bf16x2(packed, sc0);
+          const uint32_t a1 = dequant_pair_bf16x2(packed >> 8, sc1);
+          const uint32_t a2 = dequant_pair_bf16x2(packed >> 16, sc0);
+          const uint32_t a3 = dequant_pair_bf16x2(packed >> 24, sc1);
+  #pragma unroll
+          for (int nt = 0; nt < NT; ++nt) {
+            mma_m16n8k16(acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
+          }
+        }
+      }
+      w0_cur = w0_next;
+      w1_cur = w1_next;
+      sf0_cur = sf0_next;
+      sf1_cur = sf1_next;
+      wp0 += 32;
+      wp1 += 32;
+      sfp0 += 16;
+      sfp1 += 16;
+    }
   }
 
   __shared__ float red[kSplitK][32][kMaxRows + 1];
@@ -360,6 +452,43 @@ void launch_nvfp4_tc(
     return;
   }
   cfg.gridDim = dim3(N / 32);
+  int pf = 1;  // HIBANA_NVFP4_TC_PF=2|4|8 (read per call; graphs capture it once)
+  if (const char* v = std::getenv("HIBANA_NVFP4_TC_PF")) {  // "P" or rules "P:minN,P:minN,..." (first with N >= minN)
+    while (*v) {
+      int p = 1, min_n = 0, used = 0;
+      if (std::sscanf(v, "%d:%d%n", &p, &min_n, &used) == 2) {
+        if (N >= min_n) { pf = p; break; }
+        v += used;
+      } else if (std::sscanf(v, "%d%n", &p, &used) == 1) {
+        pf = p;
+        break;
+      } else {
+        break;
+      }
+      while (*v == ',') ++v;
+    }
+  }
+  if (pf > 1) {
+#define HB_PF_LAUNCH(P)                                                                                                        \
+  if (split2) {                                                                                                                \
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, true, false, P>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K)); \
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, true, false, P>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));      \
+  } else if (silu_mul) {                                                                                                       \
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, false, true, P>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K)); \
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, false, true, P>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));      \
+  } else {                                                                                                                     \
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, false, false, P>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K)); \
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, false, false, P>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));     \
+  }                                                                                                                            \
+  return;
+    if (pf == 2) { HB_PF_LAUNCH(2) }
+    if (pf == 4) { HB_PF_LAUNCH(4) }
+    if (pf == 3) { HB_PF_LAUNCH(3) }
+    if (pf == 6) { HB_PF_LAUNCH(6) }
+    if (pf == 8) { HB_PF_LAUNCH(8) }
+#undef HB_PF_LAUNCH
+    TORCH_CHECK(false, "HIBANA_NVFP4_TC_PF must be 1, 2, 3, 4, 6 or 8");
+  }
   if (split2) {
     if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, true, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
     else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, true, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));

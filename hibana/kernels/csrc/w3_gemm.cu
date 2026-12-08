@@ -22,6 +22,9 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <type_traits>
 #include <cstdint>
 
 namespace {
@@ -1170,6 +1173,138 @@ __global__ void __launch_bounds__(kWarps * 32) gemm_kernel(const Params p) {
   }
 }
 
+// Decode calls (at most 16 rows, one pass of one row tile) with a block of BW warps and DEPTH chunks in flight per warp
+// (HIBANA_W3_MOE_DECODE, Qwen4 only). Each warp computes its 32 weight rows exactly as `pass<S, FC1, 1, false>`: the
+// same chunks in the same order, the same 32-k groups and FP32 scaling, the same epilogue; fc1's 32-groups of h are
+// the same 16 + 16 columns of two adjacent warps (BW even), so every output bit matches `gemm_kernel<S, FC1, 1>`.
+// Smaller blocks spread one call's 20-odd experts over the 48 SMs more evenly; a deeper prefetch keeps more of the
+// weight stream in flight per warp.
+template <class S, bool FC1, int BW, int DEPTH>
+__global__ void __launch_bounds__(BW * 32) gemm_decode_kernel(const Params p) {
+  static_assert(!FC1 || (S::GATED && !S::SOFTCAP && BW % 2 == 0), "gated fc1 groups pair adjacent warps");
+  const int d = blockIdx.y;
+  if (FC1) grid_wait();
+  if (d >= __ldg(p.plan)) return;
+  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), rows = __ldg(p.plan + kPlanStart + d + 1) - s0;
+  const int* list = p.order + s0;
+  constexpr int kH = S::H, kI = S::I;
+  constexpr int N = FC1 ? S::N1 : kH, K = FC1 ? kH : kI, KC = K / kChunk;
+  const uint32_t lut_lo = FC1 ? p.lut_lo : p.lut2_lo, lut_hi = FC1 ? p.lut_hi : p.lut2_hi;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, tid = threadIdx.x;
+  const uint8_t* xbase = FC1 ? p.xq : p.hq;
+  const float* sbase = FC1 ? p.xs : p.hs;
+  const uint8_t* xr[1][2];
+  const float* xg[1][2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int m = g + 8 * half;
+    xr[0][half] = nullptr;
+    xg[0][half] = nullptr;
+    if (m < rows) {
+      const int q = __ldg(list + m), r = FC1 ? row_of(p, q) : q;
+      xr[0][half] = xbase + static_cast<size_t>(r) * K;
+      xg[0][half] = sbase + static_cast<size_t>(r) * (K / 32);
+    }
+  }
+  const int nb = blockIdx.x * BW + warp;  // 32-row block within the expert
+  const size_t block = static_cast<size_t>(e) * (N / 32) + nb;
+  const uint4* wp = (FC1 ? p.planes13 : p.planes2) + block * KC * kPlaneWords + lane;
+  const uint4* sp = (FC1 ? p.scales13 : p.scales2) + block * KC * kScaleWords + 2 * t;
+  float acc[1][4][4];
+#pragma unroll
+  for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[0][nt][i] = 0.f;
+  uint4 w[DEPTH][3];
+  uint4 s[DEPTH][2];
+  auto load = [&](int c, uint4 (&wd)[3], uint4 (&sd)[2]) {
+    const uint4* q = wp + static_cast<size_t>(c) * kPlaneWords;
+    wd[0] = __ldcs(q);
+    wd[1] = __ldcs(q + 32);
+    wd[2] = __ldcs(q + 64);
+    sd[0] = __ldcs(sp + static_cast<size_t>(c) * kScaleWords);
+    sd[1] = __ldcs(sp + static_cast<size_t>(c) * kScaleWords + 1);
+  };
+#pragma unroll
+  for (int i = 0; i < DEPTH; ++i)
+    if (i < KC) load(i, w[i], s[i]);
+  if constexpr (!FC1) grid_wait();  // the first weights in flight under fc1's tail, then fc1's h
+  for (int c = 0; c < KC; c += DEPTH) {
+#pragma unroll
+    for (int slot = 0; slot < DEPTH; ++slot) {
+      const int cc = c + slot;
+      if (cc < KC) {
+        uint4 wl[3] = {w[slot][0], w[slot][1], w[slot][2]};
+        const uint4 sl[2] = {s[slot][0], s[slot][1]};
+        if (cc + DEPTH < KC) load(cc + DEPTH, w[slot], s[slot]);
+        const uint32_t* wd = reinterpret_cast<const uint32_t*>(wl);
+        const uint8_t* sb = reinterpret_cast<const uint8_t*>(sl);
+        const int k0 = cc * kChunk;
+        group_rows<1, 0>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 1>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 2>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 3>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+      }
+    }
+  }
+  const float* rs = (FC1 ? p.row13 : p.row2) + static_cast<size_t>(e) * N + nb * 32;
+  if constexpr (!FC1) {
+    grid_launch();
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int m = g + 8 * half;
+      if (m < rows) {
+        const size_t at = static_cast<size_t>(__ldg(list + m)) * kH + nb * 32;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          const int n = nt * 8 + 2 * t;
+          const float2 v = make_float2(acc[0][nt][2 * half] * rs[n], acc[0][nt][2 * half + 1] * rs[n + 1]);
+          if (p.yb) *reinterpret_cast<__nv_bfloat162*>(p.yb + at + n) = __float22bfloat162_rn(v);
+          else *reinterpret_cast<float2*>(p.y + at + n) = v;
+        }
+      }
+    }
+  } else {
+    __shared__ float hsm[16][BW * 16 + 1];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int m = g + 8 * half;
+      if (m < rows) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int j = nt * 8 + 2 * t + i;
+            const float u = bf16r(acc[0][nt][2 * half + i] * rs[j]), gv = bf16r(acc[0][nt + 2][2 * half + i] * rs[16 + j]);
+            hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+          }
+      }
+    }
+    __syncthreads();
+    grid_launch();
+    constexpr int kGroups = BW / 2;
+    for (int i = tid; i < kGroups * rows; i += BW * 32) {
+      const int m = i / kGroups, grp = i % kGroups, q = __ldg(list + m);
+      float amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(hsm[m][grp * 32 + i]));
+      const float sc = fmaxf(amax * (1.f / 448.f), 1e-12f), inv = 1.f / sc;
+      const int col = blockIdx.x * (BW * 16) + grp * 32;
+      p.hs[static_cast<size_t>(q) * (kI / 32) + col / 32] = sc;
+      uint32_t packed[8];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const __nv_fp8x2_storage_t two = __nv_cvt_float2_to_fp8x2(
+            make_float2(hsm[m][grp * 32 + 2 * i] * inv, hsm[m][grp * 32 + 2 * i + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+        reinterpret_cast<uint16_t*>(packed)[i] = two;
+      }
+      uint4* dst = reinterpret_cast<uint4*>(p.hq + static_cast<size_t>(q) * kI + col);
+      dst[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+      dst[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    }
+  }
+}
+
 // Wide calls: one pass of up to kPass pairs per block, blockIdx.y the work entry, blockIdx.x the 128-row weight block.
 // An expert's passes are adjacent in launch order and run at the same time, so its weights mostly come from L2 after
 // the first pass, where `gemm_kernel` loops over them in one block and streams the weights from DRAM once per pass.
@@ -1288,7 +1423,47 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, p));
   };
   launch(prep_kernel<S>, M + 1, 512);
-  if (M <= 16) {
+  int dec = 0;  // HIBANA_W3_MOE_DECODE=BW1,D1,BW2,D2 (Qwen4 decode calls; read per call: graphs capture it once)
+  if constexpr (std::is_same_v<S, Qwen4Shape>) {
+    if (M <= 16) {
+      if (const char* v = std::getenv("HIBANA_W3_MOE_DECODE")) {
+        int a = 0, b = 0, c = 0, d = 0;
+        if (std::sscanf(v, "%d,%d,%d,%d", &a, &b, &c, &d) == 4) dec = a * 1000 + b * 100 + c * 10 + d;
+      }
+    }
+  }
+  bool dec_done = false;
+  if constexpr (std::is_same_v<S, Qwen4Shape>) {
+    if (dec) {
+      const int f1 = dec / 100, f2 = dec % 100;
+      auto fc1 = [&](auto kernel, int bw) { launch(kernel, dim3(kN1 / (bw * 32), slots), bw * 32); };
+      auto fc2 = [&](auto kernel, int bw) { launch(kernel, dim3(kH / (bw * 32), slots), bw * 32); };
+      bool ok1 = true, ok2 = true;
+      switch (f1) {
+        case 22: fc1(gemm_decode_kernel<S, true, 2, 2>, 2); break;
+        case 23: fc1(gemm_decode_kernel<S, true, 2, 3>, 2); break;
+        case 24: fc1(gemm_decode_kernel<S, true, 2, 4>, 2); break;
+        case 42: fc1(gemm_decode_kernel<S, true, 4, 2>, 4); break;
+        case 43: fc1(gemm_decode_kernel<S, true, 4, 3>, 4); break;
+        case 44: fc1(gemm_decode_kernel<S, true, 4, 4>, 4); break;
+        default: ok1 = false;
+      }
+      TORCH_CHECK(ok1, "HIBANA_W3_MOE_DECODE: fc1 BW,DEPTH in {2,4} x {2,3,4}");
+      switch (f2) {
+        case 12: fc2(gemm_decode_kernel<S, false, 1, 2>, 1); break;
+        case 14: fc2(gemm_decode_kernel<S, false, 1, 4>, 1); break;
+        case 22: fc2(gemm_decode_kernel<S, false, 2, 2>, 2); break;
+        case 24: fc2(gemm_decode_kernel<S, false, 2, 4>, 2); break;
+        case 42: fc2(gemm_decode_kernel<S, false, 4, 2>, 4); break;
+        case 44: fc2(gemm_decode_kernel<S, false, 4, 4>, 4); break;
+        default: ok2 = false;
+      }
+      TORCH_CHECK(ok2, "HIBANA_W3_MOE_DECODE: fc2 BW,DEPTH in {1,2,4} x {2,4}");
+      dec_done = true;
+    }
+  }
+  if (dec_done) {
+  } else if (M <= 16) {
     launch(gemm_kernel<S, true, 1>, dim3(kN1 / kBlockRows, slots), kWarps * 32);
     launch(gemm_kernel<S, false, 1>, dim3(kH / kBlockRows, slots), kWarps * 32);
   } else if (wide) {
