@@ -11,6 +11,7 @@ its latest tokens (`_page_histories`). The draft's K/V then lives in one paged p
 the SSD, which holds every page, and each draft reads the rows its request lists. The keys are kept without RoPE, the attention
 rotating each at the position it reads it at, so a page is read in place wherever a pick puts it.
 """
+import os
 import struct
 import time
 import warnings
@@ -457,7 +458,16 @@ class ParallelProposer:
                 acc += p.shape[0]
                 indptr[i + 1] = acc
             kv_idx = torch.cat(histories).to(torch.int32)
+        # A graph-bound wrapper planned for the same lengths would get the same plan (FlashInfer plans from the host
+        # index pointers and lengths alone, into the wrapper's own workspace): copy the pages only. Past the sliding
+        # window every round has the same lengths (HIBANA_DRAFT_PLAN_REUSE=1).
+        key = (batch, s, tuple(indptr.tolist()))
+        if (getattr(wrapper, "is_cuda_graph_enabled", False) and getattr(wrapper, "_hibana_plan_key", None) == key
+                and os.environ.get("HIBANA_DRAFT_PLAN_REUSE", "0") == "1"):
+            wrapper._paged_kv_indices_buf[:kv_idx.shape[0]].copy_(kv_idx, non_blocking=True)
+            return
         self.planner.paged_prefill(wrapper, qo, indptr, kv_idx, last_len, causal=False, guard=False)
+        wrapper._hibana_plan_key = key if getattr(wrapper, "is_cuda_graph_enabled", False) else None
 
     def propose(self, requests, pages, inputs, *, graphs, depth=None):
         """[batch, d] drafts from one block of the anchor and d masked positions (depth: the round's verify depth, else k)."""
