@@ -235,20 +235,45 @@ class FlashNext:
             if log:
                 log(f"  w3: experts-only checkpoint from {calibrated.directory}")
             return calibrated.identity
-        if self.precision != "fp8":
-            raise ValueError("calibrated 3-bit trunk copies go over the FP8 trunk (HIBANA_FLASHNEXT_TRUNK=fp8)")
+        if self.precision not in ("fp8", "nvfp4"):
+            raise ValueError("calibrated 3-bit trunk copies go over the FP8 or NVFP4 trunk")
+        from hibana.kernels.w3 import W3Weight
         linears = dict(self.linears())
-        missing = sorted(set(names) - set(linears))
+        fused_pairs = {}
+        for layer in self.layers:
+            m = layer.mixer
+            if getattr(m, "in_qkvz", None) is not None:
+                qn, zn = f"layers.{layer.index}.mixer.in_qkv", f"layers.{layer.index}.mixer.in_z"
+                if qn in names and zn in names and qn not in linears and zn not in linears:
+                    fused_pairs[qn] = (m, zn)
+        handled_fused = set(fused_pairs) | {zn for _, zn in fused_pairs.values()}
+        direct_names = [n for n in names if n not in handled_fused]
+        missing = sorted(set(direct_names) - set(linears))
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
         # a part the 3-bit format cannot hold (the shared down's 320 columns)
-        skipped = [name for name in names if linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128]
-        loads = [(name, linears[name], linears[name].shard) for name in names if name not in skipped]
-        for (_, lin, _), w3 in zip(loads, calibrated.load_many(loads)):
-            lin.w3 = w3
+        skipped = [name for name in direct_names if linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128]
+        loads = [(name, linears[name], linears[name].shard) for name in direct_names if name not in skipped]
+        for (name, lin, shard) in loads:
+            lin.w3 = calibrated._load(name, lin.out_features, lin.in_features, self.device, shard)
+        fused_qkvz = 0
+        for qn, (m, zn) in fused_pairs.items():
+            wq = calibrated.matrix(qn, m.conv_dim, m.in_qkvz.in_features, self.device)
+            wz = calibrated.matrix(zn, m.value_dim, m.in_qkvz.in_features, self.device)
+            if wq.lut == wz.lut:
+                m.in_qkvz.w3 = W3Weight(
+                    torch.cat([wq.planes, wz.planes], dim=0).contiguous(),
+                    torch.cat([wq.scales, wz.scales], dim=0).contiguous(),
+                    torch.cat([wq.row_scale, wz.row_scale], dim=0).contiguous(),
+                    wq.out_features + wz.out_features,
+                    wq.in_features,
+                    wq.codebook,
+                    wq.lut,
+                )
+                fused_qkvz += 1
         if log:
-            log(f"  w3: {len(names) - len(skipped)} calibrated trunk matrices from {calibrated.directory}"
-                + (f"; {len(skipped)} tensor-parallel parts stay FP8 (input width not a multiple of 128)" if skipped else ""))
+            log(f"  w3: {len(direct_names) - len(skipped)} calibrated trunk matrices + {fused_qkvz} fused in_qkvz from {calibrated.directory}"
+                + (f"; {len(skipped)} tensor-parallel parts stay {self.precision.upper()} (input width not a multiple of 128)" if skipped else ""))
         return calibrated.identity
 
     def forward_extras(self):

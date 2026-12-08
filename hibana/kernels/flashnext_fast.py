@@ -41,3 +41,14 @@ def inject_combine_norm_cuda(hyper: torch.Tensor, block: torch.Tensor, inj, hc: 
                                                        int(hc), int(hidden), float(eps)))
     return tuple(module().inject_combine_norm_cuda(hyper.contiguous(), block.contiguous(), inj.contiguous(),
                                                    None, None, weight.contiguous(), int(hc), int(hidden), float(eps)))
+
+
+def moe_combine_pairs_2048(y: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, shared: torch.Tensor,
+                           x: torch.Tensor, gate_w: torch.Tensor, e_lo: int, e_n: int) -> torch.Tensor:
+    return module().moe_combine_pairs_2048(y.contiguous(), ids.contiguous(), weights.contiguous(),
+                                           shared.contiguous(), x.contiguous(), gate_w.contiguous(),
+                                           int(e_lo), int(e_n))
+
+
+def silu_mul_cuda(gu: torch.Tensor) -> torch.Tensor:
+    return module().silu_mul_cuda(gu.contiguous())

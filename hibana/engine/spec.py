@@ -56,16 +56,25 @@ def _ngram_match(history: list[int], n: int, max_len: int) -> list[int] | None:
     return history[best_start:best_start + min(avail, max_len)]
 
 
-def _recent_repeat(ids: list[int], n: int = 4, window: int = 128) -> bool:
-    """True when the request's last n emitted tokens already appeared in its recent output window."""
-    if len(ids) < n + 4:
+def _recent_repeat(ids: list[int], n: int = 4, window: int = 256) -> bool:
+    """True when the request's recent suffix repeats a 4-gram within 256 tokens or a 5-gram within 1024 tokens."""
+    L = len(ids)
+    if L < n + 4:
         return False
-    tail = ids[-n:]
-    lo = max(0, len(ids) - window)
+    tail = ids[L - n:]
+    lo = max(0, L - window)
     last = tail[-1]
-    for pos in range(len(ids) - n - 1, lo + n - 2, -1):
+    for pos in range(L - n - 1, lo + n - 2, -1):
         if ids[pos] == last and ids[pos - n + 1:pos + 1] == tail:
             return True
+    n2 = 5
+    if L >= n2 + 4:
+        tail2 = ids[L - n2:]
+        lo2 = max(0, L - 1024)
+        last2 = tail2[-1]
+        for pos in range(L - n2 - 1, lo2 + n2 - 2, -1):
+            if ids[pos] == last2 and ids[pos - n2 + 1:pos + 1] == tail2:
+                return True
     return False
 
 

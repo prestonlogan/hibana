@@ -410,9 +410,9 @@ __global__ void __launch_bounds__(128) hyper_reduce_silu_kernel(
 }
 
 // Kernel 2: load pre-reduced sd [M, K_RANK] BF16 (5 KB, L2 hit), then [M, K_RANK] x up [4H, K_RANK]^T NVFP4 per stream,
-// sigmoid gate by normed and average over the 4 streams. Grid = H / 32, 8 warps = 2 col tiles x 4 streams, PDL.
+// sigmoid gate by normed and average over the 4 streams. Grid = H / 16 (128 blocks -> no 48+16 tail wave), 4 warps = 4 streams, PDL.
 template <int K_RANK, int NT>
-__global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
+__global__ void __launch_bounds__(128) hyper_up_gate_mean_nvfp4_tc_kernel(
     __nv_bfloat16* __restrict__ out,
     const __nv_bfloat16* __restrict__ sd_in,
     const uint4* __restrict__ w_pack,
@@ -422,10 +422,8 @@ __global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
     int M, int H) {
   __shared__ __align__(16) __nv_bfloat16 sd[16 * K_RANK];
 
-  const int warp = threadIdx.x >> 5;
-  const int half = warp >> 2;
-  const int s = warp & 3;
-  const int c0 = blockIdx.x * 32 + half * 16;
+  const int s = threadIdx.x >> 5;
+  const int c0 = blockIdx.x * 16;
   const int lane = threadIdx.x & 31;
   const int g = lane >> 2;
   const int t = lane & 3;
@@ -444,7 +442,7 @@ __global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
   const int n_vec = (M * K_RANK) >> 3;  // 8 bf16 = 1 uint4 (K_RANK is 256 or 320, multiple of 8)
   const uint4* sd_src = reinterpret_cast<const uint4*>(sd_in);
   uint4* sd_dst = reinterpret_cast<uint4*>(sd);
-  for (int i = tid; i < n_vec; i += 256) sd_dst[i] = sd_src[i];
+  for (int i = tid; i < n_vec; i += 128) sd_dst[i] = sd_src[i];
   __syncthreads();
 
   const uint16_t* x_row[NT];
@@ -501,7 +499,7 @@ __global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
   }
 
   const float su = *inv_gs_up;
-  __shared__ float smem[2][4][16][16];
+  __shared__ float smem[4][16][16];
   const size_t ncol = static_cast<size_t>(4) * H;
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
@@ -509,25 +507,22 @@ __global__ void __launch_bounds__(256) hyper_up_gate_mean_nvfp4_tc_kernel(
     const int m1 = m0 + 1;
     if (m0 < M) {
       const size_t base = static_cast<size_t>(m0) * ncol + static_cast<size_t>(s) * H + c0;
-      smem[half][s][m0][g] = (1.0f / (1.0f + __expf(-(acc[nt][0] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g));
-      smem[half][s][m0][g + 8] = (1.0f / (1.0f + __expf(-(acc[nt][2] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g + 8));
+      smem[s][m0][g] = (1.0f / (1.0f + __expf(-(acc[nt][0] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g));
+      smem[s][m0][g + 8] = (1.0f / (1.0f + __expf(-(acc[nt][2] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g + 8));
     }
     if (m1 < M) {
       const size_t base = static_cast<size_t>(m1) * ncol + static_cast<size_t>(s) * H + c0;
-      smem[half][s][m1][g] = (1.0f / (1.0f + __expf(-(acc[nt][1] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g));
-      smem[half][s][m1][g + 8] = (1.0f / (1.0f + __expf(-(acc[nt][3] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g + 8));
+      smem[s][m1][g] = (1.0f / (1.0f + __expf(-(acc[nt][1] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g));
+      smem[s][m1][g + 8] = (1.0f / (1.0f + __expf(-(acc[nt][3] * su)))) * __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(normed + base + g + 8));
     }
   }
   __syncthreads();
 
-  const int bcol = blockIdx.x * 32;
-  for (int idx = tid; idx < M * 32; idx += 256) {
-    const int r = idx >> 5;
-    const int col = idx & 31;
-    const int hf = col >> 4;
-    const int c = col & 15;
-    const float avg = 0.25f * (smem[hf][0][r][c] + smem[hf][1][r][c] + smem[hf][2][r][c] + smem[hf][3][r][c]);
-    out[static_cast<size_t>(r) * H + bcol + col] = __float2bfloat16(avg);
+  for (int idx = tid; idx < M * 16; idx += 128) {
+    const int r = idx >> 4;
+    const int c = idx & 15;
+    const float avg = 0.25f * (smem[0][r][c] + smem[1][r][c] + smem[2][r][c] + smem[3][r][c]);
+    out[static_cast<size_t>(r) * H + c0 + c] = __float2bfloat16(avg);
   }
 }
 
@@ -594,8 +589,8 @@ torch::Tensor hyper_mix_nvfp4_tc(
   }
 
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(H / 32);
-  cfg.blockDim = dim3(256);
+  cfg.gridDim = dim3(H / 16);
+  cfg.blockDim = dim3(128);
   cfg.stream = stream;
   cfg.attrs = attr;
   cfg.numAttrs = 1;

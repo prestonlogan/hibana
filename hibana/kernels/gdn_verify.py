@@ -27,8 +27,8 @@ def module():
 
 
 def supports(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None) -> bool:
-    """Heads of 128 keys and values over an FP32 state pool (the kernel's shapes)."""
-    return (state is not None and state.dtype == torch.float32 and k.shape[-1] == 128 and v.shape[-1] == 128
+    """Heads of 128 keys and values over an FP32 or FP16 state pool (the kernel's shapes)."""
+    return (state is not None and state.dtype in (torch.float32, torch.float16) and k.shape[-1] == 128 and v.shape[-1] == 128
             and k.is_cuda)
 
 

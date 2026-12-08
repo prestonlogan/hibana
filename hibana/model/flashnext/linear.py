@@ -156,11 +156,11 @@ class TrunkLinear:
                 flat = torch.nn.functional.silu(flat)
             elif act == fk.ACT_SILU_MUL:
                 flat = fk.silu_mul(flat)
-            if self.scale is None:
-                out = flat @ self.weight.T
-            else:
+            if self._uses_w3(rows):
                 from hibana.kernels import w3
                 out = w3.w3_linear(flat.contiguous(), self.w3)
+            else:
+                out = flat @ self.weight.T
             return out.reshape(*x.shape[:-1], self.out_features)
         flat = flat.contiguous()
         if rows <= GEMV_MAX_ROWS and k % 512 == 0 and k <= 8192:  # the CUDA GEMV kernel's shape rule

@@ -598,6 +598,11 @@ def moe_combine_pairs(y: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
     e_lo .. e_lo + e_n - 1 add nothing."""
     m, topk = ids.shape
     h = y.shape[1]
+    if (y.is_cuda and h == 2048 and 1 <= m <= 32 and topk <= 8
+            and y.dtype in (torch.float32, torch.bfloat16) and shared.dtype == torch.bfloat16
+            and x.dtype == torch.bfloat16 and gate_w.dtype in (torch.float32, torch.bfloat16)):
+        from hibana.kernels import flashnext_fast
+        return flashnext_fast.moe_combine_pairs_2048(y, ids, weights, shared, x, gate_w, e_lo, e_n)
     out = torch.empty((m, h), dtype=torch.bfloat16, device=y.device)
     blk = 1024
     # From 512 rows one program takes a whole row: the gate's dot is read and reduced once instead of once per 1024
@@ -671,6 +676,9 @@ def _silu_mul_kernel(GU, Y, stride_gu, stride_y, I: tl.constexpr, BLOCK: tl.cons
 def silu_mul(gu: torch.Tensor) -> torch.Tensor:
     t, n = gu.shape
     i = n // 2
+    if gu.is_cuda and gu.dtype == torch.bfloat16 and 1 <= t <= 32 and i % 8 == 0:
+        from hibana.kernels import flashnext_fast
+        return flashnext_fast.silu_mul_cuda(gu)
     y = torch.empty((t, i), dtype=torch.bfloat16, device=gu.device)
     blk = 1024
     _silu_mul_kernel[(t, triton.cdiv(i, blk))](gu, y, gu.stride(0), y.stride(0), i, BLOCK=blk)

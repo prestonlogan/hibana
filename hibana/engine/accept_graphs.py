@@ -60,12 +60,20 @@ class AcceptGraphs:
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._decide: dict[int, torch.cuda.CUDAGraph] = {}  # sampled batches: the decision, then the commit graph
         self._commit: dict[int, torch.cuda.CUDAGraph] = {}
+        self._sampled: dict[int, torch.cuda.CUDAGraph] = {}  # fused decide+commit when top_k <= 32 (single sync!)
         # The writes for the counts either decision graph decided, replayed right behind it: the host reads the counts
         # and prepares the next round while they run (`round`).
         self._writes: dict[int, torch.cuda.CUDAGraph] = {}
-        self.sampled = spec.device.type == "cuda" and spec.proposer.requirements.name == "mtp"  # MTP drafts
-        # HIBANA_MTP_SAMPLE: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
-        self.q_width = spec.proposer.sample_width if self.sampled and getattr(spec.proposer, "sample", False) else 0
+        self.sampled = spec.device.type == "cuda" and (
+            spec.proposer.requirements.name == "mtp"
+            or getattr(spec.proposer, "sample_width", 0) > 0
+        )
+        # HIBANA_MTP_SAMPLE or DFlash2: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
+        self.q_width = (
+            spec.proposer.sample_width
+            if self.sampled and (spec.proposer.requirements.name != "mtp" or getattr(spec.proposer, "sample", False))
+            else 0
+        )
 
     @staticmethod
     def supported(spec) -> bool:
@@ -183,6 +191,7 @@ class AcceptGraphs:
                 st["params"][:, :3] = 1.0  # a valid law for every row while capturing (temperature, top_k, top_p)
                 self._decide[b] = graph_set.capture(self._pool, lambda: self._decide_body(b, st))
                 self._commit[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st, sampled=True))
+                self._sampled[b] = graph_set.capture(self._pool, lambda: (self._decide_body(b, st), self._counts_body(b, st, sampled=True)))
             self._writes[b] = graph_set.capture(self._pool, lambda: self._writes_body(b, st))
         if log:
             log(f"  captured device accept graphs: {len(self._graphs)}" + (f" (+{len(self._decide)} sampled)" if self.sampled else ""))
@@ -198,8 +207,11 @@ class AcceptGraphs:
         st = self._st[size]
         k, s = self.k, self.s
         sampled = batch.sampled
+        fused_sampled = sampled and all(0 < r.params.top_k <= 32 for r in reqs)
         if sampled:
             from hibana.engine import sampling_rng
+            from hibana.engine.spec import _recent_repeat
+            is_ngram = getattr(spec, "_last_was_ngram", False)
             hp, hr = st["host_params"], st["host_rng"]
             hp.zero_()
             hp[:, :3] = 1.0  # padded rows: a valid law, never read
@@ -207,7 +219,7 @@ class AcceptGraphs:
             for i, (r, o) in enumerate(zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))):
                 p = r.params
                 hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k), p.top_p
-                if p.relaxed:
+                if p.relaxed and not is_ngram and not _recent_repeat(r.output_ids):
                     hp[i, 3] = 1.0
                     hp[i, 4], hp[i, 5], hp[i, 6], hp[i, 7] = gate_slots(p)
                 hr[i, 0], hr[i, 1] = r.rng_seed, o
@@ -222,12 +234,13 @@ class AcceptGraphs:
                 if size > b:
                     st["q"][b:].zero_()
                     st["support"][b:].zero_()
-            self._decide[size].replay()
-            st["host_fit"].copy_(st["fit"], non_blocking=True)
-            st["fit_event"].record()
-            st["fit_event"].synchronize()
-            if not bool(st["host_fit"][:b].all()):
-                return False  # a law wider than the candidates: the host path, nothing written
+            if not fused_sampled:
+                self._decide[size].replay()
+                st["host_fit"].copy_(st["fit"], non_blocking=True)
+                st["fit_event"].record()
+                st["fit_event"].synchronize()
+                if not bool(st["host_fit"][:b].all()):
+                    return False  # a law wider than the candidates: the host path, nothing written
         observe = getattr(spec.depth_policy, "observe", None)  # adaptive depth learns each request's rate
         # Authorization and validation before any in-place write, as the host path does.
         ex.state.authorize_reconstruction(reqs, spec.replay, spec.conv_windows_all, verified_steps=s)
@@ -256,8 +269,10 @@ class AcceptGraphs:
             if size > b:
                 st["y"][b:].zero_()
         try:
-            (self._commit if sampled else self._graphs)[size].replay()
+            (self._sampled if fused_sampled else (self._commit if sampled else self._graphs))[size].replay()
             st["host_packet"].copy_(st["packet"], non_blocking=True)
+            if fused_sampled:
+                st["host_fit"].copy_(st["fit"], non_blocking=True)
             st["event"].record()
             # The writes queue behind the decision; the host waits for the decision only and publishes, and the next
             # round's drafts queue behind the writes on the same stream, so the GPU does not wait for the host here.
@@ -265,6 +280,8 @@ class AcceptGraphs:
             t2 = time.perf_counter()
             spec.waiting()
             st["event"].synchronize()
+            if fused_sampled and not bool(st["host_fit"][:b].all()):
+                raise RuntimeError("fused sampled device accept encountered >128-way top-k tie")
             packet = st["host_packet"][:b].tolist()
             counts = [row[k + s + 1] for row in packet]
             if any(not 1 <= c <= s for c in counts):

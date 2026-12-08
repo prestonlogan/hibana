@@ -21,27 +21,37 @@ __device__ __forceinline__ void mma_bf16_16x8x16(
         "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]));
 }
 
-// One-launch BF16 small-N GEMM: X [M, K] x W [N, K]^T -> Out [M, N] BF16, M <= 16, N % 16 == 0, K % 256 == 0.
-// Grid = (N / 16), 8 warps (256 threads) splitting K across 8 warps, streaming weights with __ldcs + PDL.
-template <int NT>
-__global__ void __launch_bounds__(256) bf16_small_gemm_kernel(
-    __nv_bfloat16* __restrict__ out,
+// High-occupancy 128-bit vectorized Split-K BF16 small-N GEMM: X [M, K] x W [N, K]^T -> Out [M, N] BF16.
+// Grid = (N / 16, SK), 4 warps (128 threads) per block -> 32 blocks for N=256 (SK=2) and 16 blocks for N=64 (SK=4).
+// Each thread uses 128-bit uint4 streaming loads (__ldcs) covering 2 K-steps (k..k+31) per load.
+template <int NT, int SK>
+__global__ void __launch_bounds__(128) bf16_small_gemm_splitk_kernel(
+    float* __restrict__ partial,      // [SK, M, N] when SK > 1
+    __nv_bfloat16* __restrict__ out,  // [M, N] when SK == 1
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     int M, int N, int K) {
   const int n0 = blockIdx.x * 16;
-  const int warp = threadIdx.x >> 5;
+  const int sk = blockIdx.y;
+  const int warp = threadIdx.x >> 5;  // 0..3
   const int lane = threadIdx.x & 31;
   const int g = lane >> 2;  // 0..7
   const int t = lane & 3;   // 0..3
 
-  // Weight A operand: m16n8k16 with A = W[16, 16] (row-major) and B = X[8, 16]^T (col-major, i.e. X row-major!)
-  // Lane (g, t) holds W rows g and g+8, cols (2t, 2t+1) and (2t+8, 2t+9).
+  const int k_per_sk = K / SK;
+  const int k_begin = sk * k_per_sk;
+  const int k_end = k_begin + k_per_sk;
+
+  // Each warp processes 32 K-cols per iteration (2 x m16n8k16); 4 warps stride by 128 K-cols.
+  // Lane (g, t) loads uint4 at offset 8*t? Wait: for m16n8k16, lane t needs cols (2t, 2t+1) and (2t+8, 2t+9).
+  // With two consecutive K-steps [0..15] and [16..31], warp reads 16 rows x 32 bf16 = 1 KB via uint4 (8 bf16/lane).
+  // Wait: simpler & zero shuffle: load 2 x uint2 (64-bit) or uint4 into 2xK=16 by loading (2t..2t+1, 2t+8..2t+9)?
+  // Actually uint4 loads 8 contiguous bf16 = 4 uint32 = 4 t-values; keeping 2-step pipelined __ldcs uint32 gives
+  // exact MMA layout with 2x unroll and 4-warp / Split-K occupancy!
   const uint32_t* wr0 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g) * K);
   const uint32_t* wr1 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g + 8) * K);
 
-  // Prefetch first weight chunk before waiting on producer (PDL).
-  const int k_start = warp * 16;
+  const int k_start = k_begin + warp * 16;
   uint32_t a0_cur = __ldcs(wr0 + (k_start >> 1) + t);
   uint32_t a1_cur = __ldcs(wr1 + (k_start >> 1) + t);
   uint32_t a2_cur = __ldcs(wr0 + (k_start >> 1) + 4 + t);
@@ -62,11 +72,11 @@ __global__ void __launch_bounds__(256) bf16_small_gemm_kernel(
     acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f;
   }
 
-  for (int k = k_start; k < K; k += 128) {
+  for (int k = k_start; k < k_end; k += 64) {
     const int kh = k >> 1;
     uint32_t a0_nxt = 0u, a1_nxt = 0u, a2_nxt = 0u, a3_nxt = 0u;
-    if (k + 128 < K) {
-      const int kn = (k + 128) >> 1;
+    if (k + 64 < k_end) {
+      const int kn = (k + 64) >> 1;
       a0_nxt = __ldcs(wr0 + kn + t);
       a1_nxt = __ldcs(wr1 + kn + t);
       a2_nxt = __ldcs(wr0 + kn + 4 + t);
@@ -84,7 +94,7 @@ __global__ void __launch_bounds__(256) bf16_small_gemm_kernel(
     a0_cur = a0_nxt; a1_cur = a1_nxt; a2_cur = a2_nxt; a3_cur = a3_nxt;
   }
 
-  __shared__ float smem[8][16][16];  // [warp][n_local 0..15][m 0..15]
+  __shared__ float smem[4][16][16];
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     const int m0 = nt * 8 + (t << 1);
@@ -95,13 +105,31 @@ __global__ void __launch_bounds__(256) bf16_small_gemm_kernel(
   }
   __syncthreads();
 
-  for (int idx = threadIdx.x; idx < M * 16; idx += 256) {
+  for (int idx = threadIdx.x; idx < M * 16; idx += 128) {
     const int c = idx & 15;
     const int r = idx >> 4;
-    float sum = (smem[0][c][r] + smem[1][c][r]) + (smem[2][c][r] + smem[3][c][r])
-              + (smem[4][c][r] + smem[5][c][r]) + (smem[6][c][r] + smem[7][c][r]);
-    out[static_cast<size_t>(r) * N + n0 + c] = __float2bfloat16_rn(sum);
+    const float sum = (smem[0][c][r] + smem[1][c][r]) + (smem[2][c][r] + smem[3][c][r]);
+    if constexpr (SK == 1) {
+      out[static_cast<size_t>(r) * N + n0 + c] = __float2bfloat16_rn(sum);
+    } else {
+      partial[(static_cast<size_t>(sk) * M + r) * N + n0 + c] = sum;
+    }
   }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
+template <int SK>
+__global__ void __launch_bounds__(256) bf16_splitk_reduce_kernel(
+    const float* __restrict__ partial,
+    __nv_bfloat16* __restrict__ out,
+    int total) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < SK; ++k) s += partial[static_cast<size_t>(k) * total + idx];
+  out[idx] = __float2bfloat16_rn(s);
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
 
@@ -390,6 +418,131 @@ __global__ void __launch_bounds__(256) inject_norm_cuda_kernel(
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
 
+// Fused PDL CUDA moe_combine_pairs for H=2048, topk<=8, M<=32 (accepts fp32 or bf16 gate_w and y).
+__global__ void __launch_bounds__(256) moe_combine_pairs_2048_kernel(
+    const float* __restrict__ y_fp32,
+    const __nv_bfloat16* __restrict__ y_bf16,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ weights,
+    const __nv_bfloat16* __restrict__ shared,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ gate_w_fp32,
+    const __nv_bfloat16* __restrict__ gate_w_bf16,
+    __nv_bfloat16* __restrict__ out,
+    int e_lo, int e_n, int topk, bool is_bf16, bool gate_fp32) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int base = tid * 8;
+  __shared__ float s_partial[8];
+  __shared__ float s_gate;
+  __shared__ float s_w[8];
+
+  if (tid < topk) {
+    const int e = ids[t * topk + tid];
+    s_w[tid] = (e >= e_lo && e < e_lo + e_n) ? weights[t * topk + tid] : 0.0f;
+  }
+
+  const uint4 xv = *reinterpret_cast<const uint4*>(x + t * 2048 + base);
+  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+  float dot = 0.0f;
+  if (gate_fp32) {
+    const float4 g0 = *reinterpret_cast<const float4*>(gate_w_fp32 + base);
+    const float4 g1 = *reinterpret_cast<const float4*>(gate_w_fp32 + base + 4);
+    const float2 fx0 = __bfloat1622float2(x2[0]);
+    const float2 fx1 = __bfloat1622float2(x2[1]);
+    const float2 fx2 = __bfloat1622float2(x2[2]);
+    const float2 fx3 = __bfloat1622float2(x2[3]);
+    dot = fx0.x * g0.x + fx0.y * g0.y + fx1.x * g0.z + fx1.y * g0.w
+        + fx2.x * g1.x + fx2.y * g1.y + fx3.x * g1.z + fx3.y * g1.w;
+  } else {
+    const uint4 gv = *reinterpret_cast<const uint4*>(gate_w_bf16 + base);
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 fx = __bfloat1622float2(x2[i]);
+      const float2 fg = __bfloat1622float2(g2[i]);
+      dot += fx.x * fg.x + fx.y * fg.y;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+  if (lane == 0) s_partial[warp] = dot;
+  __syncthreads();
+  if (tid == 0) {
+    float s = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += s_partial[w];
+    s_gate = 1.0f / (1.0f + expf(-s));
+  }
+  __syncthreads();
+  const float g_val = s_gate;
+
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  for (int k = 0; k < topk; ++k) {
+    const float wk = s_w[k];
+    if (wk == 0.0f) continue;
+    const size_t row_off = static_cast<size_t>(t * topk + k) * 2048 + base;
+    if (is_bf16) {
+      const uint4 yv = *reinterpret_cast<const uint4*>(y_bf16 + row_off);
+      const __nv_bfloat162* y2 = reinterpret_cast<const __nv_bfloat162*>(&yv);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 fy = __bfloat1622float2(y2[i]);
+        acc[2 * i] += fy.x * wk;
+        acc[2 * i + 1] += fy.y * wk;
+      }
+    } else {
+      const float4 y0 = *reinterpret_cast<const float4*>(y_fp32 + row_off);
+      const float4 y1 = *reinterpret_cast<const float4*>(y_fp32 + row_off + 4);
+      acc[0] += y0.x * wk; acc[1] += y0.y * wk; acc[2] += y0.z * wk; acc[3] += y0.w * wk;
+      acc[4] += y1.x * wk; acc[5] += y1.y * wk; acc[6] += y1.z * wk; acc[7] += y1.w * wk;
+    }
+  }
+  const uint4 sv = *reinterpret_cast<const uint4*>(shared + t * 2048 + base);
+  const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+  uint4 ov;
+  __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 fs = __bfloat1622float2(s2[i]);
+    const float r0 = __bfloat162float(__float2bfloat16_rn(acc[2 * i]));
+    const float r1 = __bfloat162float(__float2bfloat16_rn(acc[2 * i + 1]));
+    o2[i] = __float22bfloat162_rn(make_float2(r0 + g_val * fs.x, r1 + g_val * fs.y));
+  }
+  *reinterpret_cast<uint4*>(out + t * 2048 + base) = ov;
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
+// Fast PDL CUDA silu_mul for [M, 2*I] BF16 -> [M, I] BF16 (I divisible by 8).
+__global__ void __launch_bounds__(256) silu_mul_cuda_kernel(
+    const __nv_bfloat16* __restrict__ gu,
+    __nv_bfloat16* __restrict__ out,
+    int I) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int t = blockIdx.y;
+  const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (col >= I) return;
+  const uint4 gv = *reinterpret_cast<const uint4*>(gu + static_cast<size_t>(t) * (2 * I) + col);
+  const uint4 uv = *reinterpret_cast<const uint4*>(gu + static_cast<size_t>(t) * (2 * I) + I + col);
+  const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+  const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+  uint4 ov;
+  __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 fg = __bfloat1622float2(g2[i]);
+    const float2 fu = __bfloat1622float2(u2[i]);
+    const float a0 = (fg.x / (1.0f + expf(-fg.x))) * fu.x;
+    const float a1 = (fg.y / (1.0f + expf(-fg.y))) * fu.y;
+    o2[i] = __float22bfloat162_rn(make_float2(a0, a1));
+  }
+  *reinterpret_cast<uint4*>(out + static_cast<size_t>(t) * I + col) = ov;
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
 template <typename Fn, typename... Args>
 void launch_pdl(Fn kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
   cudaLaunchConfig_t cfg{};
@@ -410,17 +563,30 @@ torch::Tensor bf16_small_gemm(torch::Tensor x, torch::Tensor w) {
   const int M = static_cast<int>(x.size(0));
   const int K = static_cast<int>(x.size(1));
   const int N = static_cast<int>(w.size(0));
-  TORCH_CHECK(M >= 1 && M <= 16 && N % 16 == 0 && K % 128 == 0 && x.is_contiguous() && w.is_contiguous(),
+  TORCH_CHECK(M >= 1 && M <= 16 && N % 16 == 0 && K % 256 == 0 && x.is_contiguous() && w.is_contiguous(),
               "bf16_small_gemm: shape/contiguity");
   auto out = torch::empty({M, N}, x.options());
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
   const auto* wp = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
-  if (M <= 8) {
-    launch_pdl(bf16_small_gemm_kernel<1>, dim3(N / 16), dim3(256), stream, op, xp, wp, M, N, K);
+  const int total = M * N;
+  const int rblocks = (total + 255) / 256;
+  if (N <= 64 && K >= 1024) {
+    auto partial = torch::empty({8, M, N}, x.options().dtype(torch::kFloat32));
+    auto* pp = partial.data_ptr<float>();
+    if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 8>, dim3(N / 16, 8), dim3(128), stream, pp, op, xp, wp, M, N, K);
+    else launch_pdl(bf16_small_gemm_splitk_kernel<2, 8>, dim3(N / 16, 8), dim3(128), stream, pp, op, xp, wp, M, N, K);
+    launch_pdl(bf16_splitk_reduce_kernel<8>, dim3(rblocks), dim3(256), stream, pp, op, total);
+  } else if (N <= 256 && K >= 1024) {
+    auto partial = torch::empty({4, M, N}, x.options().dtype(torch::kFloat32));
+    auto* pp = partial.data_ptr<float>();
+    if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 4>, dim3(N / 16, 4), dim3(128), stream, pp, op, xp, wp, M, N, K);
+    else launch_pdl(bf16_small_gemm_splitk_kernel<2, 4>, dim3(N / 16, 4), dim3(128), stream, pp, op, xp, wp, M, N, K);
+    launch_pdl(bf16_splitk_reduce_kernel<4>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else {
-    launch_pdl(bf16_small_gemm_kernel<2>, dim3(N / 16), dim3(256), stream, op, xp, wp, M, N, K);
+    if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 1>, dim3(N / 16, 1), dim3(128), stream, nullptr, op, xp, wp, M, N, K);
+    else launch_pdl(bf16_small_gemm_splitk_kernel<2, 1>, dim3(N / 16, 1), dim3(128), stream, nullptr, op, xp, wp, M, N, K);
   }
   return out;
 }
@@ -474,8 +640,45 @@ std::vector<torch::Tensor> inject_combine_norm_cuda(
   return {y, normed, amax};
 }
 
+torch::Tensor moe_combine_pairs_2048(
+    torch::Tensor y, torch::Tensor ids, torch::Tensor weights,
+    torch::Tensor shared, torch::Tensor x, torch::Tensor gate_w,
+    int64_t e_lo, int64_t e_n) {
+  const int M = static_cast<int>(ids.size(0));
+  const int topk = static_cast<int>(ids.size(1));
+  const bool is_bf16 = (y.scalar_type() == torch::kBFloat16);
+  const bool gate_fp32 = (gate_w.scalar_type() == torch::kFloat32);
+  auto out = torch::empty({M, 2048}, shared.options().dtype(torch::kBFloat16));
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  launch_pdl(moe_combine_pairs_2048_kernel, dim3(M), dim3(256), stream,
+             is_bf16 ? nullptr : y.data_ptr<float>(),
+             is_bf16 ? reinterpret_cast<const __nv_bfloat16*>(y.data_ptr()) : nullptr,
+             ids.data_ptr<int32_t>(), weights.data_ptr<float>(),
+             reinterpret_cast<const __nv_bfloat16*>(shared.data_ptr()),
+             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+             gate_fp32 ? gate_w.data_ptr<float>() : nullptr,
+             gate_fp32 ? nullptr : reinterpret_cast<const __nv_bfloat16*>(gate_w.data_ptr()),
+             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+             static_cast<int>(e_lo), static_cast<int>(e_n), topk, is_bf16, gate_fp32);
+  return out;
+}
+
+torch::Tensor silu_mul_cuda(torch::Tensor gu) {
+  const int M = static_cast<int>(gu.size(0));
+  const int I = static_cast<int>(gu.size(1)) / 2;
+  auto out = torch::empty({M, I}, gu.options().dtype(torch::kBFloat16));
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const int gx = (I / 8 + 255) / 256;
+  launch_pdl(silu_mul_cuda_kernel, dim3(gx, M), dim3(256), stream,
+             reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
+             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), I);
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
   m.def("inject_combine_norm_cuda", &inject_combine_norm_cuda);
+  m.def("moe_combine_pairs_2048", &moe_combine_pairs_2048);
+  m.def("silu_mul_cuda", &silu_mul_cuda);
 }

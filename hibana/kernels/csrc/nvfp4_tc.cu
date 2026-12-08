@@ -54,7 +54,16 @@ __device__ __forceinline__ void mma_m16n8k16(
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <int NT, bool SPLIT2>
+__device__ __forceinline__ uint32_t silu_mul_bf16x2(uint32_t g_bits, uint32_t u_bits) {
+  const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g_bits));
+  const float2 u = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u_bits));
+  const float y0 = (g.x / (1.0f + __expf(-g.x))) * u.x;
+  const float y1 = (g.y / (1.0f + __expf(-g.y))) * u.y;
+  const __nv_bfloat162 r = __floats2bfloat162_rn(y0, y1);
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+template <int NT, bool SPLIT2, bool SILU_MUL = false>
 __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
     const uint16_t* __restrict__ x,
     const uint4* __restrict__ w_pack,
@@ -86,7 +95,7 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     const int m = nt * 8 + g;
-    x_row[nt] = (m < M) ? (x + static_cast<size_t>(m) * K) : nullptr;
+    x_row[nt] = (m < M) ? (x + static_cast<size_t>(m) * (SILU_MUL ? (2 * K) : K)) : nullptr;
   }
 
   float acc0[NT][4], acc1[NT][4];
@@ -130,8 +139,15 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) {
         if (x_row[nt] != nullptr) {
-          b0[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
-          b1[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+          if constexpr (SILU_MUL) {
+            b0[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off),
+                                     *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off));
+            b1[nt] = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8),
+                                     *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off + 8));
+          } else {
+            b0[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
+            b1[nt] = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+          }
         } else {
           b0[nt] = 0u;
           b1[nt] = 0u;
@@ -315,7 +331,7 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_1n_kernel(
 
 void launch_nvfp4_tc(
     const uint16_t* xp, const uint4* wp, const uint32_t* sfp, const float* gp,
-    __nv_bfloat16* op, __nv_bfloat16* op2, int M, int N, int n1, int n2, int K, bool split2) {
+    __nv_bfloat16* op, __nv_bfloat16* op2, int M, int N, int n1, int n2, int K, bool split2, bool silu_mul = false) {
   cudaLaunchConfig_t cfg = {};
   cfg.blockDim = dim3(kSplitK * 32);
   cfg.stream = c10::cuda::getCurrentCUDAStream();
@@ -324,7 +340,7 @@ void launch_nvfp4_tc(
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  if (!split2 && N <= 1024) {
+  if (!split2 && !silu_mul && N <= 1024) {
     cfg.gridDim = dim3(N / 16);
     if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<1>, xp, wp, sfp, gp, op, M, N, K));
     else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<2>, xp, wp, sfp, gp, op, M, N, K));
@@ -332,11 +348,14 @@ void launch_nvfp4_tc(
   }
   cfg.gridDim = dim3(N / 32);
   if (split2) {
-    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, true, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, true, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+  } else if (silu_mul) {
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, false, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, false, true>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
   } else {
-    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<1, false, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
+    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_kernel<2, false, false>, xp, wp, sfp, gp, op, op2, M, N, n1, n2, K));
   }
 }
 
@@ -410,7 +429,36 @@ std::tuple<torch::Tensor, torch::Tensor> nvfp4_w4a16_tc_split2(
   return std::make_tuple(out1, out2);
 }
 
+torch::Tensor nvfp4_w4a16_tc_silu_mul(
+    torch::Tensor gu,
+    torch::Tensor w_pack,
+    torch::Tensor sf_pack,
+    torch::Tensor inv_gs_w,
+    int64_t n_out) {
+  TORCH_CHECK(gu.is_cuda() && gu.is_contiguous() && gu.dim() == 2 && gu.scalar_type() == at::kBFloat16,
+              "gu must be contiguous BF16 [M, 2*K]");
+  const int M = static_cast<int>(gu.size(0));
+  const int K = static_cast<int>(gu.size(1)) / 2;
+  const int N = static_cast<int>(n_out);
+  TORCH_CHECK(M >= 1 && M <= kMaxRows, "nvfp4_w4a16_tc_silu_mul supports M in 1..16");
+  TORCH_CHECK(N % 32 == 0 && K % (kSplitK * 64) == 0, "unexpected nvfp4_w4a16_tc_silu_mul shape");
+  TORCH_CHECK(w_pack.is_cuda() && w_pack.is_contiguous() && w_pack.nbytes() == static_cast<size_t>(N) * (K / 2),
+              "w_pack byte size mismatch");
+  TORCH_CHECK(sf_pack.is_cuda() && sf_pack.is_contiguous() && sf_pack.nbytes() == static_cast<size_t>(N) * (K / 16),
+              "sf_pack byte size mismatch");
+  auto out = torch::empty({M, N}, gu.options());
+  launch_nvfp4_tc(
+      reinterpret_cast<const uint16_t*>(gu.data_ptr()),
+      reinterpret_cast<const uint4*>(w_pack.data_ptr()),
+      reinterpret_cast<const uint32_t*>(sf_pack.data_ptr()),
+      inv_gs_w.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+      nullptr, M, N, N, 0, K, false, true);
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nvfp4_w4a16_tc", &nvfp4_w4a16_tc, "SM120/121 BF16-act x packed NVFP4-weight tensor-core GEMM (1..16 rows)");
   m.def("nvfp4_w4a16_tc_split2", &nvfp4_w4a16_tc_split2, "SM120/121 BF16-act x packed NVFP4-weight split-2 GEMM (1..16 rows)");
+  m.def("nvfp4_w4a16_tc_silu_mul", &nvfp4_w4a16_tc_silu_mul, "SM120/121 fused SiLU-mul + packed NVFP4-weight tensor-core GEMM (1..16 rows)");
 }

@@ -38,7 +38,7 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         loaders.append(iq2_moe._module)
     if target.family == "flashnext":
         from hibana.model.flashnext import ple
-        if spec and cfg.ssm_state == "fp32":
+        if spec and cfg.ssm_state in ("fp32", "fp16_sr"):
             loaders.append(gdn_verify.module)
         if cfg.flashnext_trunk in ("fp8", "nvfp4"):  # decode rows (TrunkLinear); a BF16 trunk never calls it
             loaders.append(fp8_gemv_cuda._module)

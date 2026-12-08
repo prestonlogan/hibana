@@ -256,6 +256,7 @@ class ParallelProposer:
         # checkpoint served with --draft
         self.calibration = (1.0, 0.0, 0.0, 0.0)
         self.score_drafts = False  # set by a depth policy that reads `Proposal.acceptance` (engine/depth.RowBudget with packed graphs)
+        self.sample_width = int(model.cfg.get('dflash_config', {}).get('selector_top_k', 0))
 
     def _configure_pages(self, cfg, served):
         self.budget, self.recent, self.nq = cfg.draft_budget or self.window - 1, cfg.draft_recent, cfg.draft_queries
