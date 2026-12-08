@@ -80,6 +80,13 @@ class AcceptGraphs:
         )
         # HIBANA_MTP_SAMPLE or DFlash2: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
         self.point_mass = os.environ.get("HIBANA_NGRAM_DEVICE_ACCEPT") == "1"
+        # HIBANA_COMMIT_FUSED=1: the conv / aux window commit as one copy kernel per tensor (kernels/window_commit.py)
+        self.commit_fused = False
+        if os.environ.get("HIBANA_COMMIT_FUSED") == "1" and spec.device.type == "cuda":
+            from hibana.kernels import window_commit
+            pool = self.ex.state_pool
+            self.commit_fused = (window_commit.supported(spec.conv_windows_all, pool.conv_all, True)
+                                 and all(window_commit.supported(w, pool.aux[n], False) for n, w in spec.aux_windows.items()))
         self.q_width = (
             spec.proposer.sample_width
             if self.sampled and (spec.proposer.requirements.name != "mtp" or getattr(spec.proposer, "sample", False))
@@ -191,12 +198,18 @@ class AcceptGraphs:
         # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
         # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
         # per-tensor activation scale carries the padded rows into the real ones)
-        live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
-        conv = self.spec.conv_windows_all[:, rows, last]
-        pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
-        for name, win in self.spec.aux_windows.items():
-            aux = win[rows, last]
-            pool.aux[name][at] = torch.where(live.view(b, *[1] * (aux.dim() - 1)), aux, pool.aux[name][at])
+        if self.commit_fused:  # HIBANA_COMMIT_FUSED=1: one copy launch per tensor, bitwise the sequence below
+            from hibana.kernels import window_commit
+            window_commit.commit(self.spec.conv_windows_all, pool.conv_all, slots, counts)
+            for name, win in self.spec.aux_windows.items():
+                window_commit.commit(win, pool.aux[name], slots, counts, layered=False)
+        else:
+            live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
+            conv = self.spec.conv_windows_all[:, rows, last]
+            pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
+            for name, win in self.spec.aux_windows.items():
+                aux = win[rows, last]
+                pool.aux[name][at] = torch.where(live.view(b, *[1] * (aux.dim() - 1)), aux, pool.aux[name][at])
         n = b * s  # the verify rows and inputs, for a proposer fed the final-normalized rows (MTP)
         self.spec.proposer.feedback_device(vst["features"], meta[:, 1], meta[:, 2], counts, s,
                                            norm=vst["norm"][:n], tokens=vst["tokens"][:n], pages=vst["pages"][:n])
