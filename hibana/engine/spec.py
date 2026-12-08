@@ -112,6 +112,15 @@ class SpecDecoder:
         if self.on_wait is not None:
             self.on_wait()
 
+    pending_commit = None  # HIBANA_COMMIT_OVERLAP: the side-stream recurrent-state commit's event (accept_graphs.py)
+
+    def join_commit(self) -> None:
+        """Order the current stream after a pending side-stream state commit (no host wait)."""
+        ev = self.pending_commit
+        if ev is not None:
+            torch.cuda.current_stream().wait_event(ev)
+            self.pending_commit = None
+
     @property
     def verify_depth(self) -> int:
         """The depth a fixed policy verifies (benchmarks set it to a captured narrower width)."""
@@ -597,6 +606,7 @@ class SpecDecoder:
                      limits=None if batch.sampled else limits)
 
     def verify(self, batch: Verification) -> None:
+        self.join_commit()  # the verify reads the recurrent state and rewrites the rings the commit reads
         if batch.ragged is not None:
             return self._verify_ragged(batch)
         b_sz, k = batch.proposal.tokens.shape

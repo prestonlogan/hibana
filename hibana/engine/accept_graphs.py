@@ -32,6 +32,7 @@ the round takes the host path.
 
 from __future__ import annotations
 
+import os
 import time
 
 import torch
@@ -64,6 +65,15 @@ class AcceptGraphs:
         # The writes for the counts either decision graph decided, replayed right behind it: the host reads the counts
         # and prepares the next round while they run (`round`).
         self._writes: dict[int, torch.cuda.CUDAGraph] = {}
+        # HIBANA_COMMIT_OVERLAP=1: the recurrent-state commit (spec.replay.run) is its own graph, replayed on a side
+        # stream after the decision, so it runs beside the proposer feedback and the next round's drafts (which do not
+        # read the recurrent state) instead of in front of them. The same kernel on the same inputs: the same bits.
+        # The next reader of the state joins it first (SpecDecoder.join_commit: the next verify, release, prefill).
+        self.overlap = (os.environ.get("HIBANA_COMMIT_OVERLAP") == "1" and spec.device.type == "cuda"
+                        and spec.replay is not None)
+        self._commit_state: dict[int, torch.cuda.CUDAGraph] = {}
+        self._commit_pool = torch.cuda.graph_pool_handle() if self.overlap else None  # replays beside _pool's graphs
+        self._side = torch.cuda.Stream(device=spec.device) if self.overlap else None
         self.sampled = spec.device.type == "cuda" and (
             spec.proposer.requirements.name == "mtp"
             or getattr(spec.proposer, "sample_width", 0) > 0
@@ -159,15 +169,20 @@ class AcceptGraphs:
         st["counts"].copy_(counts)
         st["packet"].copy_(torch.cat([st["y"], z, accepted.unsqueeze(1), counts.unsqueeze(1), flags.to(torch.int64)], dim=1))
 
-    def _writes_body(self, b: int, st: dict) -> None:
-        """The writes for the decided counts: the committed recurrent state, convolution windows and side state,
-        and the proposer's feedback."""
+    def _commit_body(self, b: int, st: dict) -> None:
+        """The committed recurrent state for the decided counts."""
+        self.spec.replay.run(self.ex.state_pool, self.vg._st[b]["slots"][:b], st["counts"].to(torch.int32))
+
+    def _writes_body(self, b: int, st: dict, commit: bool = True) -> None:
+        """The writes for the decided counts: the committed recurrent state (unless it is its own graph),
+        convolution windows and side state, and the proposer's feedback."""
         vst = self.vg._st[b]
         s = self.s
         meta, counts = st["meta"], st["counts"]
         pool = self.ex.state_pool
         slots = vst["slots"][:b]
-        self.spec.replay.run(pool, slots, counts.to(torch.int32))
+        if commit:
+            self.spec.replay.run(pool, slots, counts.to(torch.int32))
         rows = torch.arange(b, device=self.device)
         # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
         # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
@@ -192,7 +207,12 @@ class AcceptGraphs:
                 self._decide[b] = graph_set.capture(self._pool, lambda: self._decide_body(b, st))
                 self._commit[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st, sampled=True))
                 self._sampled[b] = graph_set.capture(self._pool, lambda: (self._decide_body(b, st), self._counts_body(b, st, sampled=True)))
-            self._writes[b] = graph_set.capture(self._pool, lambda: self._writes_body(b, st))
+            if self.overlap:
+                st["commit_event"] = torch.cuda.Event()
+                self._writes[b] = graph_set.capture(self._pool, lambda: self._writes_body(b, st, commit=False))
+                self._commit_state[b] = graph_set.capture(self._commit_pool, lambda: self._commit_body(b, st))
+            else:
+                self._writes[b] = graph_set.capture(self._pool, lambda: self._writes_body(b, st))
         if log:
             log(f"  captured device accept graphs: {len(self._graphs)}" + (f" (+{len(self._decide)} sampled)" if self.sampled else ""))
 
@@ -276,6 +296,13 @@ class AcceptGraphs:
             st["event"].record()
             # The writes queue behind the decision; the host waits for the decision only and publishes, and the next
             # round's drafts queue behind the writes on the same stream, so the GPU does not wait for the host here.
+            if self.overlap:
+                side = self._side
+                side.wait_event(st["event"])  # behind the decision (the counts) and the verify (the rings)
+                with torch.cuda.stream(side):
+                    self._commit_state[size].replay()
+                st["commit_event"].record(side)
+                spec.pending_commit = st["commit_event"]
             self._writes[size].replay()
             t2 = time.perf_counter()
             spec.waiting()

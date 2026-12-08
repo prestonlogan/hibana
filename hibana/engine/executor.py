@@ -478,6 +478,8 @@ class Executor:
         return ssd.tails - before
 
     def retract(self, req: Request) -> None:
+        if self.spec is not None:
+            self.spec.join_commit()  # HIBANA_COMMIT_OVERLAP: a pending side-stream state commit first
         self.state.retract(req)
         if self.spec is not None:
             self.spec.proposer.release(req)
@@ -485,6 +487,8 @@ class Executor:
         req.state = State.QUEUED
 
     def release(self, req: Request) -> None:
+        if self.spec is not None:
+            self.spec.join_commit()  # HIBANA_COMMIT_OVERLAP: a pending side-stream state commit first
         if req.released:
             return
         # the drafter attaches its metadata to the reply end (the request's own slot) before the tree owns it
@@ -581,6 +585,8 @@ class Executor:
             self.state_pool.copy_slot(req.slot, snap.slot)
 
     def prefill(self, req: Request, max_tokens: int | None = None) -> int | None:
+        if self.spec is not None:
+            self.spec.join_commit()  # HIBANA_COMMIT_OVERLAP: a pending side-stream state commit first
         try:
             batch = self._prepare_single_prefill(req, max_tokens)
             out = self.model.forward(batch.ids, batch.context)
