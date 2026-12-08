@@ -1,5 +1,12 @@
 """Draft graphs per (batch bucket, depth) for parallel draft backbones and vocabulary projection: a round at depth d
-drafts a block of d + 1 rows, at the pairs the verify graphs use."""
+drafts a block of d + 1 rows, at the pairs the verify graphs use.
+
+HIBANA_DRAFT_SPLIT=k (0 < k < layers) captures each pair as two graphs, the embedding and the first k layers, then the
+rest: the GPU starts on the short first graph while the host still launches the long second one (a graph launch costs
+the host ~0.6 us per kernel and the first kernel waits for it). Same kernels in the same order, so the drafts are
+identical."""
+import os
+
 import torch
 
 from hibana.engine import graph_set
@@ -40,12 +47,26 @@ class ParallelGraphs:
                 if getattr(p.model, 'uses_context_anchor', False):
                     st['anchor_features'] = torch.zeros((batch, p.model.hidden), dtype=torch.bfloat16, device=device)
                 p._plan(st['wrapper'], [torch.arange(i * s, (i + 1) * s, device=device) for i in range(batch)], batch, s)
-                def forward(st=st):
-                    st['hidden'] = p.model.forward(st['tokens'], st['positions'], st['pages'], p.caches, st['wrapper'])[:, 1:]
+                split = int(os.environ.get('HIBANA_DRAFT_SPLIT', '0') or 0)
+                if not 0 < split < getattr(p.model, 'layers', 0):
+                    split = 0
+
+                def tail(st=st, hidden=None):
+                    st['hidden'] = p.model.forward(st['tokens'], st['positions'], st['pages'], p.caches, st['wrapper'],
+                                                   **({} if hidden is None else dict(start=split, hidden=hidden)))[:, 1:]
                     st['candidates'], st['scores'] = p.select(st['hidden'], st['tokens'][:, 0], st.get('anchor_features'))
                     st['sampled_tokens'], st['sampled_laws'] = sampled_lattice(
                         st['candidates'], st['scores'], st['lat_params'], st['lat_rng'])
-                self.graphs[batch, depth] = graph_set.capture(self.pool, forward)
+                if split:
+                    def head(st=st):
+                        st['mid'] = p.model.forward(st['tokens'], st['positions'], st['pages'], p.caches, st['wrapper'], stop=split)
+                    first = graph_set.capture(self.pool, head)
+                    first.replay()  # real values in st['mid'] for the second graph's warm-up
+                    torch.cuda.synchronize()
+                    second = graph_set.capture(self.pool, lambda st=st: tail(st, st['mid']))
+                    self.graphs[batch, depth] = (first, second)
+                else:
+                    self.graphs[batch, depth] = (graph_set.capture(self.pool, tail),)
                 if log:
                     log(f'  captured {p.name} backbone/projection graph for batch {batch}, depth {depth}')
             greedy_lattice(st['candidates'], st['scores'])  # its steps are a compile-time constant: compiled here, not mid-serving
@@ -86,7 +107,8 @@ class ParallelGraphs:
             st['pages'][batch * s:].copy_(dummy)
             padded += [dummy[i * s:(i + 1) * s] for i in range(size - batch)]
         p._plan(st['wrapper'], padded, size, s)
-        self.graphs[size, depth].replay()
+        for graph in self.graphs[size, depth]:
+            graph.replay()
         if lat_params is not None:
             return st['hidden'][:batch], st['candidates'][:batch], st['scores'][:batch], st['sampled_tokens'][:batch], st['sampled_laws'][:batch]
         # Borrowed only until next replay; proposal sampling creates owned IDs/q.

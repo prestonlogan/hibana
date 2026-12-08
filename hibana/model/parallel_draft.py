@@ -209,11 +209,15 @@ class ParallelDraftModel:
     def attend(self, query, cache, attention, layer):
         return attention.run(query, cache)
 
-    def forward(self, tokens, positions, pages, caches, attention):
-        """Static noise-block forward. attention is a planned FlashInfer wrapper."""
+    def forward(self, tokens, positions, pages, caches, attention, *, start=0, stop=None, hidden=None):
+        """Static noise-block forward. attention is a planned FlashInfer wrapper. `start`/`stop` run layers
+        [start, stop) only, from `hidden` (the residual stream after layer start - 1) when start > 0; a run that stops
+        before the last layer returns that stream without the final norm (the draft graphs split here, same kernels)."""
         batch, steps = tokens.shape
-        hidden = self.embed(tokens)
-        for layer in range(self.layers):
+        stop = self.layers if stop is None else stop
+        if start == 0:
+            hidden = self.embed(tokens)
+        for layer in range(start, stop):
             p = f'layers.{layer}.'
             residual = hidden
             x = rms(hidden, self.weights[p + 'input_layernorm.weight'])
@@ -233,6 +237,8 @@ class ParallelDraftModel:
             gate, up = self._linear(x, p + 'mlp.gate_up').chunk(2, dim=-1)
             x = self._linear(F.silu(gate) * up, p + 'mlp.down_proj.weight')
             hidden = residual + self._finish_conv(x, coefficients, p + 'mlp_conv')
+        if stop < self.layers:
+            return hidden
         return rms(hidden, self.weights['norm.weight'])
 
     def selector(self, hidden, anchor):
