@@ -17,6 +17,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -220,6 +221,14 @@ struct VerifyParams {
   int ring_len;
   const int32_t* ring_indices;  // the ring slot of each sequence (h0_indices or the scratch indices)
   int H, HV;
+  // HIBANA_GDN_FUSED_COMMIT: the previous round's commit, deferred into this verify (null: off). The ring holds two
+  // halves (pitch ring_*_half); the accepted prefix of the last round sits in half (*fc_epoch & 1) with fc_counts[n]
+  // tokens. A block whose fc_applied entry is behind *fc_epoch replays it over the state it just loaded (the commit's
+  // arithmetic), writes the committed state back, marks the entry, and then verifies on into the other half.
+  int32_t* fc_applied;          // [B, HV * VSPLIT] of this layer
+  const int32_t* fc_epoch;      // [1]
+  const int32_t* fc_counts;     // [B]
+  int64_t ring_k_half, ring_v_half, ring_g_half, ring_beta_half;
 };
 
 constexpr int TB = 16;  // tokens staged at a time: their normalized q and k, gates and betas in shared memory
@@ -245,10 +254,51 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
   const float neg_a = -__expf(p.A_log[hv]);
   const float dtb = p.dt_bias_f ? p.dt_bias_f[hv] : __bfloat162float(p.dt_bias[hv]);
   const bool ring_head = (vs == 0) && (hv % (p.HV / p.H) == 0);  // one value head & split of each key head writes raw k
+  // the epoch, counts and pending ring come from earlier graphs (the last accept, the last verify): read before the wait
+  const int fc_e = p.fc_epoch ? *p.fc_epoch : 0;
+  // this verify's ring: the half the pending prefix is not in
+  const int64_t wh = p.fc_epoch ? ((fc_e + 1) & 1) : 0;
+  __nv_bfloat16* const ring_k = p.ring_k + wh * p.ring_k_half;
+  __nv_bfloat16* const ring_v = p.ring_v + wh * p.ring_v_half;
+  float* const ring_g = p.ring_g + wh * p.ring_g_half;
+  float* const ring_beta = p.ring_beta + wh * p.ring_beta_half;
   float h[K];
   if (slot >= 0) {  // the committed state is not written by the producer: read it before the dependency wait
     const auto* h0_ptr = static_cast<const StateT*>(p.h0);
-    load_rows(h, h0_ptr + slot * p.h0_stride + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K, tiles[warp], lane);
+    StateT* rows = const_cast<StateT*>(h0_ptr) + slot * p.h0_stride + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K;
+    load_rows(h, rows, tiles[warp], lane);
+    if (p.fc_epoch && ring_slot >= 0) {
+      const int64_t fi = static_cast<int64_t>(n) * (p.HV * VSPLIT) + blockIdx.y;
+      if (p.fc_applied[fi] != fc_e) {  // the deferred commit of this block's rows (block-uniform branch)
+        const int cnt = p.fc_counts[n];
+        if (cnt > 0) {
+          const int64_t ph = fc_e & 1, rs = ring_slot;  // the pending half, this sequence's ring slot
+          const __nv_bfloat16* rk = p.ring_k + ph * p.ring_k_half + rs * p.ring_k_slot;
+          const __nv_bfloat16* rv = p.ring_v + ph * p.ring_v_half + rs * p.ring_v_slot;
+          const float* rg = p.ring_g + ph * p.ring_g_half + rs * p.ring_g_slot;
+          const float* rb = p.ring_beta + ph * p.ring_beta_half + rs * p.ring_beta_slot;
+          for (int t0 = 0; t0 < cnt; t0 += TB) {
+            const int tn = min(TB, cnt - t0);
+            for (int j = warp; j < tn; j += THREADS / 32) {  // the commit's key normalization
+              const uint2 raw = *reinterpret_cast<const uint2*>(rk + (static_cast<int64_t>(head) * p.ring_len + t0 + j) * K + 4 * lane);
+              const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+              float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
+              l2norm4(x);
+              *reinterpret_cast<float4*>(sk[j] + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
+            }
+            __syncthreads();
+#pragma unroll 1
+            for (int j = 0; j < tn; ++j) {
+              const int64_t gi = static_cast<int64_t>(hv) * p.ring_len + t0 + j;
+              step(h, sk[j], __expf(rg[gi]), __bfloat162float(rv[gi * V + row]), rb[gi]);
+            }
+            __syncthreads();
+          }
+          store_rows(rows, h, tiles[warp], lane);
+        }
+        if (threadIdx.x == 0) p.fc_applied[fi] = fc_e;
+      }
+    }
   } else {
 #pragma unroll
     for (int i = 0; i < K; ++i) h[i] = 0.f;
@@ -266,7 +316,7 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
       const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
       float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
       if (!isq && ring_slot >= 0 && t < p.ring_len && ring_head)
-        *reinterpret_cast<uint2*>(p.ring_k + ring_slot * p.ring_k_slot + (static_cast<int64_t>(head) * p.ring_len + t) * K + 4 * lane) = raw;
+        *reinterpret_cast<uint2*>(ring_k + ring_slot * p.ring_k_slot + (static_cast<int64_t>(head) * p.ring_len + t) * K + 4 * lane) = raw;
       l2norm4(x);
       if (isq) {
 #pragma unroll
@@ -285,8 +335,8 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
       sg[threadIdx.x] = g;
       sbeta[threadIdx.x] = beta;
       if (vs == 0 && ring_slot >= 0 && t < p.ring_len) {
-        p.ring_g[ring_slot * p.ring_g_slot + static_cast<int64_t>(hv) * p.ring_len + t] = g;
-        p.ring_beta[ring_slot * p.ring_beta_slot + static_cast<int64_t>(hv) * p.ring_len + t] = beta;
+        ring_g[ring_slot * p.ring_g_slot + static_cast<int64_t>(hv) * p.ring_len + t] = g;
+        ring_beta[ring_slot * p.ring_beta_slot + static_cast<int64_t>(hv) * p.ring_len + t] = beta;
       }
     }
     __nv_bfloat16 vraw[TB];
@@ -296,7 +346,7 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
       if (j < tn) {
         vraw[j] = p.v[(bos + t) * p.stride_v + static_cast<int64_t>(hv) * V + row];
         if (ring_slot >= 0 && t < p.ring_len)
-          p.ring_v[ring_slot * p.ring_v_slot + (static_cast<int64_t>(hv) * p.ring_len + t) * V + row] = vraw[j];
+          ring_v[ring_slot * p.ring_v_slot + (static_cast<int64_t>(hv) * p.ring_len + t) * V + row] = vraw[j];
       }
     }
     __syncthreads();
@@ -496,6 +546,12 @@ struct CommitParams {
   void* out;                // the state itself, or a separate [layers, B, HV, V, K] (the test oracle)
   bool inplace;
   int B, H, HV, S;
+  // HIBANA_GDN_FUSED_COMMIT flush (null: off): replay ring half (*fc_epoch & 1) only on rows whose fc_applied entry
+  // [layers, fcB, HV * VSPLIT] is behind *fc_epoch (a verify has not committed them yet), then mark them
+  int32_t* fc_applied;
+  const int32_t* fc_epoch;
+  int64_t k_half, v_half, g_half, b_half;
+  int fcB;
 };
 
 template <typename StateT>
@@ -505,6 +561,20 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
   const int r = blockIdx.x, lhv = blockIdx.y / VSPLIT, vs = blockIdx.y % VSPLIT;
   const int layer = lhv / p.HV, hv = lhv % p.HV, head = hv / (p.HV / p.H);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row = vs * THREADS + threadIdx.x;
+  int fc_e = 0;
+  int64_t fi = -1;
+  const __nv_bfloat16 *raw_k = p.raw_k, *raw_v = p.raw_v;
+  const float *gates = p.gates, *betas = p.betas;
+  if (p.fc_epoch) {  // a flush: eager, after every writer of the epoch, flags and ring
+    fc_e = *p.fc_epoch;
+    fi = (static_cast<int64_t>(layer) * p.fcB + r) * (p.HV * VSPLIT) + hv * VSPLIT + vs;
+    if (p.fc_applied[fi] == fc_e) {
+      asm volatile("griddepcontrol.launch_dependents;");
+      return;
+    }
+    const int64_t ph = fc_e & 1;
+    raw_k += ph * p.k_half; raw_v += ph * p.v_half; gates += ph * p.g_half; betas += ph * p.b_half;
+  }
   // Prefetch committed state h before waiting on accept's p.counts[r]: overlaps 31.5 MB read under accept tail!
   const int64_t slot = p.slots[r];
   float h[K];
@@ -517,6 +587,7 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
   asm volatile("griddepcontrol.wait;");
   const int count = p.counts[r];
   if (p.inplace && count <= 0) {
+    if (fi >= 0 && threadIdx.x == 0) p.fc_applied[fi] = fc_e;
     asm volatile("griddepcontrol.launch_dependents;");
     return;
   }
@@ -529,7 +600,7 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
     const int tn = min(TB, count - t0);
     // warp w normalizes the keys of tokens w, w + 2, ... (the verify's `l2norm4`), then every lane runs them in turn
     for (int j = warp; j < tn; j += THREADS / 32) {
-      const uint2 raw = *reinterpret_cast<const uint2*>(p.raw_k + ((lb * p.H + head) * p.S + t0 + j) * K + 4 * lane);
+      const uint2 raw = *reinterpret_cast<const uint2*>(raw_k + ((lb * p.H + head) * p.S + t0 + j) * K + 4 * lane);
       const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
       float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
       l2norm4(x);
@@ -539,7 +610,7 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
 #pragma unroll 1
     for (int j = 0; j < tn; ++j) {
       const int64_t gi = (lb * p.HV + hv) * p.S + t0 + j;
-      step(h, sk[j], __expf(p.gates[gi]), __bfloat162float(p.raw_v[gi * V + row]), p.betas[gi]);
+      step(h, sk[j], __expf(gates[gi]), __bfloat162float(raw_v[gi * V + row]), betas[gi]);
     }
     __syncthreads();
   }
@@ -547,6 +618,7 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
   StateT* dst = p.inplace ? out_ptr + layer * p.state_layer + slot * p.state_slot + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K
                           : out_ptr + ((lb * p.HV + hv) * V + vs * THREADS + 32 * warp) * static_cast<int64_t>(K);
   store_rows(dst, h, tiles[warp], lane);
+  if (fi >= 0 && threadIdx.x == 0) p.fc_applied[fi] = fc_e;
   asm volatile("griddepcontrol.launch_dependents;");
 }
 
@@ -559,7 +631,9 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
                          torch::Tensor h0, torch::Tensor h0_indices, c10::optional<torch::Tensor> cu_seqlens, int64_t n_seqs,
                          c10::optional<torch::Tensor> inter, c10::optional<torch::Tensor> inter_indices,
                          c10::optional<torch::Tensor> ring_k, c10::optional<torch::Tensor> ring_v, c10::optional<torch::Tensor> ring_g,
-                         c10::optional<torch::Tensor> ring_beta, c10::optional<torch::Tensor> ring_indices) {
+                         c10::optional<torch::Tensor> ring_beta, c10::optional<torch::Tensor> ring_indices,
+                         c10::optional<torch::Tensor> fc_applied, c10::optional<torch::Tensor> fc_epoch,
+                         c10::optional<torch::Tensor> fc_counts, std::vector<int64_t> ring_halves) {
   // q, k [1, T, H, K]; v [1, T, HV, V] (token strides free, heads contiguous); a, b [T, HV] (token stride free)
   const int64_t tokens = q.size(1);
   const int H = static_cast<int>(q.size(2)), HV = static_cast<int>(v.size(2));
@@ -603,6 +677,16 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
     p.ring_len = static_cast<int>(ring_v->size(-2));
     p.ring_indices = ring_indices->data_ptr<int32_t>();
   }
+  if (fc_epoch) {
+    TORCH_CHECK(ring_k && h0.dtype() == torch::kFloat && ring_halves.size() == 4 && fc_applied->dtype() == torch::kInt &&
+                fc_epoch->dtype() == torch::kInt && fc_counts->dtype() == torch::kInt && fc_applied->is_contiguous() &&
+                fc_applied->size(-1) == HV * VSPLIT && fc_applied->size(0) >= n_seqs && fc_counts->numel() >= n_seqs,
+                "gdn_verify: the fused commit takes FP32 states, a ring, [B, HV * 2] int32 flags");
+    p.fc_applied = fc_applied->data_ptr<int32_t>();
+    p.fc_epoch = fc_epoch->data_ptr<int32_t>();
+    p.fc_counts = fc_counts->data_ptr<int32_t>();
+    p.ring_k_half = ring_halves[0]; p.ring_v_half = ring_halves[1]; p.ring_g_half = ring_halves[2]; p.ring_beta_half = ring_halves[3];
+  }
   p.H = H;
   p.HV = HV;
   // programmatic dependent launch: the block's setup overlaps its producer's tail (`griddepcontrol.wait` fences)
@@ -617,6 +701,7 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   config.numAttrs = 1;
   int lpr = 1;  // HIBANA_GDN_VERIFY_LPR (FP32 states; read per call, graphs capture it once)
   if (const char* e = std::getenv("HIBANA_GDN_VERIFY_LPR")) lpr = std::atoi(e);
+  if (fc_epoch) lpr = 1;  // the fused commit lives in the one-lane-per-row kernel
   if (h0.dtype() == torch::kHalf) {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&config, verify_kernel<__half>, p));
   } else if (lpr == 2) {
@@ -632,7 +717,8 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
 }
 
 void gdn_commit(torch::Tensor state, torch::Tensor raw_k, torch::Tensor raw_v, torch::Tensor gates, torch::Tensor betas,
-                torch::Tensor slots, torch::Tensor counts, torch::Tensor out) {
+                torch::Tensor slots, torch::Tensor counts, torch::Tensor out, c10::optional<torch::Tensor> fc_applied,
+                c10::optional<torch::Tensor> fc_epoch, std::vector<int64_t> ring_halves) {
   // state [layers, slots, HV, V, K] FP32/FP16; raw_k [layers, B, H, S, K]; raw_v [layers, B, HV, S, V]; gates, betas [layers, B, HV, S]
   TORCH_CHECK((state.dtype() == torch::kFloat || state.dtype() == torch::kHalf) && out.dtype() == state.dtype() &&
               state.size(3) == V && state.size(4) == K && state.stride(4) == 1 &&
@@ -655,6 +741,15 @@ void gdn_commit(torch::Tensor state, torch::Tensor raw_k, torch::Tensor raw_v, t
   p.H = static_cast<int>(raw_k.size(2));
   p.HV = static_cast<int>(raw_v.size(2));
   p.S = static_cast<int>(raw_v.size(3));
+  if (fc_epoch) {  // raw_k ... betas: half 0 of the two-half rings
+    TORCH_CHECK(p.inplace && ring_halves.size() == 4 && fc_applied->is_contiguous() && fc_applied->dtype() == torch::kInt &&
+                fc_applied->size(0) == layers && fc_applied->size(2) == p.HV * VSPLIT && fc_applied->size(1) >= slots.numel(),
+                "gdn_commit: the fused-commit flush is in place over [layers, B, HV * 2] int32 flags");
+    p.fc_applied = fc_applied->data_ptr<int32_t>();
+    p.fc_epoch = fc_epoch->data_ptr<int32_t>();
+    p.fcB = static_cast<int>(fc_applied->size(1));
+    p.k_half = ring_halves[0]; p.v_half = ring_halves[1]; p.g_half = ring_halves[2]; p.b_half = ring_halves[3];
+  }
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(slots.numel()), static_cast<unsigned>(layers * p.HV * VSPLIT));
   config.blockDim = THREADS;

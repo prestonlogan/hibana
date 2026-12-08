@@ -895,6 +895,8 @@ class Executor:
         if not plain:
             return [r.output_ids[-1] for r in reqs]
         reqs = plain
+        if self.spec is not None:
+            self.spec.join_commit()  # HIBANA_GDN_FUSED_COMMIT: a deferred state commit before the plain step reads it
         new_pages = self.state.reserve(reqs, 1)
         step_pages = [self.state.step_pages(r) for r in reqs]
         seqs = [(r.context_len - 1, 1, pages) for r, pages in zip(reqs, step_pages)]

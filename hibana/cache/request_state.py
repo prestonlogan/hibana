@@ -381,6 +381,8 @@ class StateManager:
         metadata = metadata.to(conv.device, non_blocking=True)
         try:
             replay.run(self.recurrent, metadata[0, :len(slots)], metadata[1, :len(counts)])
+            if getattr(replay, "fused", False):  # deferred into the next verify of these rows (SpecDecoder.join_commit)
+                replay.pending = tuple(slots)
             for row, (req, count) in enumerate(zip(requests, counts)):
                 conv[:, req.slot].copy_(conv_windows[:, row, count - 1])
                 for name, win in (aux_windows or {}).items():

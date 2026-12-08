@@ -114,12 +114,18 @@ class SpecDecoder:
 
     pending_commit = None  # HIBANA_COMMIT_OVERLAP: the side-stream recurrent-state commit's event (accept_graphs.py)
 
-    def join_commit(self) -> None:
-        """Order the current stream after a pending side-stream state commit (no host wait)."""
+    def join_commit(self, verify_slots: tuple | None = None) -> None:
+        """Order the current stream after a pending side-stream state commit (no host wait). With
+        HIBANA_GDN_FUSED_COMMIT, commit a deferred prefix now unless the caller is a verify of the same rows in the same
+        order (`verify_slots`), which replays it itself."""
         ev = self.pending_commit
         if ev is not None:
             torch.cuda.current_stream().wait_event(ev)
             self.pending_commit = None
+        replay = getattr(self, "replay", None)
+        if replay is not None and getattr(replay, "fused", False) and replay.pending is not None:
+            if verify_slots is None or tuple(verify_slots) != replay.pending:
+                replay.flush(self.ex.state_pool)
 
     @property
     def verify_depth(self) -> int:
@@ -606,7 +612,9 @@ class SpecDecoder:
                      limits=None if batch.sampled else limits)
 
     def verify(self, batch: Verification) -> None:
-        self.join_commit()  # the verify reads the recurrent state and rewrites the rings the commit reads
+        # the verify reads the recurrent state and rewrites the rings the commit reads (a fused commit's verify replays
+        # the deferred prefix itself when its rows are the accept's rows)
+        self.join_commit(tuple(r.slot for r in batch.requests))
         if batch.ragged is not None:
             return self._verify_ragged(batch)
         b_sz, k = batch.proposal.tokens.shape

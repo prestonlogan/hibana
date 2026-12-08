@@ -70,7 +70,7 @@ class AcceptGraphs:
         # read the recurrent state) instead of in front of them. The same kernel on the same inputs: the same bits.
         # The next reader of the state joins it first (SpecDecoder.join_commit: the next verify, release, prefill).
         self.overlap = (os.environ.get("HIBANA_COMMIT_OVERLAP") == "1" and spec.device.type == "cuda"
-                        and spec.replay is not None)
+                        and spec.replay is not None and not getattr(spec.replay, "fused", False))
         self._commit_state: dict[int, torch.cuda.CUDAGraph] = {}
         self._commit_pool = torch.cuda.graph_pool_handle() if self.overlap else None  # replays beside _pool's graphs
         self._side = torch.cuda.Stream(device=spec.device) if self.overlap else None
@@ -304,6 +304,8 @@ class AcceptGraphs:
                 st["commit_event"].record(side)
                 spec.pending_commit = st["commit_event"]
             self._writes[size].replay()
+            if getattr(spec.replay, "fused", False):  # the writes deferred the commit into the next verify of these rows
+                spec.replay.pending = tuple(r.slot for r in reqs)
             t2 = time.perf_counter()
             spec.waiting()
             st["event"].synchronize()

@@ -7,6 +7,8 @@ before authorizing in-place reconstruction. Each program reads its entire
 K-by-BV state tile before writing that same tile; distinct V tiles never alias.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -68,23 +70,57 @@ class AcceptedState:
         device = pool.ssm_all.device
         self.batch, self.steps = batch, steps
         self.cuda = cuda  # the model's GDN layers verify with kernels/gdn_verify.py: commit with its replay
-        self.raw_k = torch.empty((layers, batch, key_heads, steps, k), dtype=torch.bfloat16, device=device)
-        self.raw_v = torch.empty((layers, batch, hv, steps, v), dtype=torch.bfloat16, device=device)
-        self.gates = torch.empty((layers, batch, hv, steps), dtype=torch.float32, device=device)
-        self.betas = torch.empty_like(self.gates)
+        # HIBANA_GDN_FUSED_COMMIT=1 (CUDA verify, FP32 pool): `run` only records the accepted counts and advances the
+        # epoch; the next verify replays them over the state it loads anyway (one state read per round instead of two)
+        # and writes the committed state back. Two ring halves alternate so that verify can read the last round's
+        # prefix while writing its own. Any other reader first calls `flush` (SpecDecoder.join_commit).
+        self.fused = (cuda and os.environ.get("HIBANA_GDN_FUSED_COMMIT") == "1" and pool.ssm_all.dtype == torch.float32
+                      and device.type == "cuda")
+        halves = (2,) if self.fused else ()
+        self.raw_k_all = torch.empty((*halves, layers, batch, key_heads, steps, k), dtype=torch.bfloat16, device=device)
+        self.raw_v_all = torch.empty((*halves, layers, batch, hv, steps, v), dtype=torch.bfloat16, device=device)
+        self.gates_all = torch.empty((*halves, layers, batch, hv, steps), dtype=torch.float32, device=device)
+        self.betas_all = torch.empty_like(self.gates_all)
+        if self.fused:
+            self.raw_k, self.raw_v, self.gates, self.betas = (t[0] for t in (self.raw_k_all, self.raw_v_all, self.gates_all, self.betas_all))
+            self.ring_halves = [t.stride(0) for t in (self.raw_k_all, self.raw_v_all, self.gates_all, self.betas_all)]
+            self.fc_applied = torch.zeros((layers, batch, hv * 2), dtype=torch.int32, device=device)  # VSPLIT = 2
+            self.fc_epoch = torch.zeros(1, dtype=torch.int32, device=device)
+            self.fc_counts = torch.zeros(batch, dtype=torch.int32, device=device)
+            self.fc_slots = torch.zeros(batch, dtype=torch.int32, device=device)
+            self.pending = None  # the slots (batch order) of the deferred commit, host side
+        else:
+            self.raw_k, self.raw_v, self.gates, self.betas = self.raw_k_all, self.raw_v_all, self.gates_all, self.betas_all
+        fc = lambda j: dict(fc_applied=self.fc_applied[j], fc_epoch=self.fc_epoch, fc_counts=self.fc_counts,
+                            ring_halves=self.ring_halves) if self.fused else {}
         self.layer_inputs = {lid: dict(cache_ring=True, replayssm_rawk=self.raw_k[j],
                                      replayssm_rawv=self.raw_v[j], replayssm_g=self.gates[j],
-                                     replayssm_beta=self.betas[j]) for j, lid in enumerate(pool.layer_ids)}
+                                     replayssm_beta=self.betas[j], **fc(j)) for j, lid in enumerate(pool.layer_ids)}
 
     @property
     def bytes(self):
-        return sum(t.numel() * t.element_size() for t in (self.raw_k, self.raw_v, self.gates, self.betas))
+        return sum(t.numel() * t.element_size() for t in (self.raw_k_all, self.raw_v_all, self.gates_all, self.betas_all))
 
     def run(self, pool, slots, counts):
         """Write only StateManager-authorized committed slots, on the caller's stream, with the arithmetic of the verify
         recurrence that filled the ring (`model/gdn.py`: the CUDA kernel where the model uses it)."""
         from hibana.kernels import gdn_verify
+        if self.fused:  # deferred to the next verify (or `flush`); device-side only, so graphs capture it
+            self.fc_counts.zero_()
+            self.fc_counts[:counts.numel()].copy_(counts)
+            self.fc_slots.zero_()
+            self.fc_slots[:slots.numel()].copy_(slots)
+            self.fc_epoch.add_(1)
+            return
         if self.cuda and gdn_verify.supports(self.raw_k, self.raw_v, pool.ssm_all):
             gdn_verify.commit(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, slots, counts)
         else:
             reconstruct(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, slots, counts)
+
+    def flush(self, pool) -> None:
+        """HIBANA_GDN_FUSED_COMMIT: commit the deferred prefix now, on the current stream, for a reader other than the
+        next verify (rows a verify already committed are skipped)."""
+        from hibana.kernels import gdn_verify
+        gdn_verify.commit(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, self.fc_slots, self.fc_counts,
+                          fc_applied=self.fc_applied, fc_epoch=self.fc_epoch, ring_halves=self.ring_halves)
+        self.pending = None

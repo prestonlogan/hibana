@@ -35,7 +35,7 @@ def supports(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None) -> bo
 def verify(A_log, dt_bias, softplus_beta, softplus_threshold, q, k, v, a, b, initial_state_source, initial_state_indices,
            cu_seqlens=None, intermediate_states_buffer=None, intermediate_state_indices=None, cache_ring=False,
            ring_uses_scratch=False, replayssm_rawk=None, replayssm_rawv=None, replayssm_g=None, replayssm_beta=None,
-           **_unused) -> torch.Tensor:
+           fc_applied=None, fc_epoch=None, fc_counts=None, ring_halves=(), **_unused) -> torch.Tensor:
     """`fused_sigmoid_gating_delta_rule_update` for a verify (L2-normalized q and k, the committed state left as it is):
     q, k [1, T, H, 128], v [1, T, HV, 128], a, b [T, HV]; returns [1, T, HV, 128] BF16."""
     n = (len(cu_seqlens) - 1) if cu_seqlens is not None else initial_state_indices.numel()
@@ -45,10 +45,13 @@ def verify(A_log, dt_bias, softplus_beta, softplus_threshold, q, k, v, a, b, ini
                                initial_state_source, initial_state_indices, cu_seqlens, n,
                                intermediate_states_buffer, intermediate_state_indices if intermediate_states_buffer is not None else None,
                                ring.get("ring_k"), ring.get("ring_v"), ring.get("ring_g"), ring.get("ring_beta"),
-                               ring.get("ring_indices"))
+                               ring.get("ring_indices"), fc_applied if cache_ring else None, fc_epoch if cache_ring else None,
+                               fc_counts if cache_ring else None, list(ring_halves))
 
 
-def commit(state, raw_k, raw_v, gates, betas, slots, counts, out=None) -> None:
+def commit(state, raw_k, raw_v, gates, betas, slots, counts, out=None, fc_applied=None, fc_epoch=None, ring_halves=()) -> None:
     """The first counts[i] ring tokens of row i over slot slots[i]'s state, every layer (in place, or into `out`
-    [layers, B, HV, V, K], the test oracle)."""
-    module().gdn_commit(state, raw_k, raw_v, gates, betas, slots, counts, state if out is None else out)
+    [layers, B, HV, V, K], the test oracle). With fc_epoch (HIBANA_GDN_FUSED_COMMIT's flush): raw_k ... betas are half 0
+    of two-half rings, the half read is fc_epoch & 1, and only rows whose fc_applied entry lags fc_epoch are replayed."""
+    module().gdn_commit(state, raw_k, raw_v, gates, betas, slots, counts, state if out is None else out,
+                        fc_applied, fc_epoch, list(ring_halves))
