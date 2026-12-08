@@ -1228,6 +1228,59 @@ void fp8_kv_write(torch::Tensor k, torch::Tensor v, torch::Tensor pages, torch::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// One sequence's parallel-draft inputs and FlashInfer plan in one launch (HIBANA_DRAFT_FAST): the block tokens
+// [pending, mask...], positions pos0.., the noise rows base+window.., the history rows (the window of the newest `end`
+// tokens, ring-indexed) then the noise rows as paged-KV indices, indptr [0, L], kv lens [L], qo [0, s], last page len 1,
+// and the int workspace of the real FlashInfer plan for length L (a table row the planner wrote at capture).
+__global__ void __launch_bounds__(256) draft_fill_1seq_kernel(
+    int64_t* __restrict__ tokens, int64_t* __restrict__ positions, int64_t* __restrict__ pages,
+    int32_t* __restrict__ indices, int32_t* __restrict__ kv, int32_t* __restrict__ qo, int32_t* __restrict__ last,
+    int32_t* __restrict__ kv_lens, int32_t* __restrict__ intws, const int32_t* __restrict__ table_row, int words,
+    int64_t last_tok, int64_t mask_tok, int64_t pos0, int64_t base, int64_t end, int64_t window, int s) {
+  const int idx = blockIdx.x * 256 + threadIdx.x;
+  const int64_t h = end < window ? end : window;
+  const int64_t L = h + s;
+  if (idx < s) {
+    tokens[idx] = idx == 0 ? last_tok : mask_tok;
+    positions[idx] = pos0 + idx;
+    pages[idx] = base + window + idx;
+  }
+  if (idx < L) {
+    const int64_t v = idx < h ? ((end - h + idx) % window) + base : base + window + (idx - h);
+    indices[idx] = static_cast<int32_t>(v);
+  }
+  if (idx < words) intws[idx] = table_row[idx];
+  if (idx == 0) {
+    kv[0] = 0; kv[1] = static_cast<int32_t>(L);
+    qo[0] = 0; qo[1] = s;
+    last[0] = 1;
+    kv_lens[0] = static_cast<int32_t>(L);
+  }
+}
+
+void draft_fill_1seq(torch::Tensor tokens, torch::Tensor positions, torch::Tensor pages, torch::Tensor indices,
+                     torch::Tensor kv, torch::Tensor qo, torch::Tensor last, torch::Tensor kv_lens, torch::Tensor intws,
+                     torch::Tensor table, int64_t row, int64_t last_tok, int64_t mask_tok, int64_t pos0, int64_t base,
+                     int64_t end, int64_t window, int64_t s) {
+  TORCH_CHECK(table.is_cuda() && table.is_contiguous() && table.scalar_type() == torch::kInt32 && table.dim() == 2,
+              "draft_fill_1seq: table");
+  TORCH_CHECK(intws.is_cuda() && intws.numel() >= table.size(1) * 4, "draft_fill_1seq: int workspace");
+  TORCH_CHECK(row >= 0 && row < table.size(0), "draft_fill_1seq: row");
+  const int words = static_cast<int>(table.size(1));
+  const int64_t h = end < window ? end : window;
+  const int64_t L = h + s;
+  TORCH_CHECK(indices.numel() >= L, "draft_fill_1seq: indices");
+  int64_t n = L > words ? L : words;
+  if (n < s) n = s;
+  const int blocks = static_cast<int>((n + 255) / 256);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  draft_fill_1seq_kernel<<<dim3(blocks), dim3(256), 0, stream>>>(
+      tokens.data_ptr<int64_t>(), positions.data_ptr<int64_t>(), pages.data_ptr<int64_t>(),
+      indices.data_ptr<int32_t>(), kv.data_ptr<int32_t>(), qo.data_ptr<int32_t>(), last.data_ptr<int32_t>(),
+      kv_lens.data_ptr<int32_t>(), reinterpret_cast<int32_t*>(intws.data_ptr()),
+      table.data_ptr<int32_t>() + row * words, words, last_tok, mask_tok, pos0, base, end, window, static_cast<int>(s));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
@@ -1239,5 +1292,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ple_verify_gather_1seq", &ple_verify_gather_1seq);
   m.def("qsa_static_rows_1seq", &qsa_static_rows_1seq);
   m.def("fill_verify_1seq", &fill_verify_1seq);
+  m.def("draft_fill_1seq", &draft_fill_1seq);
   m.def("fp8_kv_write", &fp8_kv_write);
 }

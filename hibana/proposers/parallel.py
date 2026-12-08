@@ -490,6 +490,25 @@ class ParallelProposer:
         """[batch, d] drafts from one block of the anchor and d masked positions (depth: the round's verify depth, else k)."""
         self._feedback_enabled = graphs
         batch, s, device = len(requests), (self.k if depth is None else depth) + 1, self.context.device
+        fast_mode = getattr(self.graphs, 'fast_mode', 0) if graphs and self.graphs is not None else 0
+        if fast_mode and batch == 1:
+            req = requests[0]
+            state = self._state(req)
+            if state.end != req.committed_len or not state.valid:
+                raise ValueError('draft context is incomplete')
+            if self.graphs.fill_fast(s - 1, int(req.output_ids[-1]), req.committed_len, state.slot * self.pitch, state.end) \
+                    and fast_mode == 1:
+                from hibana.engine import sampling_rng
+                if req.params.greedy:
+                    lp, lr = [[1.0, 0.0, 1.0, 1.0, 1.0, 0.0]], [[0, 0]]
+                else:
+                    lp = [_draft_law_params(req.params, self.sample_width)]
+                    lr = [[req.rng_seed, sampling_rng.offsets(requests, sampling_rng.DRAFT)[0]]]
+                hidden, candidates, scores, tokens_x, laws = self.graphs.run_fast(s - 1, lp, lr)
+                acceptance = self.acceptance(candidates, scores, tokens_x) if self.score_drafts else None
+                if req.params.greedy:
+                    return Proposal(tokens_x, acceptance=acceptance)
+                return Proposal(tokens_x, acceptance=acceptance, probabilities=laws, support=candidates)
         tokens = torch.full((batch, s), self.model.mask_token, device=device, dtype=torch.int64)
         tokens[:, 0] = inputs.tokens
         positions = self._unrotated((inputs.positions[:, None] + torch.arange(s, device=device)).reshape(-1))
@@ -1039,5 +1058,6 @@ class ParallelProposer:
         from hibana.proposers.parallel_feedback import FeedbackGraphs
         self.graphs = ParallelGraphs(self, depths or {self.k: capture_sizes(self.context.max_batch)})
         self.graphs.capture(log=log)
+        self.graphs.build_fast(log=log)
         self.feedback_graphs = FeedbackGraphs(self)
         self.feedback_graphs.capture(log=log)
