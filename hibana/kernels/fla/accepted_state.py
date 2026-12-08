@@ -106,11 +106,7 @@ class AcceptedState:
         recurrence that filled the ring (`model/gdn.py`: the CUDA kernel where the model uses it)."""
         from hibana.kernels import gdn_verify
         if self.fused:  # deferred to the next verify (or `flush`); device-side only, so graphs capture it
-            self.fc_counts.zero_()
-            self.fc_counts[:counts.numel()].copy_(counts)
-            self.fc_slots.zero_()
-            self.fc_slots[:slots.numel()].copy_(slots)
-            self.fc_epoch.add_(1)
+            gdn_verify.fc_defer(counts, slots, self.fc_counts, self.fc_slots, self.fc_epoch)
             return
         if self.cuda and gdn_verify.supports(self.raw_k, self.raw_v, pool.ssm_all):
             gdn_verify.commit(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, slots, counts)

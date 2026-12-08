@@ -55,3 +55,10 @@ def commit(state, raw_k, raw_v, gates, betas, slots, counts, out=None, fc_applie
     of two-half rings, the half read is fc_epoch & 1, and only rows whose fc_applied entry lags fc_epoch are replayed."""
     module().gdn_commit(state, raw_k, raw_v, gates, betas, slots, counts, state if out is None else out,
                         fc_applied, fc_epoch, list(ring_halves))
+
+
+def fc_defer(counts, slots, fc_counts, fc_slots, fc_epoch) -> None:
+    """HIBANA_GDN_FUSED_COMMIT deferral in one launch: fc_counts / fc_slots = counts / slots padded with zeros, then
+    fc_epoch += 1 (the same values as zero_, copy_ and add_)."""
+    module().gdn_fc_defer(counts.to(torch.int32).contiguous(), slots.to(torch.int32).contiguous(), fc_counts, fc_slots,
+                          fc_epoch)

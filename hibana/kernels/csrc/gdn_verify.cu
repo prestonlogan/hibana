@@ -263,41 +263,59 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
   float* const ring_g = p.ring_g + wh * p.ring_g_half;
   float* const ring_beta = p.ring_beta + wh * p.ring_beta_half;
   float h[K];
+  // the deferred commit of this block's rows, when its flag is behind the epoch (block-uniform). Its first chunk's
+  // keys, gates, betas and values are staged into shared memory before the state rows load, so their reads overlap
+  // and the replay steps read nothing from global memory (sq holds the values: it is free until the verify stages).
+  bool fc_need = false;
+  int fc_cnt = 0;
+  int64_t fc_fi = 0;
+  const __nv_bfloat16 *fc_rk = nullptr, *fc_rv = nullptr;
+  const float *fc_rg = nullptr, *fc_rb = nullptr;
+  if (slot >= 0 && p.fc_epoch && ring_slot >= 0) {
+    fc_fi = static_cast<int64_t>(n) * (p.HV * VSPLIT) + blockIdx.y;
+    const int applied = p.fc_applied[fc_fi];
+    fc_cnt = p.fc_counts[n];
+    fc_need = applied != fc_e;
+    const int64_t ph = fc_e & 1;  // the pending half
+    fc_rk = p.ring_k + ph * p.ring_k_half + ring_slot * p.ring_k_slot;
+    fc_rv = p.ring_v + ph * p.ring_v_half + ring_slot * p.ring_v_slot;
+    fc_rg = p.ring_g + ph * p.ring_g_half + ring_slot * p.ring_g_slot;
+    fc_rb = p.ring_beta + ph * p.ring_beta_half + ring_slot * p.ring_beta_slot;
+  }
+  auto fc_stage = [&](int t0, int tn) {
+    for (int j = warp; j < tn; j += THREADS / 32) {  // the commit's key normalization
+      const uint2 raw = *reinterpret_cast<const uint2*>(fc_rk + (static_cast<int64_t>(head) * p.ring_len + t0 + j) * K + 4 * lane);
+      const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+      float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
+      l2norm4(x);
+      *reinterpret_cast<float4*>(sk[j] + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
+    }
+    const int64_t g0 = static_cast<int64_t>(hv) * p.ring_len + t0;
+    if (threadIdx.x < tn) {
+      sg[threadIdx.x] = __expf(fc_rg[g0 + threadIdx.x]);
+      sbeta[threadIdx.x] = fc_rb[g0 + threadIdx.x];
+    }
+#pragma unroll 4
+    for (int j = 0; j < tn; ++j) sq[j][threadIdx.x] = __bfloat162float(fc_rv[(g0 + j) * V + row]);
+  };
+  if (fc_need && fc_cnt > 0) fc_stage(0, min(TB, fc_cnt));
   if (slot >= 0) {  // the committed state is not written by the producer: read it before the dependency wait
     const auto* h0_ptr = static_cast<const StateT*>(p.h0);
     StateT* rows = const_cast<StateT*>(h0_ptr) + slot * p.h0_stride + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K;
     load_rows(h, rows, tiles[warp], lane);
-    if (p.fc_epoch && ring_slot >= 0) {
-      const int64_t fi = static_cast<int64_t>(n) * (p.HV * VSPLIT) + blockIdx.y;
-      if (p.fc_applied[fi] != fc_e) {  // the deferred commit of this block's rows (block-uniform branch)
-        const int cnt = p.fc_counts[n];
-        if (cnt > 0) {
-          const int64_t ph = fc_e & 1, rs = ring_slot;  // the pending half, this sequence's ring slot
-          const __nv_bfloat16* rk = p.ring_k + ph * p.ring_k_half + rs * p.ring_k_slot;
-          const __nv_bfloat16* rv = p.ring_v + ph * p.ring_v_half + rs * p.ring_v_slot;
-          const float* rg = p.ring_g + ph * p.ring_g_half + rs * p.ring_g_slot;
-          const float* rb = p.ring_beta + ph * p.ring_beta_half + rs * p.ring_beta_slot;
-          for (int t0 = 0; t0 < cnt; t0 += TB) {
-            const int tn = min(TB, cnt - t0);
-            for (int j = warp; j < tn; j += THREADS / 32) {  // the commit's key normalization
-              const uint2 raw = *reinterpret_cast<const uint2*>(rk + (static_cast<int64_t>(head) * p.ring_len + t0 + j) * K + 4 * lane);
-              const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-              float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
-              l2norm4(x);
-              *reinterpret_cast<float4*>(sk[j] + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
-            }
-            __syncthreads();
+    if (fc_need) {
+      if (fc_cnt > 0) {
+        for (int t0 = 0; t0 < fc_cnt; t0 += TB) {
+          const int tn = min(TB, fc_cnt - t0);
+          if (t0 > 0) fc_stage(t0, tn);
+          __syncthreads();
 #pragma unroll 1
-            for (int j = 0; j < tn; ++j) {
-              const int64_t gi = static_cast<int64_t>(hv) * p.ring_len + t0 + j;
-              step(h, sk[j], __expf(rg[gi]), __bfloat162float(rv[gi * V + row]), rb[gi]);
-            }
-            __syncthreads();
-          }
-          store_rows(rows, h, tiles[warp], lane);
+          for (int j = 0; j < tn; ++j) step(h, sk[j], sg[j], sq[j][threadIdx.x], sbeta[j]);
+          __syncthreads();
         }
-        if (threadIdx.x == 0) p.fc_applied[fi] = fc_e;
+        store_rows(rows, h, tiles[warp], lane);
       }
+      if (threadIdx.x == 0) p.fc_applied[fc_fi] = fc_e;
     }
   } else {
 #pragma unroll
@@ -766,7 +784,42 @@ void gdn_commit(torch::Tensor state, torch::Tensor raw_k, torch::Tensor raw_v, t
   }
 }
 
+// HIBANA_GDN_FUSED_COMMIT: an accept's deferral in one PDL launch (it was two memsets, two copies and an add, graph
+// nodes that each broke the programmatic chain): the counts and slots padded with zeros, then the epoch advanced.
+__global__ void fc_defer_kernel(const int32_t* __restrict__ counts, int n_counts, const int32_t* __restrict__ slots,
+                                int n_slots, int32_t* __restrict__ fc_counts, int32_t* __restrict__ fc_slots,
+                                int32_t* __restrict__ epoch, int B) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  for (int i = threadIdx.x; i < B; i += blockDim.x) {
+    fc_counts[i] = i < n_counts ? counts[i] : 0;
+    fc_slots[i] = i < n_slots ? slots[i] : 0;
+  }
+  if (threadIdx.x == 0) *epoch += 1;
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+void gdn_fc_defer(torch::Tensor counts, torch::Tensor slots, torch::Tensor fc_counts, torch::Tensor fc_slots, torch::Tensor epoch) {
+  TORCH_CHECK(counts.dtype() == torch::kInt && slots.dtype() == torch::kInt && fc_counts.dtype() == torch::kInt &&
+              fc_slots.dtype() == torch::kInt && epoch.dtype() == torch::kInt && counts.is_contiguous() &&
+              slots.is_contiguous() && fc_counts.is_contiguous() && fc_slots.is_contiguous() &&
+              counts.numel() <= fc_counts.numel() && slots.numel() <= fc_slots.numel() && fc_counts.numel() == fc_slots.numel(),
+              "gdn_fc_defer: contiguous int32 counts and slots that fit the buffers");
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(1);
+  config.blockDim = dim3(128);
+  config.stream = c10::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attr;
+  config.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&config, fc_defer_kernel, counts.data_ptr<int32_t>(), static_cast<int>(counts.numel()),
+                                    slots.data_ptr<int32_t>(), static_cast<int>(slots.numel()), fc_counts.data_ptr<int32_t>(),
+                                    fc_slots.data_ptr<int32_t>(), epoch.data_ptr<int32_t>(), static_cast<int>(fc_counts.numel())));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gdn_verify", &gdn_verify, "Gated DeltaNet verify recurrence, K = V = 128 (SM120/121)");
+  m.def("gdn_fc_defer", &gdn_fc_defer, "HIBANA_GDN_FUSED_COMMIT: record an accept's counts and slots, advance the epoch");
   m.def("gdn_commit", &gdn_commit, "replay of a verify ring's accepted prefix over the committed states");
 }
