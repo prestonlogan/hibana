@@ -88,6 +88,17 @@ class CheckpointFeatureCache(FeatureCache):
 PAGE = 64  # tokens a far page (kernels.draft_scan.BLOCK, proposers.draft_pages.PAGE)
 
 
+def _draft_law_params(params, w: int) -> list:
+    """A sampled request's draft law parameters (temperature, top_k or 0, top_p, greedy) over the lattice's W candidates.
+    HIBANA_DRAFT_TEMP_SCALE=s draws the drafts at s times the request's temperature (0: the lattice's argmax path,
+    a point mass). Rejection sampling verifies against the realized law q it returns, whatever it is, so the output
+    distribution stays the target's; only how often a draft is accepted changes. Default 1: the request's own law."""
+    scale = float(os.environ.get("HIBANA_DRAFT_TEMP_SCALE", "1"))
+    if scale <= 0:
+        return [1.0, 0.0, 1.0, 1.0]
+    return [max(params.temperature * scale, 1e-6), params.top_k if 0 < params.top_k < w else 0, params.top_p, float(params.greedy)]
+
+
 @dataclass
 class DraftState:
     slot: int
@@ -502,8 +513,7 @@ class ParallelProposer:
                 from hibana.engine import sampling_rng
                 w = self.sample_width
                 if sampled:
-                    lp = [[max(r.params.temperature, 1e-6), r.params.top_k if 0 < r.params.top_k < w else 0,
-                           r.params.top_p, float(r.params.greedy)] for r in requests]
+                    lp = [_draft_law_params(r.params, w) for r in requests]
                     lr = [[r.rng_seed, o] for r, o in zip(requests, sampling_rng.offsets(requests, sampling_rng.DRAFT))]
                     hidden, candidates, scores, tokens_s, laws = self.graphs.run(
                         tokens, positions, torch.cat(write), histories, lat_params=lp, lat_rng=lr, **extra)
@@ -529,8 +539,7 @@ class ParallelProposer:
             from hibana.engine import sampling_rng
             from hibana.kernels.draft_selection import sampled_lattice
             w = candidates.shape[-1]
-            params = sampling_rng.rows("lattice-params", [[max(r.params.temperature, 1e-6), r.params.top_k if 0 < r.params.top_k < w else 0,
-                                                           r.params.top_p, float(r.params.greedy)] for r in requests], torch.float32, device)
+            params = sampling_rng.rows("lattice-params", [_draft_law_params(r.params, w) for r in requests], torch.float32, device)
             rng = sampling_rng.rows("lattice-rng", [[r.rng_seed, o] for r, o in zip(requests, sampling_rng.offsets(requests, sampling_rng.DRAFT))],
                                     torch.int64, device)
             tokens_s, laws = sampled_lattice(candidates, scores, params, rng)
