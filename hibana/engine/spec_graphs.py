@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 
 from hibana.engine import graph_set
@@ -128,7 +130,10 @@ class VerifyGraphs:
                 logits = self.ex.model.logits(out["norm"])
                 st["argmax"] = logits.argmax(-1)
                 st["logits"] = logits  # materialized by the graph anyway; traces read the target's top-k from it
-            self._graphs[b, "dense"] = graph_set.capture(self._pool, body, warmup=warm)
+            # HIBANA_VERIFY_BREAKS=i,j: the dense graph in chunks cut after layers i, j (graph_set.capture_chunks)
+            breaks = [int(x) for x in os.environ.get("HIBANA_VERIFY_BREAKS", "").split(",") if x.strip()]
+            self._graphs[b, "dense"] = (graph_set.capture_chunks(self._pool, body, breaks, warmup=warm) if breaks
+                                        else graph_set.capture(self._pool, body, warmup=warm))
             if "selecting" in self.variants:  # the selecting variant writes the same outputs (device acceptance reads them)
                 self._graphs[b, "selecting"] = graph_set.capture(self._pool, lambda: self._sparse_body(st))
             if log:
@@ -195,7 +200,7 @@ class VerifyGraphs:
         self._plan(st, list(kv_all) + pad_kv)
         if st["side"] is not None:
             self.ex.extras.fill(st["side"], side[0], side[1], side[2], n, columns=side[3])
-        self._graphs[size, variant].replay()
+        graph_set.replay(self._graphs[size, variant])
         layers = {lid: value[:n] for lid, value in st["features"].items()} if st["features"] else None
         if layers is not None and variant == "selecting" and st.get("selecting_queries") is not None:
             layers["queries"] = st["selecting_queries"][:n]

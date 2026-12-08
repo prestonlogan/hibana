@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 
 from hibana.distributed import all_gather, all_reduce, div_even, get_tp_info
+from hibana.engine import graph_set
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext, scratch_prefill_context
 from hibana.engine.contracts import ForwardResult
@@ -330,6 +331,7 @@ class FlashNext:
                 out["features"][layer.index] = fk.stream_mean(hyper, self.target.hc_count, self.target.hidden_size)
             if capture:
                 out["layers"].append((hyper, None))
+            graph_set.layer_break(i)
         # `norm` is the stream the head reads: the hyper-connected residual before the global
         # mixer (the MTP head consumes the same stream); `logits()` applies the mixer.
         out["norm"] = hyper
