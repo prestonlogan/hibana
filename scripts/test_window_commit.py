@@ -19,3 +19,22 @@ for layered in (True, False):
             wc.reference(src, r, slots.to(torch.int64), counts.to(torch.int64), layered)
             assert torch.equal(a, r), (layered, b, trial)
 print("window_commit OK")
+
+# HIBANA_FEEDBACK_ROWS_FUSED: the fused row arithmetic equals the torch sequence
+window, pitch = 2048, 2048 + 13
+for b in (1, 2, 4):
+    for steps in (13, 16):
+        for trial in range(50):
+            starts = torch.randint(0, 200000, (b,), device=d)
+            ring_slots = torch.randint(0, 8, (b,), device=d)
+            counts = torch.randint(0, steps + 1, (b,), device=d)
+            p, r, g = wc.feedback_rows(starts, ring_slots, counts, steps, window, pitch)
+            offsets = torch.arange(steps, device=d)
+            positions = starts[:, None] + offsets[None, :]
+            valid = offsets[None, :] < counts[:, None]
+            slot = torch.where(valid, ring_slots[:, None], torch.zeros_like(ring_slots)[:, None])
+            ring = positions % window
+            assert torch.equal(p, positions.reshape(-1))
+            assert torch.equal(r, (slot * window + ring).reshape(-1))
+            assert torch.equal(g, (slot * pitch + ring).reshape(-1))
+print("feedback_rows OK")

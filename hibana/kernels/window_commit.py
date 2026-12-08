@@ -56,3 +56,30 @@ def reference(src, dst, slots, counts, layered: bool = True) -> None:
     else:
         w = src[rows, last]
         dst[at] = torch.where(live.view(b, *[1] * (w.dim() - 1)), w, dst[at])
+
+
+@triton.jit
+def _feedback_rows(starts, ring_slots, counts, positions, rows, pages, B, S: tl.constexpr, WINDOW, PITCH,
+                   BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    mask = i < B * S
+    b, off = i // S, i % S
+    start = tl.load(starts + b, mask, 0).to(tl.int64)
+    count = tl.load(counts + b, mask, 0).to(tl.int64)
+    ring_slot = tl.load(ring_slots + b, mask, 0).to(tl.int64)
+    pos = start + off
+    slot = tl.where(off < count, ring_slot, 0)
+    ring = pos % WINDOW
+    tl.store(positions + i, pos, mask)
+    tl.store(rows + i, slot * WINDOW + ring, mask)
+    tl.store(pages + i, slot * PITCH + ring, mask)
+
+
+def feedback_rows(starts, ring_slots, counts, steps: int, window: int, pitch: int):
+    """HIBANA_FEEDBACK_ROWS_FUSED=1: the proposer feedback's positions, ring rows and cache rows [b * steps] int64 in one
+    launch (the integer arithmetic of `ParallelProposer.feedback_device`'s torch sequence, starts >= 0)."""
+    b = starts.shape[0]
+    out = torch.empty((3, b * steps), dtype=torch.int64, device=starts.device)
+    _feedback_rows[(1,)](starts, ring_slots, counts, out[0], out[1], out[2], b, steps, window, pitch,
+                         triton.next_power_of_2(b * steps), num_warps=1)
+    return out[0], out[1], out[2]

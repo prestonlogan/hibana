@@ -988,6 +988,12 @@ class ParallelProposer:
         batch = starts.shape[0]
         hidden = self._project({lid: features[lid][:batch * steps] for lid in self.model.features},
                                norm.reshape(-1, norm.shape[-1])[:batch * steps] if self.final_norm else None)
+        if not self.pages and os.environ.get("HIBANA_FEEDBACK_ROWS_FUSED") == "1" and starts.is_cuda:
+            from hibana.kernels.window_commit import feedback_rows  # one launch for the integer row arithmetic below
+            flat_positions, rows, pages = feedback_rows(starts, ring_slots, counts, steps, self.window, self.pitch)
+            self.features.view(-1, self.features.shape[-1])[rows] = hidden
+            self.model.context_kv(hidden, flat_positions, self.caches, pages)
+            return
         offsets = torch.arange(steps, device=starts.device)
         positions = starts[:, None] + offsets[None, :]
         valid = offsets[None, :] < counts[:, None]
