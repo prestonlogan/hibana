@@ -6,6 +6,8 @@ the FP8 cached prefix. Verification and decode read the FP8 pages.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from hibana.target import QWEN38, Target
@@ -18,6 +20,8 @@ from hibana.model.rope import PartialRotary
 from hibana.weights.modelopt import load_fp8_linear
 from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 from hibana.weights.safetensors import SnapshotWeights
+
+_V_VIEW = os.environ.get("HIBANA_V_VIEW", "0") == "1"
 
 
 class Attention:
@@ -58,7 +62,9 @@ class Attention:
             qkv, positions, self.rope.cos_sin, self.q_norm.weight, self.k_norm.weight,
             self.num_heads, self.num_kv_heads, self.head_dim, self.rope.rotary_dim, self.eps,
         )
-        v = qkv[:, self.q_size * 2 + self.kv_size :].view(t, self.num_kv_heads, self.head_dim).contiguous()
+        v = qkv[:, self.q_size * 2 + self.kv_size :].view(t, self.num_kv_heads, self.head_dim)
+        if not _V_VIEW:  # HIBANA_V_VIEW=1: V stays a view into qkv (its heads and dims are contiguous; FlashInfer and
+            v = v.contiguous()  # the fused FP8 KV write take the token stride), saving one copy per attention layer
         if self.tap is not None:
             self.tap["queries"], self.tap = q.view(t, -1), None
         return q, k, v, gate
