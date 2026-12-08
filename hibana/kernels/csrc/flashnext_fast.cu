@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -201,6 +202,72 @@ __global__ void __launch_bounds__(32) bf16_small_gemm_1w_kernel(
   }
 }
 
+// The same GEMM with all IT k-steps of a warp's weights loaded before the dependency wait (HIBANA_SMALL_GEMM_PF=1):
+// the weight stream (router 1 MB, in_ba 256 KB) is in flight under the producer's tail instead of one step at a
+// time after it. The MMAs and partial sums are the same, in the same order, so the output is bitwise the 1w kernel's.
+template <int NT, int SK, int IT>
+__global__ void __launch_bounds__(32) bf16_small_gemm_1w_pf_kernel(
+    float* __restrict__ partial, const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, int M, int N, int K) {
+  const int n0 = blockIdx.x * 16;
+  const int wy = blockIdx.y;
+  const int sk = wy >> 2;
+  const int warp = wy & 3;
+  const int lane = threadIdx.x;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int k_start = sk * (K / SK) + warp * 16;
+  const uint32_t* wr0 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g) * K);
+  const uint32_t* wr1 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g + 8) * K);
+  uint32_t a[IT][4];
+#pragma unroll
+  for (int i = 0; i < IT; ++i) {
+    const int kh = (k_start + 64 * i) >> 1;
+    a[i][0] = __ldcs(wr0 + kh + t);
+    a[i][1] = __ldcs(wr1 + kh + t);
+    a[i][2] = __ldcs(wr0 + kh + 4 + t);
+    a[i][3] = __ldcs(wr1 + kh + 4 + t);
+  }
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const uint32_t* xr[NT];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m = nt * 8 + g;
+    xr[nt] = (m < M) ? reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(m) * K) : nullptr;
+  }
+  float acc[NT][4];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f;
+  }
+#pragma unroll
+  for (int i = 0; i < IT; ++i) {
+    const int kh = (k_start + 64 * i) >> 1;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      uint32_t b0 = 0u, b1 = 0u;
+      if (xr[nt] != nullptr) {
+        b0 = xr[nt][kh + t];
+        b1 = xr[nt][kh + 4 + t];
+      }
+      mma_bf16_16x8x16(acc[nt], a[i][0], a[i][1], a[i][2], a[i][3], b0, b1);
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+  const size_t pbase = static_cast<size_t>(wy) * M * N;
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m0 = nt * 8 + (t << 1);
+    if (m0 < M) {
+      partial[pbase + static_cast<size_t>(m0) * N + n0 + g] = acc[nt][0];
+      partial[pbase + static_cast<size_t>(m0) * N + n0 + g + 8] = acc[nt][2];
+    }
+    if (m0 + 1 < M) {
+      partial[pbase + static_cast<size_t>(m0 + 1) * N + n0 + g] = acc[nt][1];
+      partial[pbase + static_cast<size_t>(m0 + 1) * N + n0 + g + 8] = acc[nt][3];
+    }
+  }
+}
+
 template <int SK>
 __global__ void __launch_bounds__(256) bf16_splitk_reduce_1w_kernel(
     const float* __restrict__ partial,
@@ -242,8 +309,14 @@ __global__ void __launch_bounds__(256) bf16_splitk_reduce_kernel(
 // Launches R warps (1 warp per row, 8 experts per lane -> ZERO __syncthreads() in the 20-pass ranking loop!).
 constexpr int kRouteC = 20;
 
+// FROM_PARTIAL: read the router GEMM's 16 [R, 256] fp32 partials (bf16_small_gemm_1w_kernel<*, 4>) and sum them in
+// bf16_splitk_reduce_1w_kernel<4>'s exact order, rounded to bf16: the logits the reduce would write, one launch fewer.
+// COMPACT: stage 3 ranks each candidate against the list of positive-score experts (<= R*K) instead of all 256; only
+// positive keys can outrank a positive key, ties still to the lower index, so the rank and the set are the same.
+template <bool FROM_PARTIAL, bool COMPACT>
 __global__ void __launch_bounds__(512) route_budget_256_kernel(
     const __nv_bfloat16* __restrict__ logits,
+    const float* __restrict__ partial,
     const int32_t* __restrict__ slots,
     int32_t* __restrict__ ids_out,
     float* __restrict__ w_out,
@@ -277,7 +350,23 @@ __global__ void __launch_bounds__(512) route_budget_256_kernel(
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const int e = j * 32 + lane;
-      const float v = __bfloat162float(logits[r * 256 + e]);
+      float v;
+      if constexpr (FROM_PARTIAL) {
+        const size_t T = static_cast<size_t>(R) * 256;
+        const size_t pi = static_cast<size_t>(r) * 256 + e;
+        float s = 0.0f;
+#pragma unroll
+        for (int sk = 0; sk < 4; ++sk) {
+          const float w0 = partial[(sk * 4 + 0) * T + pi];
+          const float w1 = partial[(sk * 4 + 1) * T + pi];
+          const float w2 = partial[(sk * 4 + 2) * T + pi];
+          const float w3 = partial[(sk * 4 + 3) * T + pi];
+          s += (w0 + w1) + (w2 + w3);
+        }
+        v = __bfloat162float(__float2bfloat16_rn(s));
+      } else {
+        v = __bfloat162float(logits[r * 256 + e]);
+      }
       vals[j] = v;
       mx = fmaxf(mx, v);
       uint32_t fbits = __float_as_uint(v);
@@ -326,6 +415,9 @@ __global__ void __launch_bounds__(512) route_budget_256_kernel(
   __syncthreads();
 
   // Stage 3: select budget set across 256 experts (threads 0..255).
+  float my_key = -1.0f;
+  bool incore = false;
+  int need = 0;
   if (tid < 256) {
     int cap = budget;
     if (per_request > 0) {
@@ -338,26 +430,64 @@ __global__ void __launch_bounds__(512) route_budget_256_kernel(
       }
       cap = min(budget, max(min_cap, per_request * reqs));
     }
-    const bool incore = ((s_core[tid >> 5] >> (tid & 31)) & 1u) != 0;
+    incore = ((s_core[tid >> 5] >> (tid & 31)) & 1u) != 0;
     int core_cnt = 0;
 #pragma unroll
     for (int w = 0; w < 8; ++w) core_cnt += __popc(s_core[w]);
-    const int need = cap - core_cnt;
-    const float my_key = (incore || s_score[tid] <= 0.0f) ? -1.0f : s_score[tid];
-    s_score[tid] = my_key;
-    __syncthreads();
-    int rank = 0;
-    if (my_key > 0.0f) {
-      for (int j = 0; j < 256; ++j) {
-        const float kj = s_score[j];
-        if (kj > my_key || (kj == my_key && j < tid)) ++rank;
-      }
+    need = cap - core_cnt;
+    my_key = (incore || s_score[tid] <= 0.0f) ? -1.0f : s_score[tid];
+  }
+  __syncthreads();  // every s_score read is done before it is overwritten / the list is built
+  if constexpr (COMPACT) {
+    __shared__ float s_lkey[256];
+    __shared__ int s_lidx[256];
+    __shared__ int s_wcnt[8];
+    uint32_t pmask = 0u;
+    if (tid < 256) {
+      pmask = __ballot_sync(0xffffffffu, my_key > 0.0f);
+      if (lane == 0) s_wcnt[warp] = __popc(pmask);
     }
-    const bool sel = incore || (my_key > 0.0f && rank < need);
-    const uint32_t mask = __ballot_sync(0xffffffffu, sel);
-    if (lane == 0) s_sel[warp] = mask;
-  } else {
     __syncthreads();
+    int n = 0, off = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const int c = s_wcnt[w];
+      if (w < warp) off += c;
+      n += c;
+    }
+    if (tid < 256 && my_key > 0.0f) {
+      const int at = off + __popc(pmask & ((1u << lane) - 1u));
+      s_lkey[at] = my_key;
+      s_lidx[at] = tid;
+    }
+    __syncthreads();
+    if (tid < 256) {
+      int rank = 0;
+      if (my_key > 0.0f) {
+        for (int j = 0; j < n; ++j) {
+          const float kj = s_lkey[j];
+          if (kj > my_key || (kj == my_key && s_lidx[j] < tid)) ++rank;
+        }
+      }
+      const bool sel = incore || (my_key > 0.0f && rank < need);
+      const uint32_t mask = __ballot_sync(0xffffffffu, sel);
+      if (lane == 0) s_sel[warp] = mask;
+    }
+  } else {
+    if (tid < 256) s_score[tid] = my_key;
+    __syncthreads();
+    if (tid < 256) {
+      int rank = 0;
+      if (my_key > 0.0f) {
+        for (int j = 0; j < 256; ++j) {
+          const float kj = s_score[j];
+          if (kj > my_key || (kj == my_key && j < tid)) ++rank;
+        }
+      }
+      const bool sel = incore || (my_key > 0.0f && rank < need);
+      const uint32_t mask = __ballot_sync(0xffffffffu, sel);
+      if (lane == 0) s_sel[warp] = mask;
+    }
   }
   __syncthreads();
 
@@ -691,16 +821,24 @@ torch::Tensor bf16_small_gemm(torch::Tensor x, torch::Tensor w) {
   const auto* wp = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
   const int total = M * N;
   const int rblocks = (total + 255) / 256;
+  const char* pf_env = std::getenv("HIBANA_SMALL_GEMM_PF");  // read per call; graphs capture it once
+  const bool pf = pf_env && pf_env[0] == '1';
   if (N <= 64 && K >= 1024) {
     auto partial = torch::empty({32, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
-    if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    if (pf && K == 2048) {
+      if (M <= 8) launch_pdl(bf16_small_gemm_1w_pf_kernel<1, 8, 4>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+      else launch_pdl(bf16_small_gemm_1w_pf_kernel<2, 8, 4>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    } else if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
     else launch_pdl(bf16_small_gemm_1w_kernel<2, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
     launch_pdl(bf16_splitk_reduce_1w_kernel<8>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else if (N <= 256 && K >= 1024) {
     auto partial = torch::empty({16, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
-    if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    if (pf && K == 2048) {
+      if (M <= 8) launch_pdl(bf16_small_gemm_1w_pf_kernel<1, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+      else launch_pdl(bf16_small_gemm_1w_pf_kernel<2, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    } else if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
     else launch_pdl(bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
     launch_pdl(bf16_splitk_reduce_1w_kernel<4>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else {
@@ -721,13 +859,52 @@ std::vector<torch::Tensor> route_budget_256(
   auto w = torch::empty({R, k}, logits.options().dtype(torch::kFloat32));
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   const int nthreads = (R > 8) ? 512 : 256;
-  launch_pdl(route_budget_256_kernel, dim3(1), dim3(nthreads), stream,
-             reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()),
+  const char* c_env = std::getenv("HIBANA_ROUTE_COMPACT");  // read per call; graphs capture it once
+  auto kern = (c_env && c_env[0] == '1') ? route_budget_256_kernel<false, true> : route_budget_256_kernel<false, false>;
+  launch_pdl(kern, dim3(1), dim3(nthreads), stream,
+             reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()), static_cast<const float*>(nullptr),
              slots ? slots->data_ptr<int32_t>() : nullptr,
              ids.data_ptr<int32_t>(), w.data_ptr<float>(),
              R, static_cast<int>(k), static_cast<int>(keep), static_cast<int>(budget),
              static_cast<int>(per_request), static_cast<int>(min_cap),
              static_cast<int>(steps), slots.has_value(), repeat);
+  return {ids, w};
+}
+
+// Router GEMM (x [R, 2048] @ w[256, 2048]^T, the 1w kernel's 16 partials) + route_budget reading the partials: the
+// same ids and weights as bf16_small_gemm + route_budget_256, without the split-K reduce launch. HIBANA_SMALL_GEMM_PF
+// picks the prefetching GEMM as bf16_small_gemm does.
+std::vector<torch::Tensor> router_route_256(
+    torch::Tensor x, torch::Tensor wt, int64_t k, int64_t keep, int64_t budget,
+    c10::optional<torch::Tensor> slots, int64_t steps, int64_t per_request, int64_t min_cap) {
+  const int R = static_cast<int>(x.size(0));
+  const int K = static_cast<int>(x.size(1));
+  const int N = static_cast<int>(wt.size(0));
+  TORCH_CHECK(R >= 1 && R <= 16 && N == 256 && K == 2048 && wt.size(1) == K && x.is_contiguous() && wt.is_contiguous()
+              && x.scalar_type() == torch::kBFloat16 && wt.scalar_type() == torch::kBFloat16 && k <= 8,
+              "router_route_256: constraints");
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  auto partial = torch::empty({16, R, N}, x.options().dtype(torch::kFloat32));
+  auto* pp = partial.data_ptr<float>();
+  const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  const auto* wp = reinterpret_cast<const __nv_bfloat16*>(wt.data_ptr());
+  const char* pf_env = std::getenv("HIBANA_SMALL_GEMM_PF");
+  const bool pf = pf_env && pf_env[0] == '1';
+  if (pf) {
+    if (R <= 8) launch_pdl(bf16_small_gemm_1w_pf_kernel<1, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+    else launch_pdl(bf16_small_gemm_1w_pf_kernel<2, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+  } else if (R <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+  else launch_pdl(bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+  auto ids = torch::empty({R, k}, x.options().dtype(torch::kInt32));
+  auto w = torch::empty({R, k}, x.options().dtype(torch::kFloat32));
+  const int nthreads = (R > 8) ? 512 : 256;
+  launch_pdl(route_budget_256_kernel<true, true>, dim3(1), dim3(nthreads), stream,
+             static_cast<const __nv_bfloat16*>(nullptr), static_cast<const float*>(pp),
+             slots ? slots->data_ptr<int32_t>() : nullptr,
+             ids.data_ptr<int32_t>(), w.data_ptr<float>(),
+             R, static_cast<int>(k), static_cast<int>(keep), static_cast<int>(budget),
+             static_cast<int>(per_request), static_cast<int>(min_cap),
+             static_cast<int>(steps), slots.has_value(), false);
   return {ids, w};
 }
 
@@ -991,6 +1168,7 @@ void fill_verify_1seq(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
+  m.def("router_route_256", &router_route_256);
   m.def("inject_combine_norm_cuda", &inject_combine_norm_cuda);
   m.def("moe_combine_pairs_2048", &moe_combine_pairs_2048);
   m.def("silu_mul_cuda", &silu_mul_cuda);

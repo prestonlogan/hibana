@@ -13,6 +13,8 @@ Two expert formats, never both resident:
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from hibana.engine.config import current
@@ -135,6 +137,16 @@ class MoeLayer:
         return self.expert_bytes + self.router.numel() * 2 + self.shared_gate_up.bytes + self.shared_down.bytes
 
     def route(self, x: torch.Tensor, ctx) -> tuple[torch.Tensor, torch.Tensor]:
+        if (self.keep and self.budget and ctx.mode in ("decode", "verify") and self.topk <= 8
+                and os.environ.get("HIBANA_ROUTE_FUSED") == "1" and x.is_cuda and x.dtype == torch.bfloat16
+                and 1 <= x.shape[0] <= 16 and tuple(self.router.shape) == (256, 2048)
+                and (self.w3 is not None or (getattr(self, "use_cuda_moe", False) and x.shape[0] <= 16))):
+            # router GEMM + route_budget without the split-K reduce launch: the same ids and weights (HIBANA_ROUTE_FUSED)
+            from hibana.kernels import flashnext_fast
+            slots, steps = (ctx.slots, 1) if ctx.mode == "decode" else (ctx.seq_slots, ctx.verify_steps)
+            return flashnext_fast.router_route_256(x.contiguous(), self.router, self.topk,
+                                                   self.guarantee(x.shape[0], steps), self.budget, slots, steps,
+                                                   self.per_request, self.MIN_CAP)
         if (x.is_cuda and x.dtype == torch.bfloat16 and 1 <= x.shape[0] <= 16
                 and self.router.shape[0] % 16 == 0 and x.shape[1] % 128 == 0):
             from hibana.kernels import flashnext_fast

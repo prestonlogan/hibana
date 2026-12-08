@@ -32,6 +32,12 @@ def route_budget_256(logits: torch.Tensor, k: int, keep: int, budget: int, slots
                                            int(steps), bool(repeat), int(per_request), int(min_cap)))
 
 
+def router_route_256(x: torch.Tensor, w: torch.Tensor, k: int, keep: int, budget: int, slots: torch.Tensor | None = None,
+                     steps: int = 1, per_request: int = 0, min_cap: int = 0):
+    return tuple(module().router_route_256(x.contiguous(), w.contiguous(), int(k), int(keep), int(budget), slots,
+                                           int(steps), int(per_request), int(min_cap)))
+
+
 def inject_combine_norm_cuda(hyper: torch.Tensor, block: torch.Tensor, inj, hc: int, hidden: int,
                              weight: torch.Tensor, eps: float, need_amax: bool = True):
     if isinstance(inj, tuple):
