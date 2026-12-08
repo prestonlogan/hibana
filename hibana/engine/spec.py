@@ -255,6 +255,8 @@ class SpecDecoder:
             self.verify_depths = self.depth_policy.verify_depths
         self._ngram_extra_depth = (self._ngram_len if (self._ngram_len > 0 and self._ngram_len not in self.verify_depths) else 0)
         self.width_graphs = {}
+        self._ngram_pinned = os.environ.get("HIBANA_NGRAM_PINNED") == "1"
+        self._ngram_host = None
         self.device = executor.device
         n = executor.max_batch
         ssm_shape = executor.state_pool.ssm_all.shape[2:]
@@ -548,7 +550,17 @@ class SpecDecoder:
             copied = copied[:k] + [copied[-1]] * max(0, k - len(copied))
             if hasattr(self.proposer, "_feedback_enabled"):
                 self.proposer._feedback_enabled = ex.use_graphs
-            proposal = Proposal(torch.tensor([copied[:k]], dtype=torch.int64, device=d))
+            if self._ngram_pinned and d.type == "cuda":
+                # HIBANA_NGRAM_PINNED=1: a pageable host->device copy waits for the stream to drain (the previous
+                # round's accept writes), so the host plans the verify only after the GPU went idle. A pinned staging
+                # row copies without that wait. Reused safely: the next fill follows this round's accept readback.
+                buf = self._ngram_host
+                if buf is None or buf.shape[1] < k:
+                    buf = self._ngram_host = torch.empty((1, max(k, 16)), dtype=torch.int64, pin_memory=True)
+                buf[0, :k] = torch.tensor(copied[:k], dtype=torch.int64)
+                proposal = Proposal(buf[:, :k].to(d, non_blocking=True))
+            else:
+                proposal = Proposal(torch.tensor([copied[:k]], dtype=torch.int64, device=d))
             self.ngram_hits += 1
             self.ngram_proposed += k
             self._last_was_ngram = True
