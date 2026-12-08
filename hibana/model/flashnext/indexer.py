@@ -199,12 +199,15 @@ class FlashNextIndexer:
         if pages.device.type != "cuda":
             flat = torch.from_numpy(index).to(pages.device)
         else:
-            buf, event = FlashNextIndexer._staging.get(pages.device, (None, None))
-            if buf is None or buf.numel() < index.size:
-                buf, event = torch.empty(max(index.size, 1 << 16), dtype=torch.int64, pin_memory=True), torch.cuda.Event()
-                FlashNextIndexer._staging[pages.device] = (buf, event)
-            else:
-                event.synchronize()  # the previous upload has read the buffer
+            ring = FlashNextIndexer._staging.get(pages.device)
+            if ring is None or ring[0][0][0].numel() < index.size:
+                cap = max(index.size, 1 << 16)
+                ring = ([(torch.empty(cap, dtype=torch.int64, pin_memory=True), torch.cuda.Event()) for _ in range(4)], 0)
+                FlashNextIndexer._staging[pages.device] = ring
+            slots, idx = ring
+            buf, event = slots[idx]
+            FlashNextIndexer._staging[pages.device] = (slots, (idx + 1) & 3)
+            event.synchronize()  # 4-deep ring: previous use of this slot completed 3 rounds ago (no stall!)
             buf[:index.size].numpy()[:] = index.reshape(-1)
             flat = buf[:index.size].to(pages.device, non_blocking=True)
             event.record()

@@ -438,10 +438,26 @@ class ParallelProposer:
         return self.cache_identity, export, import_
 
     def _plan(self, wrapper, histories, batch, s):
-        lengths = [len(p) for p in histories]
-        indptr = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0).tolist()), dtype=torch.int32)
-        self.planner.paged_prefill(wrapper, torch.arange(0, (batch + 1) * s, s, dtype=torch.int32), indptr,
-                                   torch.cat(histories).to(torch.int32), torch.ones(batch, dtype=torch.int32), causal=False, guard=False)
+        cache = getattr(self, "_plan_host_cache", None)
+        if cache is None:
+            cache = self._plan_host_cache = {}
+        entry = cache.get((batch, s))
+        if entry is None:
+            entry = (torch.arange(0, (batch + 1) * s, s, dtype=torch.int32),
+                     torch.zeros(batch + 1, dtype=torch.int32),
+                     torch.ones(batch, dtype=torch.int32))
+            cache[(batch, s)] = entry
+        qo, indptr, last_len = entry
+        if batch == 1:
+            indptr[1] = histories[0].shape[0]
+            kv_idx = histories[0].to(torch.int32)
+        else:
+            acc = 0
+            for i, p in enumerate(histories):
+                acc += p.shape[0]
+                indptr[i + 1] = acc
+            kv_idx = torch.cat(histories).to(torch.int32)
+        self.planner.paged_prefill(wrapper, qo, indptr, kv_idx, last_len, causal=False, guard=False)
 
     def propose(self, requests, pages, inputs, *, graphs, depth=None):
         """[batch, d] drafts from one block of the anchor and d masked positions (depth: the round's verify depth, else k)."""
@@ -469,14 +485,30 @@ class ParallelProposer:
         if getattr(self.model, 'uses_context_anchor', False):
             states = [self._state(req) for req in requests]
             anchor_features = self.features[[state.slot for state in states], [(state.end - 1) % self.window for state in states]]
+        sampled = any(not r.params.greedy for r in requests)
         if graphs and self.graphs is not None:
             extra = {'anchor_features': anchor_features} if anchor_features is not None else {}
+            if device.type == 'cuda':
+                from hibana.engine import sampling_rng
+                w = self.sample_width
+                if sampled:
+                    lp = [[max(r.params.temperature, 1e-6), r.params.top_k if 0 < r.params.top_k < w else 0,
+                           r.params.top_p, float(r.params.greedy)] for r in requests]
+                    lr = [[r.rng_seed, o] for r, o in zip(requests, sampling_rng.offsets(requests, sampling_rng.DRAFT))]
+                    hidden, candidates, scores, tokens_s, laws = self.graphs.run(
+                        tokens, positions, torch.cat(write), histories, lat_params=lp, lat_rng=lr, **extra)
+                    return Proposal(tokens_s, acceptance=self.acceptance(candidates, scores, tokens_s) if self.score_drafts else None,
+                                    probabilities=laws, support=candidates)
+                lp = [[1.0, 0.0, 1.0, 1.0] for _ in requests]
+                lr = [[0, 0] for _ in requests]
+                hidden, candidates, scores, tokens_g, _ = self.graphs.run(
+                    tokens, positions, torch.cat(write), histories, lat_params=lp, lat_rng=lr, **extra)
+                return Proposal(tokens_g, acceptance=self.acceptance(candidates, scores, tokens_g) if self.score_drafts else None)
             hidden, candidates, scores = self.graphs.run(tokens, positions, torch.cat(write), histories, **extra)
         else:
             self._plan(self.attention, histories, batch, s)
             hidden = self.model.forward(tokens, positions, torch.cat(write), self.caches, self.attention)[:, 1:]
             candidates, scores = self.select(hidden, inputs.tokens, anchor_features)
-        sampled = any(not r.params.greedy for r in requests)
         if not sampled:
             from hibana.kernels.draft_selection import greedy_lattice
             tokens = greedy_lattice(candidates, scores)

@@ -48,6 +48,8 @@ class FlashNextGdn(GatedDeltaNet):
         self.out = TrunkLinear.load(w, [f"{prefix}.out_proj.weight"], device, precision, ROW_PARALLEL)
         self._scratch_conv = None
         self._scratch_ssm = None
+        self._ev_fork = torch.cuda.Event() if device.type == "cuda" else None
+        self._ev_join = torch.cuda.Event() if device.type == "cuda" else None
 
     @property
     def bytes(self) -> int:
@@ -76,6 +78,22 @@ class FlashNextGdn(GatedDeltaNet):
 
     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
         rows = x.reshape(-1, x.shape[-1]).shape[0]
+        if self.in_qkvz is not None and x.is_cuda and rows <= 16 and self._ev_fork is not None:
+            from hibana.model.flashnext.moe import MoeLayer
+            aux_stream = getattr(MoeLayer, "_aux_streams", {}).get(x.device)
+            if aux_stream is not None:
+                main_stream = torch.cuda.current_stream(x.device)
+                x.record_stream(aux_stream)
+                self._ev_fork.record(main_stream)
+                aux_stream.wait_event(self._ev_fork)
+                with torch.cuda.stream(aux_stream):
+                    b, a = self._project_ba(x)
+                b.record_stream(main_stream)
+                a.record_stream(main_stream)
+                self._ev_join.record(aux_stream)
+                mixed_qkv, z = self.in_qkvz.split2(x, self.conv_dim, self.value_dim)
+                main_stream.wait_event(self._ev_join)
+                return mixed_qkv, z, b, a
         if self.in_qkvz is not None:
             mixed_qkv, z = self.in_qkvz.split2(x, self.conv_dim, self.value_dim)
         elif self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows):

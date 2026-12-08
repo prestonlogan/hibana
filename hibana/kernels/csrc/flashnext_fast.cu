@@ -104,6 +104,7 @@ __global__ void __launch_bounds__(128) bf16_small_gemm_splitk_kernel(
     smem[warp][g + 8][m0 + 1] = acc[nt][3];
   }
   __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
   for (int idx = threadIdx.x; idx < M * 16; idx += 128) {
     const int c = idx & 15;
@@ -114,6 +115,110 @@ __global__ void __launch_bounds__(128) bf16_small_gemm_splitk_kernel(
     } else {
       partial[(static_cast<size_t>(sk) * M + r) * N + n0 + c] = sum;
     }
+  }
+}
+
+// 1-warp-per-block (32 threads, zero SMEM, zero __syncthreads) bit-exact BF16 small GEMM:
+// Splits each original SK block's 4 warps into 4 independent blocks (64 blocks for in_ba N=32 vs 16;
+// 256 blocks for router N=256 vs 64), reduced in the exact ((w0+w1)+(w2+w3)) tree for 0-ULP parity!
+template <int NT, int SK>
+__global__ void __launch_bounds__(32) bf16_small_gemm_1w_kernel(
+    float* __restrict__ partial,  // [SK * 4, M, N]
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    int M, int N, int K) {
+  const int n0 = blockIdx.x * 16;
+  const int wy = blockIdx.y;      // 0 .. SK*4 - 1
+  const int sk = wy >> 2;         // 0 .. SK - 1
+  const int warp = wy & 3;        // 0 .. 3
+  const int lane = threadIdx.x;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int k_per_sk = K / SK;
+  const int k_begin = sk * k_per_sk;
+  const int k_end = k_begin + k_per_sk;
+
+  const uint32_t* wr0 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g) * K);
+  const uint32_t* wr1 = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(n0 + g + 8) * K);
+
+  const int k_start = k_begin + warp * 16;
+  uint32_t a0_cur = __ldcs(wr0 + (k_start >> 1) + t);
+  uint32_t a1_cur = __ldcs(wr1 + (k_start >> 1) + t);
+  uint32_t a2_cur = __ldcs(wr0 + (k_start >> 1) + 4 + t);
+  uint32_t a3_cur = __ldcs(wr1 + (k_start >> 1) + 4 + t);
+
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+
+  const uint32_t* xr[NT];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m = nt * 8 + g;
+    xr[nt] = (m < M) ? reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(m) * K) : nullptr;
+  }
+
+  float acc[NT][4];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f;
+  }
+
+  for (int k = k_start; k < k_end; k += 64) {
+    const int kh = k >> 1;
+    uint32_t a0_nxt = 0u, a1_nxt = 0u, a2_nxt = 0u, a3_nxt = 0u;
+    if (k + 64 < k_end) {
+      const int kn = (k + 64) >> 1;
+      a0_nxt = __ldcs(wr0 + kn + t);
+      a1_nxt = __ldcs(wr1 + kn + t);
+      a2_nxt = __ldcs(wr0 + kn + 4 + t);
+      a3_nxt = __ldcs(wr1 + kn + 4 + t);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      uint32_t b0 = 0u, b1 = 0u;
+      if (xr[nt] != nullptr) {
+        b0 = xr[nt][kh + t];
+        b1 = xr[nt][kh + 4 + t];
+      }
+      mma_bf16_16x8x16(acc[nt], a0_cur, a1_cur, a2_cur, a3_cur, b0, b1);
+    }
+    a0_cur = a0_nxt; a1_cur = a1_nxt; a2_cur = a2_nxt; a3_cur = a3_nxt;
+  }
+
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+  const size_t pbase = static_cast<size_t>(wy) * M * N;
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+    const int m0 = nt * 8 + (t << 1);
+    if (m0 < M) {
+      partial[pbase + static_cast<size_t>(m0) * N + n0 + g] = acc[nt][0];
+      partial[pbase + static_cast<size_t>(m0) * N + n0 + g + 8] = acc[nt][2];
+    }
+    if (m0 + 1 < M) {
+      partial[pbase + static_cast<size_t>(m0 + 1) * N + n0 + g] = acc[nt][1];
+      partial[pbase + static_cast<size_t>(m0 + 1) * N + n0 + g + 8] = acc[nt][3];
+    }
+  }
+}
+
+template <int SK>
+__global__ void __launch_bounds__(256) bf16_splitk_reduce_1w_kernel(
+    const float* __restrict__ partial,
+    __nv_bfloat16* __restrict__ out,
+    int total) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int idx = blockIdx.x * 256 + threadIdx.x;
+  if (idx < total) {
+    float s = 0.0f;
+#pragma unroll
+    for (int sk = 0; sk < SK; ++sk) {
+      const float w0 = partial[static_cast<size_t>(sk * 4 + 0) * total + idx];
+      const float w1 = partial[static_cast<size_t>(sk * 4 + 1) * total + idx];
+      const float w2 = partial[static_cast<size_t>(sk * 4 + 2) * total + idx];
+      const float w3 = partial[static_cast<size_t>(sk * 4 + 3) * total + idx];
+      s += (w0 + w1) + (w2 + w3);
+    }
+    out[idx] = __float2bfloat16_rn(s);
   }
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
@@ -301,16 +406,23 @@ __global__ void __launch_bounds__(256) inject_norm_cuda_kernel(
     __nv_bfloat16* __restrict__ norm_out,
     float* __restrict__ amax_out,
     int H, int hc, int K, float eps, bool do_gemv) {
-  asm volatile("griddepcontrol.wait;\n" ::: "memory");
   const int t = blockIdx.x;
   const int s = blockIdx.y;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
+  // Overlap inj GEMV (x_in @ wi^T) and constant weight prefetch with producer tail before waiting for block_out/hyper/inj_logits!
   __shared__ float sw[8];
   __shared__ float s_inj;
   __shared__ float s_inv;
+  const size_t wbase = static_cast<size_t>(s) * H;
+  uint2 wv_pre[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int col = (i * 256 + tid) * 4;
+    wv_pre[i] = *reinterpret_cast<const uint2*>(weight + wbase + col);
+  }
   float inj;
   if (do_gemv) {
     float dot = 0.0f;
@@ -337,14 +449,15 @@ __global__ void __launch_bounds__(256) inject_norm_cuda_kernel(
     }
     __syncthreads();
     inj = s_inj;
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
   } else {
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
     inj = __bfloat162float(inj_logits[t * hc + s]);
   }
 
   const float g = 2.0f / (1.0f + expf(-inj));
   const size_t base = static_cast<size_t>(t) * hc * H + static_cast<size_t>(s) * H;
   const size_t bbase = static_cast<size_t>(t) * H;
-  const size_t wbase = static_cast<size_t>(s) * H;
 
   // H = 2048 -> 8 elements (two uint2 = 4 bf16x2) per thread, held in registers!
   float vals[8];
@@ -390,7 +503,7 @@ __global__ void __launch_bounds__(256) inject_norm_cuda_kernel(
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const int col = (i * 256 + tid) * 4;
-    const uint2 wv = *reinterpret_cast<const uint2*>(weight + wbase + col);
+    const uint2 wv = wv_pre[i];
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
     __nv_bfloat162 n2[2];
     n2[0] = __floats2bfloat162_rn(vals[i * 4 + 0] * inv_rms * (1.0f + __low2float(w2[0])),
@@ -398,22 +511,26 @@ __global__ void __launch_bounds__(256) inject_norm_cuda_kernel(
     n2[1] = __floats2bfloat162_rn(vals[i * 4 + 2] * inv_rms * (1.0f + __low2float(w2[1])),
                                   vals[i * 4 + 3] * inv_rms * (1.0f + __high2float(w2[1])));
     *reinterpret_cast<uint2*>(norm_out + base + col) = *reinterpret_cast<const uint2*>(n2);
-    amax = fmaxf(amax, fabsf(__low2float(n2[0])));
-    amax = fmaxf(amax, fabsf(__high2float(n2[0])));
-    amax = fmaxf(amax, fabsf(__low2float(n2[1])));
-    amax = fmaxf(amax, fabsf(__high2float(n2[1])));
+    if (amax_out != nullptr) {
+      amax = fmaxf(amax, fabsf(__low2float(n2[0])));
+      amax = fmaxf(amax, fabsf(__high2float(n2[0])));
+      amax = fmaxf(amax, fabsf(__low2float(n2[1])));
+      amax = fmaxf(amax, fabsf(__high2float(n2[1])));
+    }
   }
 
+  if (amax_out != nullptr) {
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-  if (lane == 0) sw[warp] = amax;
-  __syncthreads();
-  if (warp == 0) {
-    float v = (lane < 8) ? sw[lane] : 0.0f;
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    if (lane == 0) amax_out[t * hc + s] = v;
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if (lane == 0) sw[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+      float v = (lane < 8) ? sw[lane] : 0.0f;
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+      if (lane == 0) amax_out[t * hc + s] = v;
+    }
   }
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
@@ -430,7 +547,7 @@ __global__ void __launch_bounds__(256) moe_combine_pairs_2048_kernel(
     const __nv_bfloat16* __restrict__ gate_w_bf16,
     __nv_bfloat16* __restrict__ out,
     int e_lo, int e_n, int topk, bool is_bf16, bool gate_fp32) {
-  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Overlap gate dot (x @ gate_w) and all expert pair sums (already ready from w3_moe) under shared_down's tail!
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -480,6 +597,8 @@ __global__ void __launch_bounds__(256) moe_combine_pairs_2048_kernel(
   __syncthreads();
   const float g_val = s_gate;
 
+  // Wait for w3_moe fc2 (pairs) before reading y_fp32/y_bf16; gate dot (x @ gate_w) & ids/weights overlapped fc2's tail!
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   for (int k = 0; k < topk; ++k) {
     const float wk = s_w[k];
@@ -573,17 +692,17 @@ torch::Tensor bf16_small_gemm(torch::Tensor x, torch::Tensor w) {
   const int total = M * N;
   const int rblocks = (total + 255) / 256;
   if (N <= 64 && K >= 1024) {
-    auto partial = torch::empty({8, M, N}, x.options().dtype(torch::kFloat32));
+    auto partial = torch::empty({32, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
-    if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 8>, dim3(N / 16, 8), dim3(128), stream, pp, op, xp, wp, M, N, K);
-    else launch_pdl(bf16_small_gemm_splitk_kernel<2, 8>, dim3(N / 16, 8), dim3(128), stream, pp, op, xp, wp, M, N, K);
-    launch_pdl(bf16_splitk_reduce_kernel<8>, dim3(rblocks), dim3(256), stream, pp, op, total);
+    if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    else launch_pdl(bf16_small_gemm_1w_kernel<2, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    launch_pdl(bf16_splitk_reduce_1w_kernel<8>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else if (N <= 256 && K >= 1024) {
-    auto partial = torch::empty({4, M, N}, x.options().dtype(torch::kFloat32));
+    auto partial = torch::empty({16, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
-    if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 4>, dim3(N / 16, 4), dim3(128), stream, pp, op, xp, wp, M, N, K);
-    else launch_pdl(bf16_small_gemm_splitk_kernel<2, 4>, dim3(N / 16, 4), dim3(128), stream, pp, op, xp, wp, M, N, K);
-    launch_pdl(bf16_splitk_reduce_kernel<4>, dim3(rblocks), dim3(256), stream, pp, op, total);
+    if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    else launch_pdl(bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    launch_pdl(bf16_splitk_reduce_1w_kernel<4>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else {
     if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 1>, dim3(N / 16, 1), dim3(128), stream, nullptr, op, xp, wp, M, N, K);
     else launch_pdl(bf16_small_gemm_splitk_kernel<2, 1>, dim3(N / 16, 1), dim3(128), stream, nullptr, op, xp, wp, M, N, K);
@@ -616,13 +735,14 @@ std::vector<torch::Tensor> inject_combine_norm_cuda(
     torch::Tensor hyper, torch::Tensor block_out,
     c10::optional<torch::Tensor> inj_logits,
     c10::optional<torch::Tensor> x_in, c10::optional<torch::Tensor> wi,
-    torch::Tensor weight, int64_t hc, int64_t hidden, double eps) {
+    torch::Tensor weight, int64_t hc, int64_t hidden, double eps, bool need_amax) {
   const int T = static_cast<int>(hyper.size(0));
   TORCH_CHECK(hidden == 2048 && hyper.is_contiguous() && block_out.is_contiguous() && weight.is_contiguous(),
               "inject_combine_norm_cuda: H=2048 contiguous BF16");
   auto y = torch::empty_like(hyper);
   auto normed = torch::empty_like(hyper);
-  auto amax = torch::empty({T * hc}, hyper.options().dtype(torch::kFloat32));
+  auto amax = need_amax ? torch::empty({T * hc}, hyper.options().dtype(torch::kFloat32))
+                        : torch::empty({0}, hyper.options().dtype(torch::kFloat32));
   const bool do_gemv = x_in.has_value() && wi.has_value();
   const int K = do_gemv ? static_cast<int>(x_in->size(1)) : 0;
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
@@ -635,7 +755,7 @@ std::vector<torch::Tensor> inject_combine_norm_cuda(
              reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
              reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
              reinterpret_cast<__nv_bfloat16*>(normed.data_ptr()),
-             amax.data_ptr<float>(),
+             need_amax ? amax.data_ptr<float>() : nullptr,
              static_cast<int>(hidden), static_cast<int>(hc), K, static_cast<float>(eps), do_gemv);
   return {y, normed, amax};
 }
@@ -675,10 +795,207 @@ torch::Tensor silu_mul_cuda(torch::Tensor gu) {
   return out;
 }
 
+// Fused 1-launch GPU 3-gram PLE hash + resident table gather directly into side.ple_rows[:B*(k+1)].
+// Replaces 10 eager PyTorch ops per round with 1 launch (<5 us, 100% bit-exact with Python floor remainder).
+__global__ void __launch_bounds__(128) ple_verify_gather_kernel(
+    const int64_t* __restrict__ hp,        // [B, 3]: h0, h1, pending
+    const int64_t* __restrict__ drafts,    // [B, k] (int64)
+    const int64_t* __restrict__ mult,      // [3]
+    const int64_t* __restrict__ sizes,     // [heads]
+    const int64_t* __restrict__ offsets,   // [heads]
+    const uint8_t* __restrict__ table,     // [n_rows, row_bytes]
+    uint8_t* __restrict__ out,             // [B * (k + 1), heads, row_bytes]
+    int B, int k, int heads, int hpn, int64_t eos, int64_t base, int row_bytes) {
+  const int row = blockIdx.x;  // 0 .. B*(k+1)-1
+  const int h = blockIdx.y;    // 0 .. heads-1
+  const int s_len = k + 1;
+  const int b = row / s_len;
+  const int j = row % s_len;
+
+  auto tok_at = [&](int idx) -> int64_t {
+    return (idx < 3) ? hp[b * 3 + idx] : drafts[b * k + (idx - 3)];
+  };
+  const int64_t cur = tok_at(j + 2);
+  const int64_t b1 = tok_at(j + 1);
+  int64_t b2 = tok_at(j);
+  if (b1 == eos || b2 == eos) b2 = eos;
+
+  uint64_t umix = (static_cast<uint64_t>(cur) * static_cast<uint64_t>(mult[0]))
+                ^ (static_cast<uint64_t>(b1) * static_cast<uint64_t>(mult[1]));
+  if (h >= hpn) umix ^= (static_cast<uint64_t>(b2) * static_cast<uint64_t>(mult[2]));
+  const int64_t mix = static_cast<int64_t>(umix);
+  const int64_t mod = sizes[h];
+  int64_t rem = mix % mod;
+  if (rem < 0) rem += mod;
+  const int64_t tidx = rem + offsets[h] - base;
+
+  const uint8_t* src = table + static_cast<size_t>(tidx) * row_bytes;
+  uint8_t* dst = out + (static_cast<size_t>(row) * heads + h) * row_bytes;
+  const int vec = row_bytes >> 4;
+  const uint4* src4 = reinterpret_cast<const uint4*>(src);
+  uint4* dst4 = reinterpret_cast<uint4*>(dst);
+  for (int i = threadIdx.x; i < vec; i += blockDim.x) dst4[i] = src4[i];
+  for (int i = (vec << 4) + threadIdx.x; i < row_bytes; i += blockDim.x) dst[i] = src[i];
+}
+
+void ple_verify_gather(
+    torch::Tensor hp, torch::Tensor drafts,
+    torch::Tensor mult, torch::Tensor sizes, torch::Tensor offsets,
+    torch::Tensor table, torch::Tensor out,
+    int64_t hpn, int64_t eos, int64_t base) {
+  const int B = static_cast<int>(drafts.size(0));
+  const int k = static_cast<int>(drafts.size(1));
+  const int heads = static_cast<int>(sizes.size(0));
+  const int row_bytes = static_cast<int>(table.size(1));
+  auto d64 = (drafts.scalar_type() == torch::kInt64) ? drafts.contiguous() : drafts.to(torch::kInt64).contiguous();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  ple_verify_gather_kernel<<<dim3(B * (k + 1), heads), dim3(128), 0, stream>>>(
+      hp.data_ptr<int64_t>(), d64.data_ptr<int64_t>(),
+      mult.data_ptr<int64_t>(), sizes.data_ptr<int64_t>(), offsets.data_ptr<int64_t>(),
+      table.data_ptr<uint8_t>(), out.data_ptr<uint8_t>(),
+      B, k, heads, static_cast<int>(hpn), eos, base, row_bytes);
+}
+
+__global__ void __launch_bounds__(128) ple_verify_gather_1seq_kernel(
+    int64_t h0, int64_t h1, int64_t pending,
+    const int64_t* __restrict__ drafts,    // [1, k]
+    const int64_t* __restrict__ mult,      // [3]
+    const int64_t* __restrict__ sizes,     // [heads]
+    const int64_t* __restrict__ offsets,   // [heads]
+    const uint8_t* __restrict__ table,     // [rows_in_shard, row_bytes]
+    uint8_t* __restrict__ out,             // [k + 1, heads, row_bytes]
+    int k, int heads, int hpn, int64_t eos, int64_t base, int row_bytes) {
+  const int j = blockIdx.x;
+  const int h = blockIdx.y;
+  auto tok_at = [&](int idx) -> int64_t {
+    if (idx == 0) return h0;
+    if (idx == 1) return h1;
+    if (idx == 2) return pending;
+    return drafts[idx - 3];
+  };
+  const int64_t cur = tok_at(j + 2);
+  const int64_t b1 = tok_at(j + 1);
+  int64_t b2 = tok_at(j);
+  if (b1 == eos || b2 == eos) b2 = eos;
+
+  uint64_t umix = (static_cast<uint64_t>(cur) * static_cast<uint64_t>(mult[0]))
+                ^ (static_cast<uint64_t>(b1) * static_cast<uint64_t>(mult[1]));
+  if (h >= hpn) umix ^= (static_cast<uint64_t>(b2) * static_cast<uint64_t>(mult[2]));
+  const int64_t mix = static_cast<int64_t>(umix);
+  const int64_t mod = sizes[h];
+  int64_t rem = mix % mod;
+  if (rem < 0) rem += mod;
+  const int64_t tidx = rem + offsets[h] - base;
+
+  const uint4* src = reinterpret_cast<const uint4*>(table + tidx * static_cast<size_t>(row_bytes));
+  uint4* dst = reinterpret_cast<uint4*>(out + (static_cast<size_t>(j) * heads + h) * row_bytes);
+  const int n16 = row_bytes >> 4;
+  for (int i = threadIdx.x; i < n16; i += 128) {
+    dst[i] = src[i];
+  }
+}
+
+void ple_verify_gather_1seq(
+    int64_t h0, int64_t h1, int64_t pending,
+    torch::Tensor drafts,
+    torch::Tensor mult, torch::Tensor sizes, torch::Tensor offsets,
+    torch::Tensor table, torch::Tensor out,
+    int64_t hpn, int64_t eos, int64_t base) {
+  const int k = static_cast<int>(drafts.size(1));
+  const int heads = static_cast<int>(sizes.size(0));
+  const int row_bytes = static_cast<int>(table.size(1));
+  TORCH_CHECK(drafts.size(0) == 1 && drafts.is_contiguous() && drafts.scalar_type() == torch::kInt64 && (row_bytes & 15) == 0,
+              "ple_verify_gather_1seq: constraints");
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  ple_verify_gather_1seq_kernel<<<dim3(k + 1, heads), dim3(128), 0, stream>>>(
+      h0, h1, pending, drafts.data_ptr<int64_t>(),
+      mult.data_ptr<int64_t>(), sizes.data_ptr<int64_t>(), offsets.data_ptr<int64_t>(),
+      table.data_ptr<uint8_t>(), out.data_ptr<uint8_t>(),
+      k, heads, static_cast<int>(hpn), eos, base, row_bytes);
+}
+
+__global__ void __launch_bounds__(256) qsa_static_rows_1seq_kernel(
+    const int32_t* __restrict__ pages,
+    int32_t* __restrict__ members_out,  // [n, ratio]
+    int32_t* __restrict__ writes_out,   // [n]
+    int first, int n, int ratio) {
+  const int idx = blockIdx.x * 256 + threadIdx.x;
+  const int total = n * ratio;
+  if (idx < total) {
+    const int row = idx / ratio;
+    const int c = idx % ratio;
+    const int pos = first + row;
+    const int m = pos - (ratio - 1 - c);
+    members_out[idx] = pages[m > 0 ? m : 0];
+  }
+  if (idx < n) {
+    const int pos = first + idx;
+    writes_out[idx] = ((pos % ratio) == (ratio - 1)) ? pages[pos] : 0;
+  }
+}
+
+void qsa_static_rows_1seq(
+    torch::Tensor pages, int64_t first, int64_t n, int64_t ratio,
+    torch::Tensor members_out, torch::Tensor writes_out) {
+  TORCH_CHECK(pages.is_cuda() && pages.is_contiguous() && pages.scalar_type() == torch::kInt32,
+              "qsa_static_rows_1seq: pages must be contiguous CUDA int32");
+  TORCH_CHECK(members_out.is_cuda() && members_out.is_contiguous() && members_out.scalar_type() == torch::kInt32,
+              "qsa_static_rows_1seq: members_out");
+  TORCH_CHECK(writes_out.is_cuda() && writes_out.is_contiguous() && writes_out.scalar_type() == torch::kInt32,
+              "qsa_static_rows_1seq: writes_out");
+  const int total = static_cast<int>(n * ratio);
+  const int blocks = (total + 255) / 256;
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  qsa_static_rows_1seq_kernel<<<dim3(blocks > 0 ? blocks : 1), dim3(256), 0, stream>>>(
+      pages.data_ptr<int32_t>(), members_out.data_ptr<int32_t>(), writes_out.data_ptr<int32_t>(),
+      static_cast<int>(first), static_cast<int>(n), static_cast<int>(ratio));
+}
+
+__global__ void __launch_bounds__(32) fill_verify_1seq_kernel(
+    const int64_t* __restrict__ drafts,    // [1, k]
+    const int32_t* __restrict__ new_pages, // [s_len]
+    int64_t pending_tok, int64_t pos0, int64_t rope_delta, int32_t slot, int s_len,
+    int64_t* __restrict__ out_tokens,
+    int64_t* __restrict__ out_pos,
+    int64_t* __restrict__ out_rope,
+    int32_t* __restrict__ out_pages,
+    int32_t* __restrict__ out_slots) {
+  const int j = threadIdx.x;
+  if (j < s_len) {
+    out_tokens[j] = (j == 0) ? pending_tok : drafts[j - 1];
+    const int64_t p = pos0 + j;
+    out_pos[j] = p;
+    if (out_rope != nullptr) out_rope[j] = p + rope_delta;
+    out_pages[j] = new_pages[j];
+  }
+  if (j == 0) out_slots[0] = slot;
+}
+
+void fill_verify_1seq(
+    torch::Tensor drafts, torch::Tensor new_pages,
+    int64_t pending_tok, int64_t pos0, int64_t rope_delta, int64_t slot, int64_t s_len,
+    torch::Tensor out_tokens, torch::Tensor out_pos,
+    c10::optional<torch::Tensor> out_rope, torch::Tensor out_pages, torch::Tensor out_slots) {
+  TORCH_CHECK(s_len >= 1 && s_len <= 32 && drafts.is_contiguous() && drafts.scalar_type() == torch::kInt64
+              && new_pages.is_contiguous() && new_pages.scalar_type() == torch::kInt32,
+              "fill_verify_1seq: constraints");
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  fill_verify_1seq_kernel<<<dim3(1), dim3(32), 0, stream>>>(
+      drafts.data_ptr<int64_t>(), new_pages.data_ptr<int32_t>(),
+      pending_tok, pos0, rope_delta, static_cast<int32_t>(slot), static_cast<int>(s_len),
+      out_tokens.data_ptr<int64_t>(), out_pos.data_ptr<int64_t>(),
+      out_rope ? out_rope->data_ptr<int64_t>() : nullptr,
+      out_pages.data_ptr<int32_t>(), out_slots.data_ptr<int32_t>());
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
   m.def("inject_combine_norm_cuda", &inject_combine_norm_cuda);
   m.def("moe_combine_pairs_2048", &moe_combine_pairs_2048);
   m.def("silu_mul_cuda", &silu_mul_cuda);
+  m.def("ple_verify_gather", &ple_verify_gather);
+  m.def("ple_verify_gather_1seq", &ple_verify_gather_1seq);
+  m.def("qsa_static_rows_1seq", &qsa_static_rows_1seq);
+  m.def("fill_verify_1seq", &fill_verify_1seq);
 }

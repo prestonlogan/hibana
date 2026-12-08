@@ -483,6 +483,11 @@ class SpecDecoder:
         # ---- verify ----
         # The verified block starts with the last emitted token, which is the
         # pending token uploaded above.
+        if b_sz == 1 and ex.use_graphs and d.type == "cuda" and new_pages_flat.dtype == torch.int32 and new_pages_flat.is_contiguous():
+            r0 = reqs[0]
+            kv_all = [ex.state.step_pages(r0)[:r0.committed_len + s_len]]
+            return Verification(list(reqs), proposal, sampled, None, None, new_pages_flat,
+                                slots_t, kv_all, t0, t1, drafted_host, rope_positions=None)
         tokens_v = torch.cat([toks_t.unsqueeze(1), y], dim=1).reshape(-1)
         positions = torch.cat([torch.arange(r.context_len - 1, r.context_len - 1 + s_len, device=d) for r in reqs])
         kv_indptr = [0]
@@ -625,6 +630,12 @@ class SpecDecoder:
                                                                         self._cells(b_sz, s_len, k))
             self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
             return
+        if batch.tokens is None:
+            r0 = batch.requests[0]
+            batch.tokens = torch.cat([torch.tensor([r0.output_ids[-1]], dtype=torch.int64, device=self.device),
+                                      batch.proposal.tokens.reshape(-1)])
+            batch.positions = torch.arange(r0.context_len - 1, r0.context_len - 1 + s_len, dtype=torch.int64, device=self.device)
+            batch.rope_positions = self._rope(batch.positions, batch.requests, [s_len])
         ctx = self.context(batch, self._eager_wrapper())
         self.finish(batch, self.ex.model.forward(batch.tokens, ctx))
 

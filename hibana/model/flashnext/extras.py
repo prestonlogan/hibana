@@ -173,17 +173,26 @@ class FlashNextExtras:
         wait for the drafted tokens, so the host launches them while the draft graphs still run.
         `columns` (`DraftColumns`, sequential drafts) lets the PLE rows follow the draft step by step."""
         if side.qsa_members is not None:
-            from hibana.model.flashnext.indexer import FlashNextIndexer
-            members, writes = FlashNextIndexer.static_rows(seqs, self.ratio, self.device)
-            side.qsa_members[:rows].copy_(members)
-            side.qsa_writes[:rows].copy_(writes)
-            side.qsa_members[rows:].zero_()
-            side.qsa_writes[rows:].zero_()
+            if len(seqs) == 1 and seqs[0][2].is_cuda and seqs[0][2].dtype == torch.int32 and seqs[0][2].is_contiguous():
+                from hibana.kernels import flashnext_fast
+                first, n, pages = seqs[0]
+                flashnext_fast.qsa_static_rows_1seq(pages, first, n, self.ratio, side.qsa_members[:rows], side.qsa_writes[:rows])
+            else:
+                from hibana.model.flashnext.indexer import FlashNextIndexer
+                members, writes = FlashNextIndexer.static_rows(seqs, self.ratio, self.device)
+                side.qsa_members[:rows].copy_(members)
+                side.qsa_writes[:rows].copy_(writes)
+            if rows < side.qsa_members.shape[0]:
+                side.qsa_members[rows:].zero_()
+                side.qsa_writes[rows:].zero_()
         if side.ple_rows is not None:
             if drafts is None:
                 side.ple_rows[:rows].copy_(self._decode_rows(reqs))
             elif columns is not None:
                 self._stream_verify_rows(side.ple_rows[:rows], reqs, columns, drafts.shape[1])
+            elif self.ple.resident is not None and drafts.is_cuda:
+                hp = [self._history(r, r.context_len - 1) + [r.output_ids[-1]] for r in reqs]
+                self.ple.verify_rows_device(hp, drafts, self.eos, out=side.ple_rows[:rows])
             else:
                 side.ple_rows[:rows].copy_(self._verify_rows(reqs, drafts.tolist()))
 

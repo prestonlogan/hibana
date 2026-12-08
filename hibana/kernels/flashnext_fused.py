@@ -231,7 +231,7 @@ def _inject_norm_kernel(R, B, I, Y, W, N, Amax, X, WI, Scratch, stride_r, stride
     tl.store(Amax + t * tl.num_programs(1) + s, tl.max(tl.where(mask, tl.abs(yb.to(tl.float32)), 0.0), 0))
 
 
-def inject_combine_norm(hyper: torch.Tensor, block: torch.Tensor, inj, hc: int, hidden: int, weight: torch.Tensor, eps: float):
+def inject_combine_norm(hyper: torch.Tensor, block: torch.Tensor, inj, hc: int, hidden: int, weight: torch.Tensor, eps: float, need_amax: bool = True):
     """`inject_combine`, then `grouped_gemma_rms(..., amax=True)` of its result with `weight`, in one pass (the
     result is not read back): -> (hyper', normed, block maxima), each bitwise the two kernels'. `inj`: the logits
     [T, hc], or (x, W) when `inject_splits` covers the shape: x @ W^T computed inside, cuBLAS's bits."""
@@ -239,7 +239,7 @@ def inject_combine_norm(hyper: torch.Tensor, block: torch.Tensor, inj, hc: int, 
     if (hyper.is_cuda and hidden == 2048 and 1 <= t <= 32
             and hyper.dtype == block.dtype == weight.dtype == torch.bfloat16):
         from hibana.kernels import flashnext_fast
-        return flashnext_fast.inject_combine_norm_cuda(hyper, block, inj, hc, hidden, weight, eps)
+        return flashnext_fast.inject_combine_norm_cuda(hyper, block, inj, hc, hidden, weight, eps, need_amax=need_amax)
     y = torch.empty_like(hyper)
     normed = torch.empty_like(hyper)
     parts = torch.empty((t * hc,), dtype=torch.float32, device=hyper.device)

@@ -127,6 +127,10 @@ class TrunkLinear:
         if self.nvfp4 is not None and not self._uses_w3(rows):
             w_fp4, w_sf_swz, w_pack, sf_pack, inv_gs_w, n_out, _ = self.nvfp4
             if rows <= 16 and flat.dtype == torch.bfloat16:
+                if act == fk.ACT_SILU_MUL and k % 512 == 0 and n_out % 32 == 0:
+                    from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc_silu_mul
+                    out = nvfp4_w4a16_tc_silu_mul(flat.contiguous(), w_pack, sf_pack, inv_gs_w, n_out)
+                    return out.reshape(*x.shape[:-1], n_out)
                 if act == fk.ACT_SILU:
                     flat = torch.nn.functional.silu(flat)
                 elif act == fk.ACT_SILU_MUL:

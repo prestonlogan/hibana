@@ -96,6 +96,15 @@ class MoeLayer:
                 and (layer_index < cfg.moe_edge_layers or layer_index >= target.num_layers - cfg.moe_edge_layers)):
             self.per_request = min(self.budget, self.per_request + 4)
         self.w3 = w3
+        self._shared_stream = None
+        if device.type == "cuda":
+            if not hasattr(MoeLayer, "_aux_streams"):
+                MoeLayer._aux_streams = {}
+            if device not in MoeLayer._aux_streams:
+                MoeLayer._aux_streams[device] = torch.cuda.Stream(device=device)
+            self._shared_stream = MoeLayer._aux_streams[device]
+            self._ev_fork = torch.cuda.Event()
+            self._ev_join = torch.cuda.Event()
         if w3 is not None:
             if w3.base + w3.experts > self.experts:
                 raise ValueError(f"3-bit experts {w3.base}..{w3.base + w3.experts - 1}: the model has {self.experts}")
@@ -193,9 +202,31 @@ class MoeLayer:
 
     def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
         x = x.contiguous()
-        ids, weights = self.route(x, ctx)
         from hibana.kernels.flashnext_fused import ACT_SILU_MUL, moe_combine, moe_combine_pairs
         if self.w3 is not None:
+            # Overlap shared_gate_up + shared_down on an auxiliary stream with router + route_budget + w3_moe (same bits!).
+            aux_stream = self._shared_stream
+            if aux_stream is not None and x.is_cuda and x.shape[0] <= 16:
+                main_stream = torch.cuda.current_stream(x.device)
+                x.record_stream(aux_stream)
+                self._ev_fork.record(main_stream)
+                aux_stream.wait_event(self._ev_fork)
+                with torch.cuda.stream(aux_stream):
+                    shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+                shared.record_stream(main_stream)
+                self._ev_join.record(aux_stream)
+                ids, weights = self.route(x, ctx)
+                from hibana.kernels.w3_moe import w3_moe, WIDE_ROWS
+                max_slots = 0
+                if self.budget and self.keep and ctx.mode in ("decode", "verify"):
+                    steps = 1 if ctx.mode == "decode" else ctx.verify_steps
+                    cap = min(self.budget, max(self.MIN_CAP, self.per_request * (x.shape[0] // steps))) if self.per_request else self.budget
+                    max_slots = max(cap, x.shape[0] * self.guarantee(x.shape[0], steps))
+                pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS, max_slots=max_slots)
+                main_stream.wait_event(self._ev_join)
+                return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
+                                         self.w3.base, self.w3.experts)
+            ids, weights = self.route(x, ctx)
             # the 3-bit experts' per-pair outputs, summed by the combine itself: the same bits without the routed sum's round trip
             from hibana.kernels.w3_moe import w3_moe
             from hibana.kernels.w3_moe import WIDE_ROWS
@@ -209,6 +240,7 @@ class MoeLayer:
             shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
+        ids, weights = self.route(x, ctx)
         routed = self.routed(x, ids, weights)
         shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)  # SiLU-mul inside the down projection's quantization
         return moe_combine(routed, shared, x, self.shared_gate_vec)

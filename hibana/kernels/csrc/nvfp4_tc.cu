@@ -57,8 +57,8 @@ __device__ __forceinline__ void mma_m16n8k16(
 __device__ __forceinline__ uint32_t silu_mul_bf16x2(uint32_t g_bits, uint32_t u_bits) {
   const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g_bits));
   const float2 u = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u_bits));
-  const float y0 = (g.x / (1.0f + __expf(-g.x))) * u.x;
-  const float y1 = (g.y / (1.0f + __expf(-g.y))) * u.y;
+  const float y0 = (g.x / (1.0f + expf(-g.x))) * u.x;
+  const float y1 = (g.y / (1.0f + expf(-g.y))) * u.y;
   const __nv_bfloat162 r = __floats2bfloat162_rn(y0, y1);
   return *reinterpret_cast<const uint32_t*>(&r);
 }
@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_kernel(
 
 // 1N-tile variant for small N (N <= 2048, e.g. shared_gu 1024, gdn_out/attn_o/shared_dn/dflash 2048):
 // Grid = N / 16 (64 blocks for N=1024, 128 blocks for N=2048 -> eliminates idle SMs and tail waves) and half smem.
-template <int NT>
+template <int NT, bool SILU_MUL = false>
 __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_1n_kernel(
     const uint16_t* __restrict__ x,
     const uint4* __restrict__ w_pack,
@@ -251,11 +251,12 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_1n_kernel(
   const uint4* __restrict__ wp0 = w_pack + (tb0 + s0) * 32 + lane;
   const uint32_t* __restrict__ sfp0 = sf_pack + (tb0 + s0) * 16 + (lane & 15);
 
+  const int x_stride = SILU_MUL ? (2 * K) : K;
   const uint16_t* __restrict__ x_row[NT];
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     const int m = nt * 8 + g;
-    x_row[nt] = (m < M) ? (x + static_cast<size_t>(m) * K) : nullptr;
+    x_row[nt] = (m < M) ? (x + static_cast<size_t>(m) * x_stride) : nullptr;
   }
 
   float acc0[NT][4];
@@ -295,8 +296,15 @@ __global__ void __launch_bounds__(kSplitK * 32) nvfp4_w4a16_tc_1n_kernel(
       for (int nt = 0; nt < NT; ++nt) {
         uint32_t b0 = 0u, b1 = 0u;
         if (x_row[nt] != nullptr) {
-          b0 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
-          b1 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+          if constexpr (SILU_MUL) {
+            b0 = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off),
+                                 *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off));
+            b1 = silu_mul_bf16x2(*reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8),
+                                 *reinterpret_cast<const uint32_t*>(x_row[nt] + K + k_off + 8));
+          } else {
+            b0 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off);
+            b1 = *reinterpret_cast<const uint32_t*>(x_row[nt] + k_off + 8);
+          }
         }
         mma_m16n8k16(acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], a0, a1, a2, a3, b0, b1);
       }
@@ -340,10 +348,15 @@ void launch_nvfp4_tc(
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  if (!split2 && !silu_mul && N <= 1024) {
+  if (!split2 && (N <= 1024 || (N <= 2048 && K <= 512))) {
     cfg.gridDim = dim3(N / 16);
-    if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<1>, xp, wp, sfp, gp, op, M, N, K));
-    else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<2>, xp, wp, sfp, gp, op, M, N, K));
+    if (silu_mul) {
+      if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<1, true>, xp, wp, sfp, gp, op, M, N, K));
+      else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<2, true>, xp, wp, sfp, gp, op, M, N, K));
+    } else {
+      if (M <= 8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<1, false>, xp, wp, sfp, gp, op, M, N, K));
+      else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, nvfp4_w4a16_tc_1n_kernel<2, false>, xp, wp, sfp, gp, op, M, N, K));
+    }
     return;
   }
   cfg.gridDim = dim3(N / 32);

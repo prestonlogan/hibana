@@ -334,12 +334,25 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
   const int r = blockIdx.x, lhv = blockIdx.y / VSPLIT, vs = blockIdx.y % VSPLIT;
   const int layer = lhv / p.HV, hv = lhv % p.HV, head = hv / (p.HV / p.H);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row = vs * THREADS + threadIdx.x;
+  // Prefetch committed state h before waiting on accept's p.counts[r]: overlaps 31.5 MB read under accept tail!
   const int64_t slot = p.slots[r];
-  const int count = p.counts[r];
   float h[K];
   auto* st_ptr = static_cast<StateT*>(p.state);
-  load_rows(h, st_ptr + layer * p.state_layer + slot * p.state_slot + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K,
-            tiles[warp], lane);
+  const bool need_load = !p.inplace || slot > 0;
+  if (need_load) {
+    load_rows(h, st_ptr + layer * p.state_layer + slot * p.state_slot + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K,
+              tiles[warp], lane);
+  }
+  asm volatile("griddepcontrol.wait;");
+  const int count = p.counts[r];
+  if (p.inplace && count <= 0) {
+    asm volatile("griddepcontrol.launch_dependents;");
+    return;
+  }
+  if (!need_load) {
+    load_rows(h, st_ptr + layer * p.state_layer + slot * p.state_slot + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K,
+              tiles[warp], lane);
+  }
   const int64_t lb = static_cast<int64_t>(layer) * p.B + r;
   for (int t0 = 0; t0 < count; t0 += TB) {
     const int tn = min(TB, count - t0);
@@ -363,6 +376,7 @@ __global__ void __launch_bounds__(THREADS) commit_kernel(const CommitParams p) {
   StateT* dst = p.inplace ? out_ptr + layer * p.state_layer + slot * p.state_slot + (static_cast<int64_t>(hv) * V + vs * THREADS + 32 * warp) * K
                           : out_ptr + ((lb * p.HV + hv) * V + vs * THREADS + 32 * warp) * static_cast<int64_t>(K);
   store_rows(dst, h, tiles[warp], lane);
+  asm volatile("griddepcontrol.launch_dependents;");
 }
 
 const __nv_bfloat16* bf16_ptr(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr()); }
@@ -462,13 +476,20 @@ void gdn_commit(torch::Tensor state, torch::Tensor raw_k, torch::Tensor raw_v, t
   p.H = static_cast<int>(raw_k.size(2));
   p.HV = static_cast<int>(raw_v.size(2));
   p.S = static_cast<int>(raw_v.size(3));
-  dim3 grid(static_cast<unsigned>(slots.numel()), static_cast<unsigned>(layers * p.HV * VSPLIT));
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<unsigned>(slots.numel()), static_cast<unsigned>(layers * p.HV * VSPLIT));
+  config.blockDim = THREADS;
+  config.stream = c10::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = &attr;
+  config.numAttrs = 1;
   if (state.dtype() == torch::kHalf) {
-    commit_kernel<__half><<<grid, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&config, commit_kernel<__half>, p));
   } else {
-    commit_kernel<float><<<grid, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&config, commit_kernel<float>, p));
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

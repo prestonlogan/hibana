@@ -231,6 +231,11 @@ class PleLayer:
         tp = get_tp_info()
         if current().ple_resident == "1" or (tp.size > 1 and current().ple_resident != "0"):
             self.resident = ResidentRows(self.table, self.offsets, self.vocab_sizes, tp.rank, tp.size, device)
+            self._mult_dev = self.multipliers.to(device)
+            self._sizes_dev = self.vocab_sizes.to(device)
+            self._offsets_dev = self.offsets.to(device)
+            self._hist_ring: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+            self._hist_idx = 0
         self.state_len = (self.kernel - 1) * self.ngram  # conv window rows kept per sequence
         self._scratch: torch.Tensor | None = None  # stand-alone (no pool) window
         self._pinned: torch.Tensor | None = None  # prefill rows' staging (`device_rows`), and the event of its last upload
@@ -262,14 +267,56 @@ class PleLayer:
             raise NotImplementedError("the PLE hash is spelled out for 3-grams")
         back2 = torch.where((back1 == eos) | (back2 == eos), torch.full_like(back2, eos), back2)
         shifted = [cur, back1, back2]
+        mult = self._mult_dev if cur.is_cuda else self.multipliers
+        sizes = self._sizes_dev if cur.is_cuda else self.vocab_sizes
+        offsets = self._offsets_dev if cur.is_cuda else self.offsets
         blocks = []
         for n in range(2, self.ngram + 1):
-            mix = shifted[0] * self.multipliers[0]
+            mix = shifted[0] * mult[0]
             for pos in range(1, n):
-                mix = torch.bitwise_xor(mix, shifted[pos] * self.multipliers[pos])
+                mix = torch.bitwise_xor(mix, shifted[pos] * mult[pos])
             lo, hi = (n - 2) * self.heads_per_ngram, (n - 1) * self.heads_per_ngram
-            blocks.append(torch.remainder(mix[:, None], self.vocab_sizes[lo:hi][None]) + self.offsets[lo:hi][None])
+            blocks.append(torch.remainder(mix[:, None], sizes[lo:hi][None]) + offsets[lo:hi][None])
         return torch.cat(blocks, dim=-1)
+
+    def verify_rows_device(self, hist_and_pending: list[list[int]], drafts: torch.Tensor, eos: int, out: torch.Tensor | None = None) -> torch.Tensor:
+        """Async GPU-only PLE gather for resident tables: avoids drafts.tolist() DtoH sync before verify graph replay."""
+        b, k = drafts.shape
+        if (b == 1 and out is not None and self.ngram == 3 and self.resident.per == self.heads
+                and out.is_contiguous() and drafts.is_contiguous() and drafts.dtype == torch.int64):
+            from hibana.kernels import flashnext_fast
+            h0, h1, pending = hist_and_pending[0]
+            flashnext_fast.ple_verify_gather_1seq(h0, h1, pending, drafts, self._mult_dev, self._sizes_dev,
+                                                  self._offsets_dev, self.resident.rows, out,
+                                                  self.heads_per_ngram, eos, self.resident.base)
+            return out
+        if not self._hist_ring or self._hist_ring[0][0].shape[0] < b:
+            cap = max(b, 16)
+            self._hist_ring = [(torch.empty((cap, 3), dtype=torch.int64, pin_memory=True), torch.cuda.Event()) for _ in range(4)]
+            self._hist_idx = 0
+        buf, ev = self._hist_ring[self._hist_idx]
+        self._hist_idx = (self._hist_idx + 1) & 3
+        ev.synchronize()
+        host_slice = buf[:b]
+        for i, row in enumerate(hist_and_pending):
+            host_slice[i, 0], host_slice[i, 1], host_slice[i, 2] = row[0], row[1], row[2]
+        hp_dev = host_slice.to(drafts.device, non_blocking=True)
+        ev.record()
+        if out is not None and self.ngram == 3 and self.resident.per == self.heads and out.is_contiguous():
+            from hibana.kernels import flashnext_fast
+            flashnext_fast.ple_verify_gather(hp_dev, drafts, self._mult_dev, self._sizes_dev, self._offsets_dev,
+                                             self.resident.rows, out, self.heads_per_ngram, eos, self.resident.base)
+            return out
+        ext = torch.cat([hp_dev, drafts.to(torch.int64)], dim=1)  # [B, k + 3]
+        cur = ext[:, 2:].reshape(-1)
+        back1 = ext[:, 1:-1].reshape(-1)
+        back2 = ext[:, :-2].reshape(-1)
+        ids = self._hash(cur, back1, back2, eos)
+        res = self.resident.gather(ids)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
 
     def column_ids(self, cur: np.ndarray, back1: np.ndarray, back2: np.ndarray, eos: int) -> np.ndarray:
         """`token_ids` in numpy for one verification column (int64 [N] each -> [N, heads]): the same wrapping int64

@@ -33,14 +33,15 @@ def route_budget_256(logits: torch.Tensor, k: int, keep: int, budget: int, slots
 
 
 def inject_combine_norm_cuda(hyper: torch.Tensor, block: torch.Tensor, inj, hc: int, hidden: int,
-                             weight: torch.Tensor, eps: float):
+                             weight: torch.Tensor, eps: float, need_amax: bool = True):
     if isinstance(inj, tuple):
         x, wi = inj
         return tuple(module().inject_combine_norm_cuda(hyper.contiguous(), block.contiguous(), None,
                                                        x.contiguous(), wi.contiguous(), weight.contiguous(),
-                                                       int(hc), int(hidden), float(eps)))
+                                                       int(hc), int(hidden), float(eps), bool(need_amax)))
     return tuple(module().inject_combine_norm_cuda(hyper.contiguous(), block.contiguous(), inj.contiguous(),
-                                                   None, None, weight.contiguous(), int(hc), int(hidden), float(eps)))
+                                                   None, None, weight.contiguous(), int(hc), int(hidden),
+                                                   float(eps), bool(need_amax)))
 
 
 def moe_combine_pairs_2048(y: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, shared: torch.Tensor,
@@ -52,3 +53,28 @@ def moe_combine_pairs_2048(y: torch.Tensor, ids: torch.Tensor, weights: torch.Te
 
 def silu_mul_cuda(gu: torch.Tensor) -> torch.Tensor:
     return module().silu_mul_cuda(gu.contiguous())
+
+
+def ple_verify_gather(hp: torch.Tensor, drafts: torch.Tensor, mult: torch.Tensor, sizes: torch.Tensor,
+                      offsets: torch.Tensor, table: torch.Tensor, out: torch.Tensor,
+                      hpn: int, eos: int, base: int) -> None:
+    module().ple_verify_gather(hp.contiguous(), drafts, mult, sizes, offsets, table, out, int(hpn), int(eos), int(base))
+
+
+def ple_verify_gather_1seq(h0: int, h1: int, pending: int, drafts: torch.Tensor, mult: torch.Tensor, sizes: torch.Tensor,
+                           offsets: torch.Tensor, table: torch.Tensor, out: torch.Tensor,
+                           hpn: int, eos: int, base: int) -> None:
+    module().ple_verify_gather_1seq(int(h0), int(h1), int(pending), drafts, mult, sizes, offsets, table, out, int(hpn), int(eos), int(base))
+
+
+def qsa_static_rows_1seq(pages: torch.Tensor, first: int, n: int, ratio: int,
+                         members_out: torch.Tensor, writes_out: torch.Tensor) -> None:
+    module().qsa_static_rows_1seq(pages, int(first), int(n), int(ratio), members_out, writes_out)
+
+
+def fill_verify_1seq(drafts: torch.Tensor, new_pages: torch.Tensor,
+                     pending_tok: int, pos0: int, rope_delta: int, slot: int, s_len: int,
+                     out_tokens: torch.Tensor, out_pos: torch.Tensor,
+                     out_rope: torch.Tensor | None, out_pages: torch.Tensor, out_slots: torch.Tensor) -> None:
+    module().fill_verify_1seq(drafts, new_pages, int(pending_tok), int(pos0), int(rope_delta), int(slot), int(s_len),
+                              out_tokens, out_pos, out_rope, out_pages, out_slots)

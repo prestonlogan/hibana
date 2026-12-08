@@ -93,9 +93,23 @@ class VerifyGraphs:
         check_context_capacity([p.shape[0] for p in kv_all], self.max_context)
         b, s = len(kv_all), self.s_len
         # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
-        indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
-        self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, torch.cat(kv_all),
-                                        torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
+        qo = st.get("host_qo_indptr")
+        if qo is None:
+            qo = st["host_qo_indptr"] = torch.arange(0, b * s + 1, s, dtype=torch.int32)
+            st["host_last_page_len"] = torch.ones(b, dtype=torch.int32)
+            st["host_kv_indptr"] = torch.zeros(b + 1, dtype=torch.int32)
+        indptr = st["host_kv_indptr"]
+        if b == 1:
+            indptr[1] = kv_all[0].shape[0]
+            kv_indices = kv_all[0]
+        else:
+            acc = 0
+            for i, p in enumerate(kv_all):
+                acc += p.shape[0]
+                indptr[i + 1] = acc
+            kv_indices = torch.cat(kv_all)
+        self.ex.attention.paged_prefill(st["wrapper"], qo, indptr, kv_indices,
+                                        st["host_last_page_len"], causal=True, guard=False, page_size=1)  # graph-bound buffers
 
     def capture(self, log=None) -> None:
         for b in self.sizes:
@@ -147,19 +161,34 @@ class VerifyGraphs:
         st = self._st[size]
         s = self.s_len
         n = b * s
-        st["tokens"][:n].copy_(tokens)
-        st["positions"][:n].copy_(positions)
-        if st["rope_positions"] is not None:
-            st["rope_positions"][:n].copy_(positions if rope_positions is None else rope_positions[:n])
-        st["pages"][:n].copy_(pages)
-        st["slots"][:b].copy_(slots)
-        if size > b:
-            st["tokens"][n:].zero_()
-            st["positions"][n:].zero_()
+        if tokens is None and b == 1 and size == 1 and side is not None:
+            from hibana.kernels import flashnext_fast
+            r0 = side[0][0]
+            delta = r0.rope.delta if r0.rope is not None else 0
+            flashnext_fast.fill_verify_1seq(
+                side[1], pages, r0.output_ids[-1], r0.context_len - 1, delta, r0.slot, s,
+                st["tokens"], st["positions"], st["rope_positions"], st["pages"], st["slots"])
+        else:
+            if tokens is None:
+                # Fallback if bucket size > 1 when batch.tokens was deferred
+                r0 = side[0][0]
+                tokens = torch.cat([torch.tensor([r0.output_ids[-1]], dtype=torch.int64, device=self.device), side[1].reshape(-1)])
+                positions = torch.arange(r0.context_len - 1, r0.context_len - 1 + s, dtype=torch.int64, device=self.device)
+                delta = r0.rope.delta if r0.rope is not None else 0
+                rope_positions = positions + delta if delta else None
+            st["tokens"][:n].copy_(tokens)
+            st["positions"][:n].copy_(positions)
             if st["rope_positions"] is not None:
-                st["rope_positions"][n:].zero_()
-            st["pages"][n:].copy_(self.ex.kv_pool.pad_pages(size * s - n))
-            st["slots"][b:].zero_()
+                st["rope_positions"][:n].copy_(positions if rope_positions is None else rope_positions[:n])
+            st["pages"][:n].copy_(pages)
+            st["slots"][:b].copy_(slots)
+            if size > b:
+                st["tokens"][n:].zero_()
+                st["positions"][n:].zero_()
+                if st["rope_positions"] is not None:
+                    st["rope_positions"][n:].zero_()
+                st["pages"][n:].copy_(self.ex.kv_pool.pad_pages(size * s - n))
+                st["slots"][b:].zero_()
         pad_kv = [torch.zeros(s + 1, dtype=torch.int32, device=self.device) for _ in range(size - b)]
         # Plan before the side inputs: they may wait for the drafted tokens, the plan needs only the pages,
         # so the host plans while the draft graphs still run.
