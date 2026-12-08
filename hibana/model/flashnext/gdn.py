@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import torch
 
+_SIDE_FIX = __import__("os").environ.get("HIBANA_GDN_SIDE_FIX", "0") == "1"
+
 from hibana.kernels.fla.layernorm_gated import rms_norm_gated
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.gdn import GatedDeltaNet
@@ -80,7 +82,12 @@ class FlashNextGdn(GatedDeltaNet):
         rows = x.reshape(-1, x.shape[-1]).shape[0]
         if self.in_qkvz is not None and x.is_cuda and rows <= 16 and self._ev_fork is not None:
             from hibana.model.flashnext.moe import MoeLayer
-            aux_stream = getattr(MoeLayer, "_aux_streams", {}).get(x.device)
+            streams = getattr(MoeLayer, "_aux_streams", {})
+            aux_stream = streams.get(x.device)
+            if aux_stream is None and _SIDE_FIX:  # HIBANA_GDN_SIDE_FIX: the streams are keyed "cuda", x.device is "cuda:0"
+                here = x.device.index if x.device.index is not None else torch.cuda.current_device()
+                aux_stream = next((st for dev, st in streams.items() if dev.type == "cuda"
+                                   and (dev.index if dev.index is not None else torch.cuda.current_device()) == here), None)
             if aux_stream is not None:
                 main_stream = torch.cuda.current_stream(x.device)
                 x.record_stream(aux_stream)

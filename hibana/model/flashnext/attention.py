@@ -6,6 +6,8 @@ row attends over the pages its indexer selected (`kernels/qsa/attention.py`)."""
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from hibana.kernels import ops
@@ -39,6 +41,10 @@ class FlashNextAttention(Attention):
         self.indexer = FlashNextIndexer(w, prefix, layer_id, device, target) if target.indexer_budget else None
         if self.indexer is not None:
             self.indexer.configure_prefill(target, self.rope.cos_sin, sharded=sharded)
+        # HIBANA_QSA_SIDE: a dense graph's index-key maintenance on the MoE aux stream, beside the dense attention
+        self._qsa_events = ((torch.cuda.Event(), torch.cuda.Event())
+                            if self.indexer is not None and device.type == "cuda" and os.environ.get("HIBANA_QSA_SIDE", "0") == "1"
+                            else None)
 
     @property
     def bytes(self) -> int:
@@ -52,6 +58,10 @@ class FlashNextAttention(Attention):
         if side is None or side.qsa_seqs is None:  # graph replay (or no indexer bookkeeping)
             if side is None or side.qsa_members is None:
                 return super().forward(x, ctx, x_q)
+            if side.qsa_table is None and self._qsa_events is not None and x.is_cuda and x.shape[0] <= 16:
+                out = self._dense_with_side_maintenance(x, ctx, x_q, token_pages)
+                if out is not None:
+                    return out
             selected = self.indexer.replay(x, ctx, token_pages)
             if selected is None:  # every row inside the budget: dense attention
                 return super().forward(x, ctx, x_q)
@@ -68,6 +78,33 @@ class FlashNextAttention(Attention):
                 attn = self._prefill_attention(q, k, v, ctx)
             return self._finish(attn, gate)
         return self._sparse(q, k, v, gate, selected, ctx, token_pages)
+
+    def _dense_with_side_maintenance(self, x, ctx, x_q, token_pages) -> torch.Tensor | None:
+        """A dense forward (every row inside the budget) whose indexer only maintains keys: nothing in this layer
+        reads them (only a later selecting forward does), so the projection and the two key kernels run on the aux
+        stream while the dense attention runs, joined before the layer returns. Same kernels, same inputs: the same
+        bits. None when there is no aux stream."""
+        from hibana.model.flashnext.moe import MoeLayer
+        streams = getattr(MoeLayer, "_aux_streams", {})
+        aux_stream = streams.get(x.device)  # keyed by the device the layers were built with ("cuda" or "cuda:0")
+        if aux_stream is None:
+            here = x.device.index if x.device.index is not None else torch.cuda.current_device()
+            aux_stream = next((st for dev, st in streams.items() if dev.type == "cuda"
+                               and (dev.index if dev.index is not None else torch.cuda.current_device()) == here), None)
+        if aux_stream is None:
+            return None
+        fork, join = self._qsa_events
+        main = torch.cuda.current_stream(x.device)
+        x.record_stream(aux_stream)
+        fork.record(main)
+        aux_stream.wait_event(fork)
+        with torch.cuda.stream(aux_stream):
+            selected = self.indexer.replay(x, ctx, token_pages)
+        join.record(aux_stream)
+        assert selected is None  # a dense graph selects nothing
+        out = super().forward(x, ctx, x_q)
+        main.wait_event(join)
+        return out
 
     def _sparse(self, q, k, v, gate, selected, ctx, token_pages) -> torch.Tensor:
         from hibana.kernels.qsa import sparse_attention
