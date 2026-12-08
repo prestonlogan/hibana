@@ -393,8 +393,7 @@ __global__ void __launch_bounds__(512) route_budget_256_kernel(
       int32_t best = keys[0];
 #pragma unroll
       for (int j = 1; j < 8; ++j) best = max(best, keys[j]);
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) best = max(best, __shfl_xor_sync(0xffffffffu, best, off));
+      best = __reduce_max_sync(0xffffffffu, best);  // one redux.sync for the five dependent shuffles (integer max: exact)
       const int e = 255 - (best & 0xFFFF);
       const int ej = e >> 5;
       if ((e & 31) == lane) {
