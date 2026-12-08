@@ -57,6 +57,12 @@ def nvfp4_w4a16_tc(x: torch.Tensor, w_pack: torch.Tensor, sf_pack: torch.Tensor,
     return _module().nvfp4_w4a16_tc(x.contiguous(), w_pack, sf_pack, inv_gs_w, int(n_out))
 
 
+def nvfp4_w4a16_tc_tiles(x: torch.Tensor, w_pack: torch.Tensor, sf_pack: torch.Tensor, inv_gs_tiles: torch.Tensor,
+                         n_out: int) -> torch.Tensor:
+    """x BF16 [M<=16, K] -> BF16 [M, N] over packed weights concatenated along N, one global scale per 16-row tile."""
+    return _module().nvfp4_w4a16_tc_tiles(x.contiguous(), w_pack, sf_pack, inv_gs_tiles, int(n_out))
+
+
 def nvfp4_w4a16_tc_split2(x: torch.Tensor, w_pack: torch.Tensor, sf_pack: torch.Tensor, inv_gs_w: torch.Tensor,
                           n1_out: int, n2_out: int) -> tuple[torch.Tensor, torch.Tensor]:
     """x BF16 [M<=16, K] -> (BF16 [M, n1], BF16 [M, n2]) directly without split copy."""

@@ -7,6 +7,7 @@ target features feed context K/V directly; only the short noise block traverses
 the draft layers. Attention planning and cache ownership stay in the adapter.
 """
 import json
+import os
 import math
 
 import torch
@@ -186,7 +187,36 @@ class ParallelDraftModel:
         joined = torch.cat([features[i] for i in self.features] + ([norm] if self.final_norm else []), dim=-1)
         return rms(self._linear(joined, 'fc.weight'), self.weights['hidden_norm.weight'])
 
+    def _kv_batch(self):
+        """HIBANA_DRAFT_KV_BATCH=1: every layer's packed NVFP4 k|v weight concatenated along N with one global scale
+        per 16-row tile, so the context rows' K/V projections are one launch (each tile's arithmetic is the separate
+        launch's: the same bits). None when a layer's projection is not packed NVFP4."""
+        if getattr(self, '_kv_cat', False) is False:
+            self._kv_cat = None
+            names = [f'layers.{layer}.self_attn.kv' for layer in range(self.layers)]
+            lins = [self.fp8_weights.get(n) for n in names]
+            if os.environ.get('HIBANA_DRAFT_KV_BATCH') == '1' and all(l is not None and l.nvfp4 is not None and getattr(l, 'w3', None) is None for l in lins):
+                widths = [l.nvfp4[3] for l in lins]
+                if len(set(widths)) == 1 and widths[0] % 16 == 0:
+                    tiles = torch.cat([l.nvfp4[2].float().reshape(1).expand(w // 16) for l, w in zip(lins, widths)])
+                    self._kv_cat = (torch.cat([l.nvfp4[0].view(-1) for l in lins]),
+                                    torch.cat([l.nvfp4[1].view(-1) for l in lins]),
+                                    tiles.contiguous(), widths[0], sum(widths))
+        return self._kv_cat
+
     def context_kv(self, hidden, positions, caches, pages):
+        cat = self._kv_batch()
+        flat = hidden.reshape(-1, hidden.shape[-1])
+        if cat is not None and 1 <= flat.shape[0] <= 16 and flat.dtype == torch.bfloat16 and flat.is_cuda:
+            from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc_tiles
+            w_pack, sf_pack, tiles, width, total = cat
+            out = nvfp4_w4a16_tc_tiles(flat, w_pack, sf_pack, tiles, total)
+            for layer, (keys, values) in enumerate(caches):
+                p = f'layers.{layer}.self_attn.'
+                k, v = out[:, layer * width:(layer + 1) * width].chunk(2, dim=-1)
+                k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'k_norm.weight'])
+                rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
+            return
         for layer, (keys, values) in enumerate(caches):
             p = f'layers.{layer}.self_attn.'
             k, v = self._linear(hidden, p + 'kv').chunk(2, dim=-1)
