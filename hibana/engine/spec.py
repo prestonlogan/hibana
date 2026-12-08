@@ -6,6 +6,8 @@ this driver owns target verify buffers, graph replay and acceptance metrics.
 
 from __future__ import annotations
 
+import os
+
 import time
 from dataclasses import dataclass
 
@@ -54,6 +56,69 @@ def _ngram_match(history: list[int], n: int, max_len: int) -> list[int] | None:
         return None
     avail = h - best_start
     return history[best_start:best_start + min(avail, max_len)]
+
+
+class _NgramIndex:
+    """`_ngram_match` over a request's growing history without rescanning it: the positions where each n-gram ends,
+    extended by the tokens appended since the last round. Candidates are visited in the scan's order (descending end
+    position, at most h - n - 1), with its extension, tie and early-exit rules, so the proposal is the same."""
+
+    def __init__(self, prompt: list[int], n: int):
+        self.prompt, self.n = prompt, n
+        self.hist: list[int] = list(prompt)
+        self.out_len = 0
+        self.ends: dict[tuple, list[int]] = {}
+        self._index_from(n - 1)
+
+    def _index_from(self, start: int) -> None:
+        h, n, ends = self.hist, self.n, self.ends
+        for p in range(max(start, n - 1), len(h)):
+            key = tuple(h[p - n + 1:p + 1])
+            lst = ends.get(key)
+            if lst is None:
+                ends[key] = [p]
+            else:
+                lst.append(p)
+
+    def sync(self, prompt: list[int], output: list[int]) -> bool:
+        """Append the request's new tokens; False when its history changed some other way (the caller rebuilds)."""
+        if prompt is not self.prompt or len(prompt) + self.out_len != len(self.hist) or len(output) < self.out_len:
+            return False
+        if self.out_len and output[self.out_len - 1] != self.hist[-1]:
+            return False
+        if len(output) > self.out_len:
+            start = len(self.hist)
+            self.hist.extend(output[self.out_len:])
+            self.out_len = len(output)
+            self._index_from(start)
+        return True
+
+    def match(self, max_len: int) -> list[int] | None:
+        history, n = self.hist, self.n
+        h = len(history)
+        if h < n + 4:
+            return None
+        tail = tuple(history[h - n:h])
+        best_len = 0
+        best_start = -1
+        hi = min(12, h - 4)
+        cands = self.ends.get(tail, ())
+        for i in range(len(cands) - 1, -1, -1):
+            pos = cands[i]
+            if pos > h - n - 1:
+                continue
+            m = n
+            while m < hi and pos - m >= 0 and history[pos - m] == history[h - 1 - m]:
+                m += 1
+            if m > best_len and h - (pos + 1) >= 4:
+                best_len = m
+                best_start = pos + 1
+                if m == hi:
+                    break
+        if best_start < 0:
+            return None
+        avail = h - best_start
+        return history[best_start:best_start + min(avail, max_len)]
 
 
 def _recent_repeat(ids: list[int], n: int = 4, window: int = 256) -> bool:
@@ -433,6 +498,20 @@ class SpecDecoder:
         for (b, rows, _, _, tokens, sampled), ms in zip(done, times):
             learn(b, rows, ms, tokens, sampled=sampled)
 
+    def _ngram_copy(self, req: Request) -> list[int] | None:
+        """`_ngram_match(prompt + output)` from the request's incremental index (HIBANA_NGRAM_INDEX=0: the full scan)."""
+        if os.environ.get("HIBANA_NGRAM_INDEX", "1") == "0":
+            return _ngram_match(req.prompt_ids + req.output_ids, self._ngram_n, self._ngram_len)
+        cache = self.__dict__.setdefault("_ngram_indexes", {})
+        entry = cache.get(id(req))
+        if entry is None or entry[0] is not req or not entry[1].sync(req.prompt_ids, req.output_ids):
+            if len(cache) > 64:
+                cache.clear()
+            idx = _NgramIndex(req.prompt_ids, self._ngram_n)
+            idx.sync(req.prompt_ids, req.output_ids)
+            cache[id(req)] = entry = (req, idx)
+        return entry[1].match(self._ngram_len)
+
     def prepare(self, reqs: list[Request]) -> Verification:
         """Reserve and draft one target verification batch."""
         ex = self.ex
@@ -462,7 +541,7 @@ class SpecDecoder:
         short = self.drafts_short
         copied = None
         if getattr(self, "_ngram_n", 0) > 0 and b_sz == 1 and not packed:
-            copied = _ngram_match(reqs[0].prompt_ids + reqs[0].output_ids, self._ngram_n, self._ngram_len)
+            copied = self._ngram_copy(reqs[0])
         if copied is not None:
             if len(copied) > k and self._ngram_len in self.width_graphs:
                 k = self._ngram_len
