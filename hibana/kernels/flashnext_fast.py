@@ -84,3 +84,8 @@ def fill_verify_1seq(drafts: torch.Tensor, new_pages: torch.Tensor,
                      out_rope: torch.Tensor | None, out_pages: torch.Tensor, out_slots: torch.Tensor) -> None:
     module().fill_verify_1seq(drafts, new_pages, int(pending_tok), int(pos0), int(rope_delta), int(slot), int(s_len),
                               out_tokens, out_pos, out_rope, out_pages, out_slots)
+
+
+def fp8_kv_write(k: torch.Tensor, v: torch.Tensor, pages: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> None:
+    """kc[pages[t], 0] = k[t].to(float8_e4m3fn) and the same for v, in one launch (HIBANA_KV_WRITE_FUSED)."""
+    module().fp8_kv_write(k, v, pages, kc, vc)

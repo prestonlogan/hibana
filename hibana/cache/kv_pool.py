@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from array import array
 
+import os
+
 import torch
 
 from hibana.cache.sliding_pool import SlidingPool
@@ -147,6 +149,11 @@ class KvPool:
             return
         if self.rounding is not None:
             k, v = self.rounding[0](k), self.rounding[1](v)
+        elif (self.dtype == torch.float8_e4m3fn and k.is_cuda and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
+              and os.environ.get("HIBANA_KV_WRITE_FUSED", "0") == "1"):
+            from hibana.kernels import flashnext_fast
+            flashnext_fast.fp8_kv_write(k, v, pages, self.k[layer_id], self.v[layer_id])  # the same bytes, one launch
+            return
         self.k[layer_id][pages, 0] = k.to(self.dtype)
         self.v[layer_id][pages, 0] = v.to(self.dtype)
 

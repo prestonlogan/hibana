@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/Float8_e4m3fn.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -1179,6 +1180,54 @@ void fill_verify_1seq(
       out_pages.data_ptr<int32_t>(), out_slots.data_ptr<int32_t>());
 }
 
+// HIBANA_KV_WRITE_FUSED: a verify's K and V rows into an FP8 E4M3 page pool (page_size 1) in one launch, in place of
+// `pool[pages, 0] = x.to(float8_e4m3fn)` twice (convert, copy, index_put each). The conversion is c10's
+// Float8_e4m3fn(float(bf16)) with every NaN written as 0x7F: byte for byte torch's cast over all 65536 BF16 inputs.
+__global__ void __launch_bounds__(128) fp8_kv_write_kernel(
+    const __nv_bfloat16* __restrict__ k, int64_t k_row, const __nv_bfloat16* __restrict__ v, int64_t v_row,
+    const int32_t* __restrict__ pages32, const int64_t* __restrict__ pages64, int row_elems,
+    uint8_t* __restrict__ kc, uint8_t* __restrict__ vc, int64_t page_bytes) {
+  const int t = blockIdx.x;
+  const int64_t page = pages32 ? static_cast<int64_t>(pages32[t]) : pages64[t];
+  const bool isv = blockIdx.y == 1;
+  const __nv_bfloat16* src = isv ? v + t * v_row : k + t * k_row;
+  uint8_t* dst = (isv ? vc : kc) + page * page_bytes;
+  for (int e = 8 * threadIdx.x; e < row_elems; e += 8 * blockDim.x) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(src + e);
+    const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(&raw);
+    uint8_t out[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float f = __bfloat162float(x[i]);
+      out[i] = f != f ? uint8_t{0x7F} : c10::Float8_e4m3fn(f).x;  // torch's cast writes every NaN as 0x7F
+    }
+    *reinterpret_cast<uint2*>(dst + e) = *reinterpret_cast<const uint2*>(out);
+  }
+}
+
+void fp8_kv_write(torch::Tensor k, torch::Tensor v, torch::Tensor pages, torch::Tensor kc, torch::Tensor vc) {
+  // k, v [T, H, D] BF16 with heads and dims contiguous (any token stride); pages [T] int32/int64; kc, vc [P, 1, H, D] FP8
+  const int64_t t = k.size(0);
+  const int row = static_cast<int>(k.size(1) * k.size(2));
+  TORCH_CHECK(k.scalar_type() == torch::kBFloat16 && v.scalar_type() == torch::kBFloat16 && k.dim() == 3 && v.dim() == 3 &&
+              v.size(0) == t && v.size(1) * v.size(2) == row && k.stride(2) == 1 && k.stride(1) == k.size(2) &&
+              v.stride(2) == 1 && v.stride(1) == v.size(2) && row % 8 == 0 && k.stride(0) % 8 == 0 && v.stride(0) % 8 == 0 &&
+              (reinterpret_cast<uintptr_t>(k.data_ptr()) & 15) == 0 && (reinterpret_cast<uintptr_t>(v.data_ptr()) & 15) == 0,
+              "fp8_kv_write: BF16 [T, H, D] rows, 16-byte aligned");
+  TORCH_CHECK(kc.scalar_type() == at::kFloat8_e4m3fn && vc.scalar_type() == at::kFloat8_e4m3fn && kc.is_contiguous() &&
+              vc.is_contiguous() && kc.numel() / kc.size(0) == row && vc.numel() / vc.size(0) == row && pages.numel() == t &&
+              pages.is_contiguous() && (pages.scalar_type() == torch::kInt || pages.scalar_type() == torch::kLong),
+              "fp8_kv_write: FP8 [P, 1, H, D] pools, int pages");
+  if (t == 0) return;
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const bool p32 = pages.scalar_type() == torch::kInt;
+  fp8_kv_write_kernel<<<dim3(static_cast<unsigned>(t), 2), dim3(128), 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), reinterpret_cast<const __nv_bfloat16*>(v.data_ptr()),
+      v.stride(0), p32 ? pages.data_ptr<int32_t>() : nullptr, p32 ? nullptr : pages.data_ptr<int64_t>(), row,
+      reinterpret_cast<uint8_t*>(kc.data_ptr()), reinterpret_cast<uint8_t*>(vc.data_ptr()), static_cast<int64_t>(row));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
@@ -1190,4 +1239,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ple_verify_gather_1seq", &ple_verify_gather_1seq);
   m.def("qsa_static_rows_1seq", &qsa_static_rows_1seq);
   m.def("fill_verify_1seq", &fill_verify_1seq);
+  m.def("fp8_kv_write", &fp8_kv_write);
 }
