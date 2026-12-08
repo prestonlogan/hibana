@@ -1,3 +1,4 @@
+#include <cstring>
 // Fast SM120/121 CUDA kernels for Flash-Next small BF16 projections (router, in_ba),
 // single-launch budgeted MoE routing (route_budget), and PDL inject_combine_norm.
 
@@ -245,9 +246,9 @@ __global__ void __launch_bounds__(32) bf16_small_gemm_1w_pf_kernel(
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
       uint32_t b0 = 0u, b1 = 0u;
-      if (xr[nt] != nullptr) {
-        b0 = xr[nt][kh + t];
-        b1 = xr[nt][kh + 4 + t];
+      if (xr[nt] != nullptr) {  // L2-coherent loads: the producer wrote x after this block launched (PDL)
+        b0 = __ldcg(xr[nt] + kh + t);
+        b1 = __ldcg(xr[nt] + kh + 4 + t);
       }
       mma_bf16_16x8x16(acc[nt], a[i][0], a[i][1], a[i][2], a[i][3], b0, b1);
     }
@@ -792,6 +793,8 @@ __global__ void __launch_bounds__(256) silu_mul_cuda_kernel(
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 }
 
+static char g_pdl_tag = 0;  // the call site of the launch in flight (HIBANA_FF_PDL_OFF diagnostics)
+
 template <typename Fn, typename... Args>
 void launch_pdl(Fn kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
   cudaLaunchConfig_t cfg{};
@@ -802,8 +805,19 @@ void launch_pdl(Fn kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... a
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
-  cfg.numAttrs = 1;
+  // diagnostic HIBANA_FF_PDL_OFF: '1' plain stream order for all of this file's launches, else the tagged sites named
+  // (g small GEMM, r split-K reduce, b route_budget, i inject_norm, c moe_combine_pairs, s silu_mul)
+  const char* off = std::getenv("HIBANA_FF_PDL_OFF");
+  const bool plain = off && (off[0] == '1' || (g_pdl_tag && std::strchr(off, g_pdl_tag)));
+  cfg.numAttrs = plain ? 0 : 1;
   cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+template <typename Fn, typename... Args>
+void launch_pdl_t(char tag, Fn kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+  g_pdl_tag = tag;
+  launch_pdl(kernel, grid, block, stream, args...);
+  g_pdl_tag = 0;
 }
 
 }  // namespace
@@ -822,25 +836,26 @@ torch::Tensor bf16_small_gemm(torch::Tensor x, torch::Tensor w) {
   const int total = M * N;
   const int rblocks = (total + 255) / 256;
   const char* pf_env = std::getenv("HIBANA_SMALL_GEMM_PF");  // read per call; graphs capture it once
-  const bool pf = pf_env && pf_env[0] == '1';
+  // '1' both shapes, 'r' the router (N > 64) only, 'b' in_ba (N <= 64) only
+  const bool pf = pf_env && (pf_env[0] == '1' || (pf_env[0] == 'r' && N > 64) || (pf_env[0] == 'b' && N <= 64));
   if (N <= 64 && K >= 1024) {
     auto partial = torch::empty({32, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
     if (pf && K == 2048) {
-      if (M <= 8) launch_pdl(bf16_small_gemm_1w_pf_kernel<1, 8, 4>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
-      else launch_pdl(bf16_small_gemm_1w_pf_kernel<2, 8, 4>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
-    } else if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
-    else launch_pdl(bf16_small_gemm_1w_kernel<2, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
-    launch_pdl(bf16_splitk_reduce_1w_kernel<8>, dim3(rblocks), dim3(256), stream, pp, op, total);
+      if (M <= 8) launch_pdl_t('g', bf16_small_gemm_1w_pf_kernel<1, 8, 4>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+      else launch_pdl_t('g', bf16_small_gemm_1w_pf_kernel<2, 8, 4>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    } else if (M <= 8) launch_pdl_t('g', bf16_small_gemm_1w_kernel<1, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    else launch_pdl_t('g', bf16_small_gemm_1w_kernel<2, 8>, dim3(N / 16, 32), dim3(32), stream, pp, xp, wp, M, N, K);
+    launch_pdl_t('r', bf16_splitk_reduce_1w_kernel<8>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else if (N <= 256 && K >= 1024) {
     auto partial = torch::empty({16, M, N}, x.options().dtype(torch::kFloat32));
     auto* pp = partial.data_ptr<float>();
     if (pf && K == 2048) {
-      if (M <= 8) launch_pdl(bf16_small_gemm_1w_pf_kernel<1, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
-      else launch_pdl(bf16_small_gemm_1w_pf_kernel<2, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
-    } else if (M <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
-    else launch_pdl(bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
-    launch_pdl(bf16_splitk_reduce_1w_kernel<4>, dim3(rblocks), dim3(256), stream, pp, op, total);
+      if (M <= 8) launch_pdl_t('g', bf16_small_gemm_1w_pf_kernel<1, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+      else launch_pdl_t('g', bf16_small_gemm_1w_pf_kernel<2, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    } else if (M <= 8) launch_pdl_t('g', bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    else launch_pdl_t('g', bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, M, N, K);
+    launch_pdl_t('r', bf16_splitk_reduce_1w_kernel<4>, dim3(rblocks), dim3(256), stream, pp, op, total);
   } else {
     if (M <= 8) launch_pdl(bf16_small_gemm_splitk_kernel<1, 1>, dim3(N / 16, 1), dim3(128), stream, nullptr, op, xp, wp, M, N, K);
     else launch_pdl(bf16_small_gemm_splitk_kernel<2, 1>, dim3(N / 16, 1), dim3(128), stream, nullptr, op, xp, wp, M, N, K);
@@ -861,7 +876,7 @@ std::vector<torch::Tensor> route_budget_256(
   const int nthreads = (R > 8) ? 512 : 256;
   const char* c_env = std::getenv("HIBANA_ROUTE_COMPACT");  // read per call; graphs capture it once
   auto kern = (c_env && c_env[0] == '1') ? route_budget_256_kernel<false, true> : route_budget_256_kernel<false, false>;
-  launch_pdl(kern, dim3(1), dim3(nthreads), stream,
+  launch_pdl_t('b', kern, dim3(1), dim3(nthreads), stream,
              reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()), static_cast<const float*>(nullptr),
              slots ? slots->data_ptr<int32_t>() : nullptr,
              ids.data_ptr<int32_t>(), w.data_ptr<float>(),
@@ -891,14 +906,14 @@ std::vector<torch::Tensor> router_route_256(
   const char* pf_env = std::getenv("HIBANA_SMALL_GEMM_PF");
   const bool pf = pf_env && pf_env[0] == '1';
   if (pf) {
-    if (R <= 8) launch_pdl(bf16_small_gemm_1w_pf_kernel<1, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
-    else launch_pdl(bf16_small_gemm_1w_pf_kernel<2, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
-  } else if (R <= 8) launch_pdl(bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
-  else launch_pdl(bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+    if (R <= 8) launch_pdl_t('g', bf16_small_gemm_1w_pf_kernel<1, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+    else launch_pdl_t('g', bf16_small_gemm_1w_pf_kernel<2, 4, 8>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+  } else if (R <= 8) launch_pdl_t('g', bf16_small_gemm_1w_kernel<1, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
+  else launch_pdl_t('g', bf16_small_gemm_1w_kernel<2, 4>, dim3(N / 16, 16), dim3(32), stream, pp, xp, wp, R, N, K);
   auto ids = torch::empty({R, k}, x.options().dtype(torch::kInt32));
   auto w = torch::empty({R, k}, x.options().dtype(torch::kFloat32));
   const int nthreads = (R > 8) ? 512 : 256;
-  launch_pdl(route_budget_256_kernel<true, true>, dim3(1), dim3(nthreads), stream,
+  launch_pdl_t('b', route_budget_256_kernel<true, true>, dim3(1), dim3(nthreads), stream,
              static_cast<const __nv_bfloat16*>(nullptr), static_cast<const float*>(pp),
              slots ? slots->data_ptr<int32_t>() : nullptr,
              ids.data_ptr<int32_t>(), w.data_ptr<float>(),
@@ -923,7 +938,7 @@ std::vector<torch::Tensor> inject_combine_norm_cuda(
   const bool do_gemv = x_in.has_value() && wi.has_value();
   const int K = do_gemv ? static_cast<int>(x_in->size(1)) : 0;
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  launch_pdl(inject_norm_cuda_kernel, dim3(T, static_cast<unsigned>(hc)), dim3(256), stream,
+  launch_pdl_t('i', inject_norm_cuda_kernel, dim3(T, static_cast<unsigned>(hc)), dim3(256), stream,
              reinterpret_cast<const __nv_bfloat16*>(hyper.data_ptr()),
              reinterpret_cast<const __nv_bfloat16*>(block_out.data_ptr()),
              inj_logits ? reinterpret_cast<const __nv_bfloat16*>(inj_logits->data_ptr()) : nullptr,
@@ -947,7 +962,7 @@ torch::Tensor moe_combine_pairs_2048(
   const bool gate_fp32 = (gate_w.scalar_type() == torch::kFloat32);
   auto out = torch::empty({M, 2048}, shared.options().dtype(torch::kBFloat16));
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  launch_pdl(moe_combine_pairs_2048_kernel, dim3(M), dim3(256), stream,
+  launch_pdl_t('c', moe_combine_pairs_2048_kernel, dim3(M), dim3(256), stream,
              is_bf16 ? nullptr : y.data_ptr<float>(),
              is_bf16 ? reinterpret_cast<const __nv_bfloat16*>(y.data_ptr()) : nullptr,
              ids.data_ptr<int32_t>(), weights.data_ptr<float>(),
@@ -966,7 +981,7 @@ torch::Tensor silu_mul_cuda(torch::Tensor gu) {
   auto out = torch::empty({M, I}, gu.options().dtype(torch::kBFloat16));
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   const int gx = (I / 8 + 255) / 256;
-  launch_pdl(silu_mul_cuda_kernel, dim3(gx, M), dim3(256), stream,
+  launch_pdl_t('s', silu_mul_cuda_kernel, dim3(gx, M), dim3(256), stream,
              reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
              reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), I);
   return out;

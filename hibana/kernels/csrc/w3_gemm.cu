@@ -799,7 +799,10 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
 
 // One 32-k group of a chunk against MT tiles of gathered rows: rows g and g + 8 of tile mt are xr[mt][0 / 1]
 // (null past the pass's rows) with their per-32 activation scales xg[mt][0 / 1].
-template <int MT, int C>
+template <typename T>
+__device__ __forceinline__ T ld_act(const T* p, bool cg) { return cg ? __ldcg(p) : __ldg(p); }
+
+template <int MT, int C, bool CG = false>
 __device__ __forceinline__ void group_rows(float (&acc)[MT][4][4], const uint32_t* __restrict__ wd, const uint8_t* __restrict__ sb,
                                            const uint8_t* const (&xr)[MT][2], const float* const (&xg)[MT][2], int k0, int t,
                                            uint32_t lut_lo, uint32_t lut_hi) {
@@ -809,12 +812,12 @@ __device__ __forceinline__ void group_rows(float (&acc)[MT][4][4], const uint32_
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const uint8_t *r0 = xr[mt][0], *r1 = xr[mt][1];
-    a[mt][0] = r0 ? __ldg(reinterpret_cast<const uint32_t*>(r0 + off)) : 0u;
-    a[mt][1] = r1 ? __ldg(reinterpret_cast<const uint32_t*>(r1 + off)) : 0u;
-    a[mt][2] = r0 ? __ldg(reinterpret_cast<const uint32_t*>(r0 + off + 16)) : 0u;
-    a[mt][3] = r1 ? __ldg(reinterpret_cast<const uint32_t*>(r1 + off + 16)) : 0u;
-    xa[mt] = r0 ? __ldg(xg[mt][0] + (k0 >> 5) + C) : 0.f;
-    xb[mt] = r1 ? __ldg(xg[mt][1] + (k0 >> 5) + C) : 0.f;
+    a[mt][0] = r0 ? ld_act(reinterpret_cast<const uint32_t*>(r0 + off), CG) : 0u;
+    a[mt][1] = r1 ? ld_act(reinterpret_cast<const uint32_t*>(r1 + off), CG) : 0u;
+    a[mt][2] = r0 ? ld_act(reinterpret_cast<const uint32_t*>(r0 + off + 16), CG) : 0u;
+    a[mt][3] = r1 ? ld_act(reinterpret_cast<const uint32_t*>(r1 + off + 16), CG) : 0u;
+    xa[mt] = r0 ? ld_act(xg[mt][0] + (k0 >> 5) + C, CG) : 0.f;
+    xb[mt] = r1 ? ld_act(xg[mt][1] + (k0 >> 5) + C, CG) : 0.f;
   }
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) {
@@ -1184,8 +1187,8 @@ __global__ void __launch_bounds__(BW * 32) gemm_decode_kernel(const Params p) {
   static_assert(!FC1 || (S::GATED && !S::SOFTCAP && BW % 2 == 0), "gated fc1 groups pair adjacent warps");
   const int d = blockIdx.y;
   if (FC1) grid_wait();
-  if (d >= __ldg(p.plan)) return;
-  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), rows = __ldg(p.plan + kPlanStart + d + 1) - s0;
+  if (d >= __ldcg(p.plan)) return;
+  const int e = __ldcg(p.plan + kPlanExp + d), s0 = __ldcg(p.plan + kPlanStart + d), rows = __ldcg(p.plan + kPlanStart + d + 1) - s0;
   const int* list = p.order + s0;
   constexpr int kH = S::H, kI = S::I;
   constexpr int N = FC1 ? S::N1 : kH, K = FC1 ? kH : kI, KC = K / kChunk;
@@ -1201,7 +1204,7 @@ __global__ void __launch_bounds__(BW * 32) gemm_decode_kernel(const Params p) {
     xr[0][half] = nullptr;
     xg[0][half] = nullptr;
     if (m < rows) {
-      const int q = __ldg(list + m), r = FC1 ? row_of(p, q) : q;
+      const int q = __ldcg(list + m), r = FC1 ? row_of(p, q) : q;
       xr[0][half] = xbase + static_cast<size_t>(r) * K;
       xg[0][half] = sbase + static_cast<size_t>(r) * (K / 32);
     }
@@ -1240,10 +1243,10 @@ __global__ void __launch_bounds__(BW * 32) gemm_decode_kernel(const Params p) {
         const uint32_t* wd = reinterpret_cast<const uint32_t*>(wl);
         const uint8_t* sb = reinterpret_cast<const uint8_t*>(sl);
         const int k0 = cc * kChunk;
-        group_rows<1, 0>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
-        group_rows<1, 1>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
-        group_rows<1, 2>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
-        group_rows<1, 3>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 0, true>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 1, true>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 2, true>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
+        group_rows<1, 3, true>(acc, wd, sb, xr, xg, k0, t, lut_lo, lut_hi);
       }
     }
   }
@@ -1254,7 +1257,7 @@ __global__ void __launch_bounds__(BW * 32) gemm_decode_kernel(const Params p) {
     for (int half = 0; half < 2; ++half) {
       const int m = g + 8 * half;
       if (m < rows) {
-        const size_t at = static_cast<size_t>(__ldg(list + m)) * kH + nb * 32;
+        const size_t at = static_cast<size_t>(__ldcg(list + m)) * kH + nb * 32;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
           const int n = nt * 8 + 2 * t;
@@ -1284,7 +1287,7 @@ __global__ void __launch_bounds__(BW * 32) gemm_decode_kernel(const Params p) {
     grid_launch();
     constexpr int kGroups = BW / 2;
     for (int i = tid; i < kGroups * rows; i += BW * 32) {
-      const int m = i / kGroups, grp = i % kGroups, q = __ldg(list + m);
+      const int m = i / kGroups, grp = i % kGroups, q = __ldcg(list + m);
       float amax = 0.f;
 #pragma unroll
       for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(hsm[m][grp * 32 + i]));
