@@ -25,8 +25,8 @@ window, pitch = 2048, 2048 + 13
 for b in (1, 2, 4):
     for steps in (13, 16):
         for trial in range(50):
-            starts = torch.randint(0, 200000, (b,), device=d)
-            ring_slots = torch.randint(0, 8, (b,), device=d)
+            starts = torch.randint(-20, 200000, (b,), device=d) if trial % 2 else torch.randint(-20, 20, (b,), device=d)  # -1: dummy rows
+            ring_slots = torch.randint(-1, 8, (b,), device=d)
             counts = torch.randint(0, steps + 1, (b,), device=d)
             p, r, g = wc.feedback_rows(starts, ring_slots, counts, steps, window, pitch)
             offsets = torch.arange(steps, device=d)
