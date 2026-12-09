@@ -60,13 +60,13 @@ def reference(src, dst, slots, counts, layered: bool = True) -> None:
 
 @triton.jit
 def _feedback_rows(starts, ring_slots, counts, positions, rows, pages, B, S: tl.constexpr, WINDOW, PITCH,
-                   BLOCK: tl.constexpr):
+                   S_STARTS, S_SLOTS, S_COUNTS, BLOCK: tl.constexpr):
     i = tl.arange(0, BLOCK)
     mask = i < B * S
     b, off = i // S, i % S
-    start = tl.load(starts + b, mask, 0).to(tl.int64)
-    count = tl.load(counts + b, mask, 0).to(tl.int64)
-    ring_slot = tl.load(ring_slots + b, mask, 0).to(tl.int64)
+    start = tl.load(starts + b * S_STARTS, mask, 0).to(tl.int64)  # strided: the accept graph passes meta[:, 1] / [:, 2]
+    count = tl.load(counts + b * S_COUNTS, mask, 0).to(tl.int64)
+    ring_slot = tl.load(ring_slots + b * S_SLOTS, mask, 0).to(tl.int64)
     pos = start + off
     slot = tl.where(off < count, ring_slot, 0)
     ring = pos % WINDOW
@@ -82,5 +82,5 @@ def feedback_rows(starts, ring_slots, counts, steps: int, window: int, pitch: in
     b = starts.shape[0]
     out = torch.empty((3, b * steps), dtype=torch.int64, device=starts.device)
     _feedback_rows[(1,)](starts, ring_slots, counts, out[0], out[1], out[2], b, steps, window, pitch,
-                         triton.next_power_of_2(b * steps), num_warps=1)
+                         starts.stride(0), ring_slots.stride(0), counts.stride(0), triton.next_power_of_2(b * steps), num_warps=1)
     return out[0], out[1], out[2]
