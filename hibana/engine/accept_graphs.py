@@ -40,6 +40,7 @@ import torch
 from hibana.engine import graph_set
 from hibana.engine.accept import MAX_STOPS, accept_block
 from hibana.engine.rejection import gate_slots
+from hibana.kernels import accept_copy
 
 def enabled() -> bool:
     """HIBANA_DEVICE_ACCEPT."""
@@ -80,6 +81,8 @@ class AcceptGraphs:
         )
         # HIBANA_MTP_SAMPLE or DFlash2: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
         self.point_mass = os.environ.get("HIBANA_NGRAM_DEVICE_ACCEPT") == "1"
+        # HIBANA_ACCEPT_PACKED=1: one upload for params, rng, meta and relax, one launch for y, q and support
+        self.packed = os.environ.get("HIBANA_ACCEPT_PACKED") == "1" and spec.device.type == "cuda"
         # HIBANA_COMMIT_FUSED=1: the conv / aux window commit as one copy kernel per tensor (kernels/window_commit.py)
         self.commit_fused = False
         if os.environ.get("HIBANA_COMMIT_FUSED") == "1" and spec.device.type == "cuda":
@@ -122,22 +125,43 @@ class AcceptGraphs:
         # capture's eager warm-up runs the feedback on them, and a start or ring slot of -1 scatters the draft's K/V
         # before the start of its cache
         meta[:, :3] = 0
+        packed = self.packed
+        if packed:
+            # HIBANA_ACCEPT_PACKED=1: params | rng | meta | relax as views of one int64 block (device and pinned host),
+            # so a round uploads them with one copy instead of four.
+            words = b * 4 + b * 2 + b * META + b
+            dev_pack = torch.zeros(words, dtype=torch.int64, device=d)
+            host_pack = torch.zeros(words, dtype=torch.int64, pin_memory=pin)
+            def carve(pack):
+                o = [0]
+                def take(n):
+                    v = pack[o[0]:o[0] + n]
+                    o[0] += n
+                    return v
+                return (take(b * 4).view(torch.float32).view(b, 8), take(b * 2).view(b, 2), take(b * META).view(b, META),
+                        take(b).view(torch.float32).view(2, b))
+            d_params, d_rng, d_meta, d_relax = carve(dev_pack)
+            h_params, h_rng, h_meta, h_relax = carve(host_pack)
+            d_meta.copy_(meta)
+            h_meta.fill_(-1)
+            meta = d_meta
         return {
+            **({"dev_pack": dev_pack, "host_pack": host_pack} if packed else {}),
             "y": torch.zeros((b, k), dtype=torch.int64, device=d),
-            "relax": torch.zeros((2, b), dtype=torch.float32, device=d),
+            "relax": d_relax if packed else torch.zeros((2, b), dtype=torch.float32, device=d),
             "meta": meta,
-            "host_relax": torch.zeros((2, b), dtype=torch.float32, pin_memory=pin),
-            "host_meta": torch.full((b, META), -1, dtype=torch.int64, pin_memory=pin),
+            "host_relax": h_relax if packed else torch.zeros((2, b), dtype=torch.float32, pin_memory=pin),
+            "host_meta": h_meta if packed else torch.full((b, META), -1, dtype=torch.int64, pin_memory=pin),
             # y [k] | z [s] | accepted | count | flags [k]
             "packet": torch.zeros((b, 2 * k + s + 2), dtype=torch.int64, device=d),
             "counts": torch.zeros(b, dtype=torch.int64, device=d),
             "host_packet": torch.zeros((b, 2 * k + s + 2), dtype=torch.int64, pin_memory=pin),
             "event": torch.cuda.Event(),
             # sampled batches: per-row sampling parameters and Philox (seed, offset), the decision's outputs
-            "params": torch.zeros((b, 8), dtype=torch.float32, device=d),
-            "rng": torch.zeros((b, 2), dtype=torch.int64, device=d),
-            "host_params": torch.zeros((b, 8), dtype=torch.float32, pin_memory=pin),
-            "host_rng": torch.zeros((b, 2), dtype=torch.int64, pin_memory=pin),
+            "params": d_params if packed else torch.zeros((b, 8), dtype=torch.float32, device=d),
+            "rng": d_rng if packed else torch.zeros((b, 2), dtype=torch.int64, device=d),
+            "host_params": h_params if packed else torch.zeros((b, 8), dtype=torch.float32, pin_memory=pin),
+            "host_rng": h_rng if packed else torch.zeros((b, 2), dtype=torch.int64, pin_memory=pin),
             "z_s": torch.zeros((b, s), dtype=torch.int64, device=d),
             "flags_s": torch.zeros((b, k), dtype=torch.int64, device=d),
             "fit": torch.zeros(b, dtype=torch.int32, device=d),
@@ -260,12 +284,21 @@ class AcceptGraphs:
                     hp[i, 3] = 1.0
                     hp[i, 4], hp[i, 5], hp[i, 6], hp[i, 7] = gate_slots(p)
                 hr[i, 0], hr[i, 1] = r.rng_seed, o
-            st["params"].copy_(hp, non_blocking=True)
-            st["rng"].copy_(hr, non_blocking=True)
-            st["y"][:b].copy_(y[:, :k])
-            if size > b:
-                st["y"][b:].zero_()
-            if self.q_width and batch.proposal.probabilities is None:  # a point mass on each draft (eligible_sampled)
+            if not (self.packed and fused_sampled):  # packed: uploaded with meta and relax below
+                st["params"].copy_(hp, non_blocking=True)
+                st["rng"].copy_(hr, non_blocking=True)
+            prob = batch.proposal.probabilities
+            copied3 = (self.packed and self.q_width and size == b and prob is not None
+                       and accept_copy.supported(y, prob, batch.proposal.support, st["y"], st["q"], st["support"], k))
+            if copied3:  # y, q and support in one launch (HIBANA_ACCEPT_PACKED)
+                accept_copy.copy3(y, prob, batch.proposal.support, st["y"], st["q"], st["support"], k)
+            else:
+                st["y"][:b].copy_(y[:, :k])
+                if size > b:
+                    st["y"][b:].zero_()
+            if copied3:
+                pass
+            elif self.q_width and batch.proposal.probabilities is None:  # a point mass on each draft (eligible_sampled)
                 st["q"][:b].zero_()
                 st["q"][:b, :, 0] = 1.0
                 st["support"][:b].fill_(-3)  # no candidate token
@@ -307,8 +340,11 @@ class AcceptGraphs:
                 host_relax[0, i] = 1.0  # the host rule's exact row inside a relaxed batch
         if size > b:
             host_meta[b:, :3] = 0
-        st["meta"].copy_(host_meta, non_blocking=True)
-        st["relax"].copy_(host_relax, non_blocking=True)
+        if self.packed:  # params | rng | meta | relax in one upload
+            st["dev_pack"].copy_(st["host_pack"], non_blocking=True)
+        else:
+            st["meta"].copy_(host_meta, non_blocking=True)
+            st["relax"].copy_(host_relax, non_blocking=True)
         if not sampled:
             st["y"][:b].copy_(y[:, :k])
             if size > b:
