@@ -268,7 +268,7 @@ class GatedDeltaNet:
         ssm_states = ctx.state_pool.ssm[self.layer_id]
         conv = verify_convolve(mixed_qkv, conv_states, self.conv_weight, ctx.seq_slots,
                                ctx.verify_conv_windows[self.layer_id], s_len,
-                               rows_seq=ctx.verify_rows_seq, rows_pos=ctx.verify_rows_pos)
+                               rows_seq=ctx.verify_rows_seq, rows_pos=ctx.verify_rows_pos, leaves=ctx.verify_leaves)
         q, k, v = self._split_heads(conv.reshape(1, mixed_qkv.shape[0], self.conv_dim))
         window = _window(ctx)
         if window is not None:  # records into the round's ring; `_window_out` finishes the output
@@ -278,7 +278,10 @@ class GatedDeltaNet:
                                  norm=self._window_norm(z), cu_seqlens=ctx.cu_seqlens if ragged else None)
         cuda = self.cuda_verify and gdn_verify.supports(k, v, ssm_states)
         recurrence = gdn_verify.verify if cuda else fused_sigmoid_gating_delta_rule_update
-        core = recurrence(
+        leaf = {"leaf_n": ctx.verify_leaves} if ctx.verify_leaves else {}  # sibling leaves: the CUDA recurrence only
+        if leaf and not cuda:
+            raise ValueError("verify leaves need the CUDA verify recurrence")
+        core = recurrence(**leaf,
             A_log=self.A_log, dt_bias=self.dt_bias, softplus_beta=1.0, softplus_threshold=20.0,
             q=q, k=k, v=v, a=a, b=b,
             initial_state_source=ssm_states, initial_state_indices=ctx.seq_slots,

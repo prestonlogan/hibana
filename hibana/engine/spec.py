@@ -165,6 +165,7 @@ class Verification:
     slots_all: torch.Tensor | None = None
     rope_positions: torch.Tensor | None = None  # positions plus each request's image delta (engine/mrope.py)
     kv_all: list | None = None
+    leaf_pages: torch.Tensor | None = None  # HIBANA_LEAF_ALTS: the reserved pages after the chain's (engine/leaf_graphs.py)
 
 
 class SpecDecoder:
@@ -345,6 +346,17 @@ class SpecDecoder:
             for graphs in self.width_graphs.values():
                 graphs.accept = AcceptGraphs(self, graphs)
                 graphs.accept.capture(log=log)
+        from hibana.engine import leaf_graphs
+        leaves, max_depth = leaf_graphs.config()
+        self.leaf_graphs = {}
+        if leaves and AcceptGraphs.supported(self) and self.ex.max_batch >= 1:
+            for depth in self.verify_depths:
+                if depth <= max_depth and depth + 1 + leaves <= self.steps:
+                    graphs = leaf_graphs.LeafVerifyGraphs(self, depth, leaves)
+                    graphs.capture(log=log)
+                    graphs.accept = leaf_graphs.LeafAcceptGraphs(self, graphs)
+                    graphs.accept.capture(log=log)
+                    self.leaf_graphs[depth] = graphs
 
     @property
     def bytes(self) -> int:
@@ -592,8 +604,10 @@ class SpecDecoder:
         if b_sz == 1 and ex.use_graphs and d.type == "cuda" and new_pages_flat.dtype == torch.int32 and new_pages_flat.is_contiguous():
             r0 = reqs[0]
             kv_all = [ex.state.step_pages(r0)[:r0.committed_len + s_len]]
+            leaf = getattr(self, "leaf_graphs", {}).get(k)
+            leaf_pages = new_pages[0, s_len:s_len + leaf.leaves] if leaf is not None and sampled else None
             return Verification(list(reqs), proposal, sampled, None, None, new_pages_flat,
-                                slots_t, kv_all, t0, t1, drafted_host, rope_positions=None)
+                                slots_t, kv_all, t0, t1, drafted_host, rope_positions=None, leaf_pages=leaf_pages)
         tokens_v = torch.cat([toks_t.unsqueeze(1), y], dim=1).reshape(-1)
         positions = torch.cat([torch.arange(r.context_len - 1, r.context_len - 1 + s_len, device=d) for r in reqs])
         kv_indptr = [0]
@@ -712,6 +726,14 @@ class SpecDecoder:
         s_len = k + 1
         seqs = [(r.context_len - 1, s_len, pages) for r, pages in zip(batch.requests, batch.kv_pages)]
         variant = self.ex.variant(seqs)
+        if batch.leaf_pages is not None and variant == "dense" and self.ex.use_graphs:
+            lg = self.leaf_graphs.get(k)
+            p = batch.proposal
+            if (lg is not None and batch.sampled and not getattr(self, "_last_was_ngram", False) and self.device_accept
+                    and p.probabilities is not None and p.support is not None and p.columns is None
+                    and all(r.grammar is None for r in batch.requests)
+                    and lg.accept.eligible_sampled(batch.requests, p)):
+                return self._verify_leaves(batch, lg)
         graphs = self.width_graphs.get(k, self.verify_graphs)
         if self.ex.use_graphs and graphs is not None and variant in graphs.variants:
             norm_rows, z_flat, ctx, layers, logits = graphs.run(batch.tokens, batch.positions, batch.pages,
@@ -747,6 +769,28 @@ class SpecDecoder:
             batch.rope_positions = self._rope(batch.positions, batch.requests, [s_len])
         ctx = self.context(batch, self._eager_wrapper())
         self.finish(batch, self.ex.model.forward(batch.tokens, ctx))
+
+    def _verify_leaves(self, batch: Verification, lg) -> None:
+        """A sampled round with sibling leaves (engine/leaf_graphs.py): draw the alternatives to y1, replay the leaf
+        verify graph and its device accept; a law wider than the candidates takes the host path on the chain's rows."""
+        from hibana.engine import sampling_rng
+        from hibana.kernels import leaf_alts
+        r0 = batch.requests[0]
+        p = batch.proposal
+        st = lg._st[1]
+        rng = sampling_rng.rows("leaf_alts", [[r0.rng_seed, sampling_rng.ROUND_STRIDE * r0.spec_rounds + leaf_alts.ALT_OFFSET]],
+                                torch.int64, self.device)
+        leaf_alts.draw(p.probabilities[:, 0], p.support[:, 0], p.tokens[:, 0], rng, lg.leaves, out=st["alts"])
+        norm_rows, logits, _, layers, _ = lg.run_leaves(batch)
+        if self.timing:
+            torch.cuda.synchronize()
+        if lg.accept.round(batch, p.tokens, batch.started, batch.prepared):
+            self.leaf_rounds = getattr(self, "leaf_rounds", 0) + 1
+            return
+        s_len = p.tokens.shape[1] + 1
+        norm = norm_rows.view(1, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
+        layers = {lid: value.view(1, s_len, -1).clone() for lid, value in layers.items()} if layers else None
+        self._accept_batch(batch, logits.view(1, s_len, -1), VerifiedFeatures(norm, layers))
 
     @staticmethod
     def _confidence_rows(reqs, confidence):

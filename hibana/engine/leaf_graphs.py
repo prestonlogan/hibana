@@ -1,0 +1,243 @@
+"""Sibling-leaf verification (HIBANA_LEAF_ALTS=L, HIBANA_LEAF_MAX_DEPTH=D): a sampled round at batch one and depth
+k <= D verifies, beside its chain (pending token, drafts y1..yk: rows 0..k), L alternatives to y1 drawn from the
+drafter's law at step 0 without y1 and without replacement (kernels/leaf_alts.draw), each a child of the pending token:
+rows s..s+L-1 (s = k + 1), at y1's position, on the round's spare reserved pages. When y1 is rejected, the leaves are
+tested by recursive rejection sampling (kernels/sampled_verify.verify_leaves; the emitted law stays the target's); an
+accepted leaf becomes token 1 (two tokens instead of one) once its rows are promoted into row 1
+(kernels/leaf_alts.Promotion: the GDN ring, convolution and PLE windows, the drafter's feature rows, KV and index-key
+pages), and the commit and feedback read the main rows as usual.
+
+Rows past the chain: attention sees each leaf as its own request (the committed prefix, the pending token, the leaf);
+the GDN recurrence and the causal convolutions treat the last L rows of the one sequence as children of row 0
+(kernels/csrc/gdn_verify.cu leaf_n, kernels/verify_conv.py LEAVES, model/flashnext/ple.py). Dense attention only
+(every row inside the indexer budget), batch one only.
+"""
+from __future__ import annotations
+
+import os
+
+import torch
+
+from hibana.engine import graph_set
+from hibana.engine.accept_graphs import SAMPLED_CANDIDATES, AcceptGraphs
+from hibana.engine.context import ForwardContext
+from hibana.engine.graphs import check_context_capacity
+from hibana.engine.spec_graphs import VerifyGraphs, _prefill_wrapper
+
+
+def config() -> tuple[int, int]:
+    """(leaves, max depth); (0, 0) when off."""
+    leaves = int(os.environ.get("HIBANA_LEAF_ALTS", "0"))
+    return (leaves, int(os.environ.get("HIBANA_LEAF_MAX_DEPTH", "4"))) if leaves > 0 else (0, 0)
+
+
+class LeafVerifyGraphs(VerifyGraphs):
+    def __init__(self, spec, depth: int, leaves: int):
+        super().__init__(spec, depth, sizes=(1,))
+        self.leaves = leaves
+        self.rows = self.s_len + leaves
+        self.variants = ("dense",)
+        if self.rows > spec.steps:
+            raise ValueError(f"leaf verify: {self.rows} rows exceed the reserved {spec.steps}")
+
+    def _static(self, b: int) -> dict:
+        assert b == 1
+        d, s, L, n = self.device, self.s_len, self.leaves, self.rows
+        st = {
+            "tokens": torch.zeros(n, dtype=torch.int64, device=d),
+            "positions": torch.zeros(n, dtype=torch.int64, device=d),
+            "rope_positions": torch.zeros(n, dtype=torch.int64, device=d) if self.ex.mrope else None,
+            "pages": torch.zeros(n, dtype=torch.int32, device=d),
+            "slots": torch.zeros(1, dtype=torch.int32, device=d),
+            # attention: the chain, then each leaf as a request of one row
+            "qo_indptr": torch.tensor([0] + [s + i for i in range(L + 1)], dtype=torch.int32, device=d),
+            "kv_indptr": torch.zeros(L + 2, dtype=torch.int32, device=d),
+            "kv_indices": torch.zeros((L + 1) * (self.max_context + 2), dtype=torch.int32, device=d),
+            "last_page_len": torch.ones(L + 1, dtype=torch.int32, device=d),
+            "cu": torch.tensor([0, n], dtype=torch.int32, device=d),  # the recurrence: one sequence of n rows
+            "side": self.ex.extras.buffers(n) if self.ex.extras is not None else None,
+            "alts": torch.zeros((1, L), dtype=torch.int64, device=d),
+            "leaf_pages": torch.zeros(L, dtype=torch.int32, device=d),
+            "host_qo": torch.tensor([0] + [s + i for i in range(L + 1)], dtype=torch.int32),
+            "host_last": torch.ones(L + 1, dtype=torch.int32),
+        }
+        st["wrapper"] = _prefill_wrapper(self._ws, st)
+        st["ctx"] = ForwardContext(
+            feature_request=self.spec.proposer.requirements.features,
+            mode="verify", kv_pool=self.ex.kv_pool, state_pool=self.ex.state_pool, positions=st["positions"],
+            rope_positions=st["rope_positions"],
+            pages=st["pages"], seq_len=n, cu_seqlens=st["cu"], seq_slots=st["slots"],
+            seq_prefix_lens=[0], seq_lens=[n], verify_steps=n, verify_leaves=L,
+            verify_scratch=torch.arange(1, dtype=torch.int32, device=d), inter_ssm=self.spec.inter_ssm,
+            verify_replay=self.spec.replay.layer_inputs if self.spec.replay is not None else {},
+            verify_conv_windows=self.spec.conv_windows, verify_aux_windows=self.spec.aux_windows,
+            paged_prefill_wrapper=st["wrapper"], extras=st["side"],
+        )
+        return st
+
+    def _plan(self, st: dict, kv_all: list[torch.Tensor], committed: int | None = None,
+              leaf_pages: torch.Tensor | None = None) -> None:
+        s, L = self.s_len, self.leaves
+        main = kv_all[0]
+        check_context_capacity([main.shape[0]], self.max_context)
+        c = main.shape[0] - s if committed is None else committed
+        if leaf_pages is None:
+            leaf_pages = torch.zeros(L, dtype=torch.int32, device=self.device)
+        head = main[:c + 1]  # the committed prefix and the pending token
+        parts = [main]
+        for l in range(L):
+            parts += [head, leaf_pages[l:l + 1]]
+        indptr = torch.tensor([0, c + s] + [c + s + (l + 1) * (c + 2) for l in range(L)], dtype=torch.int32)
+        self.ex.attention.paged_prefill(st["wrapper"], st["host_qo"], indptr, torch.cat(parts), st["host_last"],
+                                        causal=True, guard=False, page_size=1)
+
+    def _prologue(self, st: dict) -> None:
+        """The leaf rows' inputs from row 1's and the round's alternatives / pages (inside the graph)."""
+        s, L = self.s_len, self.leaves
+        st["tokens"][s:].copy_(st["alts"].view(-1))
+        st["positions"][s:].copy_(st["positions"][1:2].expand(L))
+        if st["rope_positions"] is not None:
+            st["rope_positions"][s:].copy_(st["rope_positions"][1:2].expand(L))
+        st["pages"][s:].copy_(st["leaf_pages"])
+        side = st["side"]
+        if side is not None and side.qsa_members is not None:
+            # row 1's key group with its own page replaced by the leaf's; a leaf writes a compressed key where row 1 does
+            side.qsa_members[s:].copy_(side.qsa_members[1:2].expand(L, -1))
+            side.qsa_members[s:, -1].copy_(st["leaf_pages"])
+            side.qsa_writes[s:].copy_(torch.where(side.qsa_writes[1:2] != 0, st["leaf_pages"], torch.zeros_like(st["leaf_pages"])))
+
+    def capture(self, log=None) -> None:
+        st = self._static(1)
+        self._st[1] = st
+        self._plan(st, [torch.zeros(self.s_len + 1, dtype=torch.int32, device=self.device)])
+
+        def warm():
+            self._prologue(st)
+            self.ex.model.logits(self.ex.model.forward(st["tokens"], st["ctx"])["norm"]).argmax(-1)
+
+        def body():
+            self._prologue(st)
+            out = self.ex.model.forward(st["tokens"], st["ctx"])
+            st["norm"] = out["norm"]
+            st["features"] = out.get("features")
+            logits = self.ex.model.logits(out["norm"])
+            st["argmax"] = logits.argmax(-1)
+            st["logits"] = logits
+        self._graphs[1, "dense"] = graph_set.capture(self._pool, body, warmup=warm)
+        if log:
+            log(f"  captured leaf verify graph: depth {self.s_len - 1}, {self.leaves} leaves")
+
+    def _leaf_ple(self, st: dict, r0) -> None:
+        """Each leaf's PLE row (the n-gram ending in the leaf after the pending token): a one-draft gather writes the
+        pending token's row and the leaf's into rows s-1+l, s+l; leaves last to first, so each overwrites only the row
+        before it, and the chain's gather (extras.fill) rewrites rows 0..s-1 afterwards."""
+        ext, side, s = self.ex.extras, st["side"], self.s_len
+        if side.ple_rows is None:
+            return
+        hp = [ext._history(r0, r0.context_len - 1) + [r0.output_ids[-1]]]
+        for l in reversed(range(self.leaves)):
+            ext.ple.verify_rows_device(hp, st["alts"][:, l:l + 1], ext.eos, out=side.ple_rows[s - 1 + l:s + 1 + l])
+
+    def run_leaves(self, batch):
+        """Replay for a leaf round (Verification.leaf_pages set, the alternatives drawn into st["alts"]). Returns the
+        chain's (norm rows, logits, features) like `run` (rows 0..s-1; the leaves' rows follow in the buffers)."""
+        from hibana.kernels import flashnext_fast
+        st = self._st[1]
+        s = self.s_len
+        r0 = batch.requests[0]
+        delta = r0.rope.delta if r0.rope is not None else 0
+        flashnext_fast.fill_verify_1seq(batch.proposal.tokens, batch.pages, r0.output_ids[-1], r0.context_len - 1, delta,
+                                        r0.slot, s, st["tokens"], st["positions"], st["rope_positions"], st["pages"], st["slots"])
+        st["leaf_pages"].copy_(batch.leaf_pages)
+        self._plan(st, batch.kv_pages, r0.committed_len, batch.leaf_pages)
+        if st["side"] is not None:
+            self._leaf_ple(st, r0)
+            self.ex.extras.fill(st["side"], batch.requests, batch.proposal.tokens,
+                                [(r0.context_len - 1, s, batch.kv_pages[0])], s, columns=batch.proposal.columns)
+        self._graphs[1, "dense"].replay()
+        layers = {lid: value[:s] for lid, value in st["features"].items()} if st["features"] else None
+        return st["norm"][:s], st["logits"][:s], st["ctx"], layers, st["logits"][:s]
+
+
+class LeafAcceptGraphs(AcceptGraphs):
+    """AcceptGraphs over a LeafVerifyGraphs: the decision tests the leaves and promotes an accepted one; the commit and
+    the feedback read the chain's rows."""
+
+    def __init__(self, spec, verify_graphs: LeafVerifyGraphs):
+        super().__init__(spec, verify_graphs)
+        self.leaves = verify_graphs.leaves
+        self.promotion = None
+
+    def _static(self, b: int) -> dict:
+        st = super()._static(b)
+        st["leaf"] = torch.full((b,), -1, dtype=torch.int64, device=self.device)
+        return st
+
+    def _build_promotion(self) -> None:
+        from hibana.kernels.leaf_alts import PAGE, Promotion
+        spec, vst, pool = self.spec, self.vg._st[1], self.ex.kv_pool
+        n = self.vg.rows
+        pr = Promotion(self.device)
+        rep = spec.replay
+        fused = getattr(rep, "fused", False)
+        for t in (rep.raw_k_all, rep.raw_v_all, rep.gates_all, rep.betas_all):  # [(2,) layers, B, heads, steps(, dim)]
+            if fused:
+                pr.add(t[0, :, 0], 2, half=t.stride(0))
+            else:
+                pr.add(t[:, 0], 2)
+        pr.epoch = rep.fc_epoch if fused else None
+        pr.add(spec.conv_windows_all[:, 0], 1)  # [layers, n, steps, C, taps]
+        for w in spec.aux_windows.values():  # [n, steps, ...]
+            pr.add(w[0], 0)
+        for lid, f in (vst["features"] or {}).items():
+            assert f.shape[0] == n, (lid, f.shape)
+            pr.add(f, 0)
+        pr.add(vst["norm"], 0)
+        pr.add(vst["tokens"], 0)
+        for lid in pool.layer_ids:
+            pr.add(pool.k[lid], 0, PAGE)
+            pr.add(pool.v[lid], 0, PAGE)
+        for t in pool.page_aux.values():
+            pr.add(t, 0, PAGE)
+        pr.build()
+        self.promotion = pr
+
+    def capture(self, log=None) -> None:
+        self._build_promotion()
+        super().capture(log=log)
+        if log:
+            log(f"  leaf promotion: {self.promotion.table.shape[0]} tensors, {self.promotion.bytes / 1e6:.2f} MB per hit")
+
+    def _decide_body(self, b: int, st: dict) -> None:
+        from hibana.kernels.sampled_verify import verify_candidates
+        vst = self.vg._st[b]
+        s, n = self.s, self.vg.rows
+        logits = vst["logits"][:n].view(1, n, -1)
+        values, index = logits.topk(SAMPLED_CANDIDATES, dim=-1)
+        y = st["y"]
+        alts = vst["alts"]
+        accepted, correction, flags, fit, leaf = verify_candidates(values, index, y, st["params"], st["rng"], st["q"],
+                                                                   st["support"], alts=alts)
+        hit = leaf >= 0
+        alt = alts.gather(1, leaf.clamp(min=0).unsqueeze(1)).squeeze(1)
+        y[:, 0].copy_(torch.where(hit, alt, y[:, 0]))  # an accepted leaf is token 1: the packet and the commit read it
+        offsets = torch.arange(s, device=self.device).unsqueeze(0)
+        drafted = torch.cat([y, y[:, -1:]], dim=1)
+        st["z_s"].copy_(torch.where(offsets < accepted.unsqueeze(1), drafted, correction.unsqueeze(1)))
+        st["flags_s"].copy_(flags)
+        st["fit"].copy_(fit)
+        st["leaf"].copy_(leaf)
+        self.promotion.run(st["leaf"], s, vst["pages"])
+
+    def _counts_body(self, b: int, st: dict, sampled: bool = False) -> None:
+        super()._counts_body(b, st, sampled)
+
+    def _writes_body(self, b: int, st: dict, commit: bool = True) -> None:
+        vst = self.vg._st[b]
+        s = self.s
+        full = vst["features"]
+        vst["features"] = {lid: f[:s] for lid, f in full.items()} if full else full
+        try:
+            super()._writes_body(b, st, commit)
+        finally:
+            vst["features"] = full

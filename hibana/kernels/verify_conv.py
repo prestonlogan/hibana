@@ -10,7 +10,7 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
               C0: tl.constexpr, C1: tl.constexpr, C2: tl.constexpr,
               W0: tl.constexpr, W1: tl.constexpr,
               O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr, O3: tl.constexpr,
-              SILU: tl.constexpr, RAGGED: tl.constexpr, BLOCK: tl.constexpr):
+              SILU: tl.constexpr, RAGGED: tl.constexpr, BLOCK: tl.constexpr, LEAVES: tl.constexpr = 0):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = i < N
     channel = i % D
@@ -22,14 +22,23 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
         token, batch = i // D % S, i // (D * S)
     slot = tl.load(Slots + batch, valid, 0)
     acc = tl.full((BLOCK,), 0, tl.float32)
+    if LEAVES > 0:  # a sequence's last LEAVES rows are alternatives at position 1 (children of row 0)
+        leaf = token >= S - LEAVES
+        position = tl.where(leaf, 1, token)
+    else:
+        position = token
     for tap in tl.static_range(4):
-        index = token + tap - 3
+        index = position + tap - 3
+        if LEAVES > 0 and tap == 3:
+            xrow = token  # a leaf reads itself, not row 1
+        else:
+            xrow = index
         history = tl.load(State + slot * C0 + channel * C1 + (index + 3) * C2,
                           valid & (index < 0), 0)
         if RAGGED:  # a sequence's rows are contiguous: position index is `tap - 3` rows back
             current = tl.load(X + (row + tap - 3) * D + channel, valid & (index >= 0), 0)
         else:
-            current = tl.load(X + (batch * S + index) * D + channel,
+            current = tl.load(X + (batch * S + xrow) * D + channel,
                               valid & (index >= 0), 0)
         value = tl.where(index < 0, history, current)
         weight = tl.load(Weight + channel * W0 + tap * W1, valid, 0).to(tl.float32)
@@ -49,18 +58,22 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
     tl.store(Out + i, acc, valid)
 
 
-def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True, rows_seq=None, rows_pos=None):
+def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True, rows_seq=None, rows_pos=None, leaves=0):
     """Return convolution/SiLU and write each candidate's three-token state.
 
     The committed state is read-only. Window strides may retain a larger
     verification capacity than this call's width; unused rows stay untouched.
     With `rows_seq` and `rows_pos` (int32 [rows]: each row's sequence and position in it, a sequence's rows
     contiguous and in order) the sequences have their own lengths, at most `steps`.
+    With `leaves` L > 0 each sequence's last L of its `steps` rows are alternatives to its row 1 (children of row 0):
+    each reads row 0 and the history as row 1 does, and itself in row 1's place; its window lands in its own row.
     """
     if x.ndim != 2 or not x.is_contiguous() or x.dtype != torch.bfloat16:
         raise ValueError('verification convolution requires a contiguous BF16 matrix')
     rows, dim = x.shape
     ragged = rows_seq is not None
+    if leaves and (ragged or steps < leaves + 2):
+        raise ValueError('verification leaves need fixed-length sequences with a main chain of at least two rows')
     if ragged:  # each row names its sequence
         layout_ok = (rows_pos is not None and rows_seq.shape == rows_pos.shape == (rows,)
                      and rows_seq.dtype == rows_pos.dtype == torch.int32)
@@ -74,5 +87,5 @@ def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True,
     _convolve[(triton.cdiv(x.numel(), 512),)](
         x, state, weight, slots, windows, out, rows_seq if ragged else slots, rows_pos if ragged else slots,
         x.numel(), dim, steps, *state.stride(), *weight.stride(), *windows.stride(), activation, ragged, 512,
-        enable_fp_fusion=False)
+        int(leaves), enable_fp_fusion=False)
     return out

@@ -418,11 +418,22 @@ class PleLayer:
             steps = ctx.verify_steps
             b = x.shape[0] // steps
             prev = states[ctx.seq_slots.to(torch.int64)]  # [B, C, s_len], read only
-            full = torch.cat([prev, x.view(b, steps, -1).transpose(1, 2)], dim=-1)  # [B, C, s_len + steps]
-            conv = F.conv1d(full, self.conv_weight.unsqueeze(1), dilation=d, groups=x.shape[1])  # [B, C, steps]
+            leaves = ctx.verify_leaves
+            main = steps - leaves
+            xs = x.view(b, steps, -1).transpose(1, 2)
+            full = torch.cat([prev, xs[:, :, :main]], dim=-1)  # [B, C, s_len + main]
+            conv = F.conv1d(full, self.conv_weight.unsqueeze(1), dilation=d, groups=x.shape[1])  # [B, C, main]
             windows = ctx.verify_aux_windows.get(self.STATE_NAME)
             if windows is not None:  # state after step j = the s_len rows ending at token j
-                windows[:b, :steps].copy_(full.unfold(2, s_len, 1)[:, :, 1:].permute(0, 2, 1, 3))
+                windows[:b, :main].copy_(full.unfold(2, s_len, 1)[:, :, 1:].permute(0, 2, 1, 3))
+            if leaves:  # alternatives to row 1: the history, row 0 and the leaf
+                outs = [conv]
+                for l in range(leaves):
+                    fl = torch.cat([prev, xs[:, :, :1], xs[:, :, main + l:main + l + 1]], dim=-1)  # [B, C, s_len + 2]
+                    outs.append(F.conv1d(fl, self.conv_weight.unsqueeze(1), dilation=d, groups=x.shape[1])[:, :, 1:])
+                    if windows is not None:
+                        windows[:b, main + l].copy_(fl[:, :, 2:])
+                conv = torch.cat(outs, dim=-1)
             return conv.transpose(1, 2).reshape(x.shape[0], -1).to(x.dtype)
         if ctx is not None and ctx.mode == "decode":
             slot_t = ctx.slots.to(torch.int64)
