@@ -91,7 +91,7 @@ def log_round(request, depth: int, accepted: int, ngram: bool) -> None:
         return
     if _LOG is None:
         _LOG = open(path, "a", buffering=1)
-    _LOG.write(f"{time.perf_counter():.6f} {getattr(request, "request_id", id(request))} {depth} {accepted} {int(bool(ngram))}\n")
+    _LOG.write(f"{time.perf_counter():.6f} {getattr(request, 'request_id', id(request))} {depth} {accepted} {int(bool(ngram))}\n")
 
 
 class AcceptanceDepth:
