@@ -35,7 +35,7 @@ def supports(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None) -> bo
 def verify(A_log, dt_bias, softplus_beta, softplus_threshold, q, k, v, a, b, initial_state_source, initial_state_indices,
            cu_seqlens=None, intermediate_states_buffer=None, intermediate_state_indices=None, cache_ring=False,
            ring_uses_scratch=False, replayssm_rawk=None, replayssm_rawv=None, replayssm_g=None, replayssm_beta=None,
-           fc_applied=None, fc_epoch=None, fc_counts=None, ring_halves=(), leaf_n=0, **_unused) -> torch.Tensor:
+           fc_applied=None, fc_epoch=None, fc_counts=None, ring_halves=(), leaf_n=0, leaf2_n=0, **_unused) -> torch.Tensor:
     """`fused_sigmoid_gating_delta_rule_update` for a verify (L2-normalized q and k, the committed state left as it is):
     q, k [1, T, H, 128], v [1, T, HV, 128], a, b [T, HV]; returns [1, T, HV, 128] BF16."""
     n = (len(cu_seqlens) - 1) if cu_seqlens is not None else initial_state_indices.numel()
@@ -46,7 +46,7 @@ def verify(A_log, dt_bias, softplus_beta, softplus_threshold, q, k, v, a, b, ini
                                intermediate_states_buffer, intermediate_state_indices if intermediate_states_buffer is not None else None,
                                ring.get("ring_k"), ring.get("ring_v"), ring.get("ring_g"), ring.get("ring_beta"),
                                ring.get("ring_indices"), fc_applied if cache_ring else None, fc_epoch if cache_ring else None,
-                               fc_counts if cache_ring else None, list(ring_halves), int(leaf_n))
+                               fc_counts if cache_ring else None, list(ring_halves), int(leaf_n), int(leaf2_n))
 
 
 def commit(state, raw_k, raw_v, gates, betas, slots, counts, out=None, fc_applied=None, fc_epoch=None, ring_halves=()) -> None:

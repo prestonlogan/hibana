@@ -10,7 +10,8 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
               C0: tl.constexpr, C1: tl.constexpr, C2: tl.constexpr,
               W0: tl.constexpr, W1: tl.constexpr,
               O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr, O3: tl.constexpr,
-              SILU: tl.constexpr, RAGGED: tl.constexpr, BLOCK: tl.constexpr, LEAVES: tl.constexpr = 0):
+              SILU: tl.constexpr, RAGGED: tl.constexpr, BLOCK: tl.constexpr, LEAVES: tl.constexpr = 0,
+              LEAVES2: tl.constexpr = 0):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = i < N
     channel = i % D
@@ -22,14 +23,17 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
         token, batch = i // D % S, i // (D * S)
     slot = tl.load(Slots + batch, valid, 0)
     acc = tl.full((BLOCK,), 0, tl.float32)
-    if LEAVES > 0:  # a sequence's last LEAVES rows are alternatives at position 1 (children of row 0)
-        leaf = token >= S - LEAVES
-        position = tl.where(leaf, 1, token)
+    if (LEAVES > 0) or (LEAVES2 > 0):
+        # pos-1 leaves read as row 1, pos-2 leaves as row 2; both read themselves at the current tap
+        t_main = S - LEAVES - LEAVES2
+        is_l1 = (token >= t_main) & (token < t_main + LEAVES)
+        is_l2 = token >= t_main + LEAVES
+        position = tl.where(is_l1, 1, tl.where(is_l2, 2, token))
     else:
         position = token
     for tap in tl.static_range(4):
         index = position + tap - 3
-        if LEAVES > 0 and tap == 3:
+        if ((LEAVES > 0) or (LEAVES2 > 0)) and tap == 3:
             xrow = token  # a leaf reads itself, not row 1
         else:
             xrow = index
@@ -58,22 +62,25 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
     tl.store(Out + i, acc, valid)
 
 
-def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True, rows_seq=None, rows_pos=None, leaves=0):
+def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True, rows_seq=None, rows_pos=None, leaves=0, leaves2=0):
     """Return convolution/SiLU and write each candidate's three-token state.
 
     The committed state is read-only. Window strides may retain a larger
     verification capacity than this call's width; unused rows stay untouched.
     With `rows_seq` and `rows_pos` (int32 [rows]: each row's sequence and position in it, a sequence's rows
     contiguous and in order) the sequences have their own lengths, at most `steps`.
-    With `leaves` L > 0 each sequence's last L of its `steps` rows are alternatives to its row 1 (children of row 0):
-    each reads row 0 and the history as row 1 does, and itself in row 1's place; its window lands in its own row.
+    With `leaves` L1 > 0 the first L1 trailing rows are alternatives to row 1 (children of row 0); the next L2 are
+    alternatives to row 2 (children of rows 0 and 1). Each reads as its position and itself at the current tap; its
+    window lands in its own row.
     """
     if x.ndim != 2 or not x.is_contiguous() or x.dtype != torch.bfloat16:
         raise ValueError('verification convolution requires a contiguous BF16 matrix')
     rows, dim = x.shape
     ragged = rows_seq is not None
-    if leaves and (ragged or steps < leaves + 2):
+    if leaves and (ragged or steps < leaves + leaves2 + 2):
         raise ValueError('verification leaves need fixed-length sequences with a main chain of at least two rows')
+    if leaves2 and (ragged or steps < leaves + leaves2 + 3):
+        raise ValueError('position-two verification leaves need a main chain of at least three rows')
     if ragged:  # each row names its sequence
         layout_ok = (rows_pos is not None and rows_seq.shape == rows_pos.shape == (rows,)
                      and rows_seq.dtype == rows_pos.dtype == torch.int32)
@@ -87,5 +94,5 @@ def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True,
     _convolve[(triton.cdiv(x.numel(), 512),)](
         x, state, weight, slots, windows, out, rows_seq if ragged else slots, rows_pos if ragged else slots,
         x.numel(), dim, steps, *state.stride(), *weight.stride(), *windows.stride(), activation, ragged, 512,
-        int(leaves), enable_fp_fusion=False)
+        int(leaves), int(leaves2), enable_fp_fusion=False)
     return out

@@ -244,10 +244,11 @@ struct VerifyParams {
   const int32_t* fc_counts;     // [B]
   int64_t ring_k_half, ring_v_half, ring_g_half, ring_beta_half;
   // Sibling leaves (HIBANA_LEAF_ALTS): a sequence's last leaf_n tokens are alternatives to its token 1, each a child of
-  // token 0. They do not advance the state; each one's output is the state after token 0 stepped by the leaf
-  // (computed in closed form at token 0). Their ring entries are written as any token's (a promoted leaf commits
-  // from them). Needs T <= TB.
+  // token 0. Pos-2 leaves are alternatives to token 2, children of tokens 0 and 1. They do not advance the state;
+  // each one's output is the closed form step over the state after its parent. Their ring entries are written as any
+  // token's (a promoted leaf commits from them). Needs T <= TB.
   int leaf_n;
+  int leaf2_n;
 };
 
 constexpr int TB = 16;  // tokens staged at a time: their normalized q and k, gates and betas in shared memory
@@ -387,7 +388,7 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
       }
     }
     __syncthreads();
-    const int t_main = T - p.leaf_n;
+    const int t_main = T - p.leaf_n - p.leaf2_n;
 #pragma unroll 1
     for (int j = 0; j < tn; ++j) {
       const int t = t0 + j;
@@ -399,6 +400,16 @@ __global__ void __launch_bounds__(THREADS) verify_kernel(const VerifyParams p) {
 #pragma unroll 1
         for (int l = 0; l < p.leaf_n; ++l) {
           const int jl = t_main + l;  // T <= TB: staged in this block
+          const float eg = __expf(sg[jl]);
+          const float vp = (__bfloat162float(vraw[jl]) - eg * dot(h, sk[jl])) * sbeta[jl];
+          p.o[((bos + jl) * p.HV + hv) * V + row] = __float2bfloat16(eg * dot(h, sq[jl]) + dot2(sk[jl], sq[jl]) * vp);
+        }
+      }
+      if (t == 1 && p.leaf2_n > 0) {
+        // the same closed form after token 1: h is the state after y1 here
+#pragma unroll 1
+        for (int l = 0; l < p.leaf2_n; ++l) {
+          const int jl = t_main + p.leaf_n + l;  // T <= TB: staged in this block
           const float eg = __expf(sg[jl]);
           const float vp = (__bfloat162float(vraw[jl]) - eg * dot(h, sk[jl])) * sbeta[jl];
           p.o[((bos + jl) * p.HV + hv) * V + row] = __float2bfloat16(eg * dot(h, sq[jl]) + dot2(sk[jl], sq[jl]) * vp);
@@ -682,7 +693,7 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
                          c10::optional<torch::Tensor> ring_k, c10::optional<torch::Tensor> ring_v, c10::optional<torch::Tensor> ring_g,
                          c10::optional<torch::Tensor> ring_beta, c10::optional<torch::Tensor> ring_indices,
                          c10::optional<torch::Tensor> fc_applied, c10::optional<torch::Tensor> fc_epoch,
-                         c10::optional<torch::Tensor> fc_counts, std::vector<int64_t> ring_halves, int64_t leaf_n) {
+                         c10::optional<torch::Tensor> fc_counts, std::vector<int64_t> ring_halves, int64_t leaf_n, int64_t leaf2_n) {
   // q, k [1, T, H, K]; v [1, T, HV, V] (token strides free, heads contiguous); a, b [T, HV] (token stride free)
   const int64_t tokens = q.size(1);
   const int H = static_cast<int>(q.size(2)), HV = static_cast<int>(v.size(2));
@@ -739,7 +750,9 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   p.H = H;
   p.HV = HV;
   p.leaf_n = static_cast<int>(leaf_n);
-  TORCH_CHECK(leaf_n == 0 || (tokens / n_seqs <= TB && n_seqs == 1), "gdn_verify: leaves need one sequence of <= 16 tokens");
+  p.leaf2_n = static_cast<int>(leaf2_n);
+  TORCH_CHECK((leaf_n == 0 && leaf2_n == 0) || (tokens / n_seqs <= TB && n_seqs == 1 &&
+              (leaf2_n == 0 || tokens - leaf_n - leaf2_n >= 2)), "gdn_verify: invalid leaf layout");
   // programmatic dependent launch: the block's setup overlaps its producer's tail (`griddepcontrol.wait` fences)
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(n_seqs), static_cast<unsigned>(HV * VSPLIT));
@@ -752,7 +765,7 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   config.numAttrs = 1;
   int lpr = 1;  // HIBANA_GDN_VERIFY_LPR (FP32 states; read per call, graphs capture it once)
   if (const char* e = std::getenv("HIBANA_GDN_VERIFY_LPR")) lpr = std::atoi(e);
-  if (fc_epoch || leaf_n) lpr = 1;  // the fused commit and leaves live in the one-lane-per-row kernel
+  if (fc_epoch || leaf_n || leaf2_n) lpr = 1;  // the fused commit and leaves live in the one-lane-per-row kernel
   if (h0.dtype() == torch::kHalf) {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&config, verify_kernel<__half>, p));
   } else if (lpr == 2) {

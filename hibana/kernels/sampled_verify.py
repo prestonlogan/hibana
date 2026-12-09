@@ -19,7 +19,7 @@ import triton.language as tl
 def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, correction_out, flags_out, fit_out,
             VS0, VS1, IS0, IS1, QS0, QS1, SS0, SS1, K, C, W,
             BLOCK_C: tl.constexpr, BLOCK_W: tl.constexpr, HAS_Q: tl.constexpr,
-            alts, leaf_out, LEAVES: tl.constexpr):
+            alts, leaf_out, LEAVES1: tl.constexpr, LEAVES2: tl.constexpr):
     row = tl.program_id(0)
     c = tl.arange(0, BLOCK_C)
     in_c = c < C
@@ -42,6 +42,11 @@ def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, co
     qw0 = tl.zeros((BLOCK_W,), tl.float32)
     sw0 = tl.full((BLOCK_W,), -2, tl.int64)
     first_reject = tl.full((), 0, tl.int32)
+    r1 = tl.zeros((BLOCK_C,), tl.float32)
+    tokens1 = tl.full((BLOCK_C,), -1, tl.int64)
+    qw1 = tl.zeros((BLOCK_W,), tl.float32)
+    sw1 = tl.full((BLOCK_W,), -2, tl.int64)
+    second_reject = tl.full((), 0, tl.int32)
     for j in range(K + 1):
         x = tl.load(values + row * VS0 + j * VS1 + c, in_c, float('-inf')).to(tl.float32) / temperature
         tokens = tl.load(index + row * IS0 + j * IS1 + c, in_c, -1)
@@ -80,13 +85,20 @@ def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, co
             reject = (alive > 0) & (ok == 0)
             residual = tl.maximum(law - q_at, 0.0)
             residual = tl.where(tl.sum(residual, 0) > 0, residual, law)  # no residual mass (a rounding rejection): the target's law
-            if LEAVES > 0:  # the leaves' recursive rejection starts from row 0's residual and law q
+            if LEAVES1 > 0:  # the pos-1 leaves' recursive rejection starts from row 0's residual and law q
                 at0 = j == 0
                 r0 = tl.where(at0, residual, r0)
                 tokens0 = tl.where(at0, tokens, tokens0)
                 qw0 = tl.where(at0, tl.where(sw == y, 0.0, qw), qw0)  # q without the drafted token: the leaves' law
                 sw0 = tl.where(at0, sw, sw0)
                 first_reject = tl.where(at0, reject.to(tl.int32), first_reject)
+            if LEAVES2 > 0:  # the pos-2 leaves start from row 1's residual and law q, after token 1 was accepted
+                at1 = j == 1
+                r1 = tl.where(at1, residual, r1)
+                tokens1 = tl.where(at1, tokens, tokens1)
+                qw1 = tl.where(at1, tl.where(sw == y, 0.0, qw), qw1)
+                sw1 = tl.where(at1, sw, sw1)
+                second_reject = tl.where(at1, reject.to(tl.int32), second_reject)
             cdf = tl.cumsum(residual, 0)
             pick = tl.minimum(tl.sum(tl.where(in_c & (cdf <= u_last * tl.sum(residual, 0)), 1, 0), 0), C - 1)
             token = tl.sum(tl.where(c == pick, tokens, 0), 0)
@@ -98,35 +110,60 @@ def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, co
             pick = tl.minimum(tl.sum(tl.where(in_c & (cdf <= u_last * tl.sum(law, 0)), 1, 0), 0), C - 1)
             token = tl.sum(tl.where(c == pick, tokens, 0), 0)
             correction = tl.where(alive > 0, token, correction)
-    if LEAVES > 0:
-        # Recursive rejection sampling without replacement (SpecTr / Sequoia): after drafted token 1 is rejected, leaf
-        # a_l (drawn from q without the earlier tokens) is accepted with min(1, r(a_l) / q'(a_l)), r the residual so
-        # far and q' the remaining law renormalized; a rejection moves r to max(r - q', 0). An accepted leaf becomes
-        # token 1 and the bonus comes from its own row; otherwise the correction comes from the last residual.
+    if (LEAVES1 > 0) or (LEAVES2 > 0):
+        # Recursive rejection sampling without replacement (SpecTr / Sequoia). Pos-1 leaves follow a rejection of
+        # drafted token 1; pos-2 leaves follow acceptance of token 1 and rejection of drafted token 2. An accepted
+        # leaf's bonus comes from its own verify row.
         hit = tl.full((), -1, tl.int64)
-        live = (first_reject > 0) & (accepted == 0)
-        r = r0
-        qrem = qw0
-        for l in tl.static_range(LEAVES):
-            a = tl.load(alts + row * LEAVES + l)
-            rs = tl.sum(r, 0)
-            qs = tl.sum(qrem, 0)
-            r_a = tl.sum(tl.where(tokens0 == a, r, 0.0), 0) / tl.maximum(rs, 1e-30)
-            q_a = tl.sum(tl.where(sw0 == a, qrem, 0.0), 0) / tl.maximum(qs, 1e-30)
-            u = tl.sum(tl.where(c == 0, tl.rand(seed, offset + K + 1 + l + c * 0), 0.0), 0)
-            valid = (q_a > 0) & (qs > 0) & (hit < 0) & live
-            ok = valid & (u < tl.minimum(r_a / tl.maximum(q_a, 1e-30), 1.0))
-            hit = tl.where(ok, l, hit)
-            q_at = tl.sum(tl.where(tokens0[:, None] == sw0[None, :], qrem[None, :], 0.0), 1) / tl.maximum(qs, 1e-30)
-            r_next = tl.maximum(r / tl.maximum(rs, 1e-30) - q_at, 0.0)
-            r_next = tl.where(tl.sum(r_next, 0) > 0, r_next, r)  # no mass left (rounding): keep the residual
-            r = tl.where(valid & (ok == 0), r_next, r)
-            qrem = tl.where(valid & (ok == 0) & (sw0 == a), 0.0, qrem)
-        cdf = tl.cumsum(r, 0)
-        pick = tl.minimum(tl.sum(tl.where(in_c & (cdf <= u_last * tl.sum(r, 0)), 1, 0), 0), C - 1)
-        token = tl.sum(tl.where(c == pick, tokens0, 0), 0)
-        correction = tl.where(live & (hit < 0), token, correction)
-        # a leaf: one accepted token (the leaf, emitted by the caller) and the bonus from the leaf's row
+        total = LEAVES1 + LEAVES2
+        if LEAVES1 > 0:
+            live = (first_reject > 0) & (accepted == 0)
+            r = r0
+            qrem = qw0
+            for l in tl.static_range(LEAVES1):
+                a = tl.load(alts + row * total + l)
+                rs = tl.sum(r, 0)
+                qs = tl.sum(qrem, 0)
+                r_a = tl.sum(tl.where(tokens0 == a, r, 0.0), 0) / tl.maximum(rs, 1e-30)
+                q_a = tl.sum(tl.where(sw0 == a, qrem, 0.0), 0) / tl.maximum(qs, 1e-30)
+                u = tl.sum(tl.where(c == 0, tl.rand(seed, offset + K + 1 + l + c * 0), 0.0), 0)
+                valid = (q_a > 0) & (qs > 0) & (hit < 0) & live
+                ok = valid & (u < tl.minimum(r_a / tl.maximum(q_a, 1e-30), 1.0))
+                hit = tl.where(ok, l, hit)
+                q_at = tl.sum(tl.where(tokens0[:, None] == sw0[None, :], qrem[None, :], 0.0), 1) / tl.maximum(qs, 1e-30)
+                r_next = tl.maximum(r / tl.maximum(rs, 1e-30) - q_at, 0.0)
+                r_next = tl.where(tl.sum(r_next, 0) > 0, r_next, r)  # no mass left (rounding): keep the residual
+                r = tl.where(valid & (ok == 0), r_next, r)
+                qrem = tl.where(valid & (ok == 0) & (sw0 == a), 0.0, qrem)
+            cdf = tl.cumsum(r, 0)
+            pick = tl.minimum(tl.sum(tl.where(in_c & (cdf <= u_last * tl.sum(r, 0)), 1, 0), 0), C - 1)
+            token = tl.sum(tl.where(c == pick, tokens0, 0), 0)
+            correction = tl.where(live & (hit < 0), token, correction)
+        if LEAVES2 > 0:
+            live = (second_reject > 0) & (accepted == 1)
+            r = r1
+            qrem = qw1
+            for m in tl.static_range(LEAVES2):
+                li = LEAVES1 + m
+                a = tl.load(alts + row * total + li)
+                rs = tl.sum(r, 0)
+                qs = tl.sum(qrem, 0)
+                r_a = tl.sum(tl.where(tokens1 == a, r, 0.0), 0) / tl.maximum(rs, 1e-30)
+                q_a = tl.sum(tl.where(sw1 == a, qrem, 0.0), 0) / tl.maximum(qs, 1e-30)
+                u = tl.sum(tl.where(c == 0, tl.rand(seed, offset + K + 1 + li + c * 0), 0.0), 0)
+                valid = (q_a > 0) & (qs > 0) & (hit < 0) & live
+                ok = valid & (u < tl.minimum(r_a / tl.maximum(q_a, 1e-30), 1.0))
+                hit = tl.where(ok, li, hit)
+                q_at = tl.sum(tl.where(tokens1[:, None] == sw1[None, :], qrem[None, :], 0.0), 1) / tl.maximum(qs, 1e-30)
+                r_next = tl.maximum(r / tl.maximum(rs, 1e-30) - q_at, 0.0)
+                r_next = tl.where(tl.sum(r_next, 0) > 0, r_next, r)
+                r = tl.where(valid & (ok == 0), r_next, r)
+                qrem = tl.where(valid & (ok == 0) & (sw1 == a), 0.0, qrem)
+            cdf = tl.cumsum(r, 0)
+            pick = tl.minimum(tl.sum(tl.where(in_c & (cdf <= u_last * tl.sum(r, 0)), 1, 0), 0), C - 1)
+            token = tl.sum(tl.where(c == pick, tokens1, 0), 0)
+            correction = tl.where(live & (hit < 0), token, correction)
+        # a leaf: one or two accepted tokens (the caller emits it) and the bonus from the leaf's row
         lrow = K + 1 + tl.maximum(hit, 0)
         x = tl.load(values + row * VS0 + lrow * VS1 + c, in_c, float('-inf')).to(tl.float32) / temperature
         ltok = tl.load(index + row * IS0 + lrow * IS1 + c, in_c, -1)
@@ -144,14 +181,14 @@ def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, co
         pick = tl.minimum(tl.sum(tl.where(in_c & (cdf <= u_last * tl.sum(law, 0)), 1, 0), 0), C - 1)
         bonus = tl.sum(tl.where(c == pick, ltok, 0), 0)
         correction = tl.where(hit >= 0, bonus, correction)
-        accepted = tl.where(hit >= 0, 1, accepted)
+        accepted = tl.where(hit >= 0, tl.where(hit < LEAVES1, 1, 2), accepted)
         tl.store(leaf_out + row, hit)
     tl.store(accepted_out + row, accepted)
     tl.store(correction_out + row, correction)
     tl.store(fit_out + row, fit)
 
 
-def verify_candidates(values, index, drafts, row_params, rng, q=None, support=None, alts=None):
+def verify_candidates(values, index, drafts, row_params, rng, q=None, support=None, alts=None, leaves1=None):
     """values [B, K + 1, C] (the vocabulary top-k of the verify logits, descending), index [B, K + 1, C] their token
     ids, drafts int64 [B, K], row_params float32 [B, 8] (temperature, top_k, top_p, 1 for a relaxed row else 0,
     soft gate top k or 0, e^-accept_soft, soft gate margin, unused), rng int64 [B, 2] (seed, offset), and the drafts'
@@ -159,8 +196,10 @@ def verify_candidates(values, index, drafts, row_params, rng, q=None, support=No
     (accepted [B], correction [B], relaxed-only flags [B, K], fit [B] int32: 0 where ties of the k-th value run past
     the candidates)."""
     b, s, c = values.shape
-    leaves = alts.shape[1] if alts is not None else 0  # alts int64 [B, L]: see verify_leaves
-    s -= leaves
+    total = alts.shape[1] if alts is not None else 0  # alts int64 [B, L1 + L2]: see verify_leaves
+    l1 = total if leaves1 is None else int(leaves1)
+    l2 = total - l1
+    s -= total
     k = s - 1
     dev = values.device
     accepted = torch.empty(b, dtype=torch.int64, device=dev)
@@ -168,9 +207,9 @@ def verify_candidates(values, index, drafts, row_params, rng, q=None, support=No
     flags = torch.empty((b, k), dtype=torch.int64, device=dev)
     fit = torch.empty(b, dtype=torch.int32, device=dev)
     has_q = q is not None
-    if leaves and not has_q:
+    if total and not has_q:
         raise ValueError("leaf alternatives need the drafts' law q")
-    leaf = torch.empty(b, dtype=torch.int64, device=dev) if leaves else None
+    leaf = torch.empty(b, dtype=torch.int64, device=dev) if total else None
     w = q.shape[-1] if has_q else 1
     qq = q if has_q else values
     ss = support if has_q else index
@@ -178,15 +217,14 @@ def verify_candidates(values, index, drafts, row_params, rng, q=None, support=No
                   values.stride(0), values.stride(1), index.stride(0), index.stride(1),
                   qq.stride(0), qq.stride(1), ss.stride(0), ss.stride(1),
                   k, c, w, triton.next_power_of_2(c), triton.next_power_of_2(w), has_q,
-                  alts.contiguous() if leaves else accepted, leaf if leaves else accepted, leaves, num_warps=4)
-    if leaves:
+                  alts.contiguous() if total else accepted, leaf if total else accepted, l1, l2, num_warps=4)
+    if total:
         return accepted, correction, flags, fit, leaf
     return accepted, correction, flags, fit
 
 
-def verify_leaves(values, index, drafts, row_params, rng, q, support, alts):
-    """verify_candidates with sibling leaves (HIBANA_LEAF_ALTS): alts int64 [B, L] are alternatives to drafted token 1,
-    drawn from q[:, 0] without it and without replacement, verified in rows K + 1 .. K + L of values / index (each a
-    child of row 0). Returns (accepted, correction, flags, fit, leaf [B], -1: none); a row whose leaf l is accepted
-    reports accepted 1 (the caller emits alts[l] as token 1) and the bonus from row K + 1 + l as its correction."""
-    return verify_candidates(values, index, drafts, row_params, rng, q, support, alts)
+def verify_leaves(values, index, drafts, row_params, rng, q, support, alts, leaves1=None):
+    """verify_candidates with sibling leaves (HIBANA_LEAF_ALTS): the first L1 of alts are alternatives to drafted
+    token 1, the rest alternatives to drafted token 2, verified in rows after the chain. A hit reports accepted 1 or 2
+    and the bonus from the leaf's row."""
+    return verify_candidates(values, index, drafts, row_params, rng, q, support, alts, leaves1=leaves1)

@@ -15,7 +15,7 @@ namespace {
 constexpr int FIELDS = 11;
 
 __global__ void promote_kernel(const int64_t* __restrict__ table, const int64_t* __restrict__ leaf, int s,
-                               const int32_t* __restrict__ pages, const int32_t* __restrict__ epoch) {
+                               const int32_t* __restrict__ pages, const int32_t* __restrict__ epoch, int leaves1) {
   const int64_t l = *leaf;
   if (l < 0) return;
   const int64_t* r = table + static_cast<int64_t>(blockIdx.x) * FIELDS;
@@ -24,10 +24,10 @@ __global__ void promote_kernel(const int64_t* __restrict__ table, const int64_t*
   const int64_t rs = r[1], run = r[2];
   const int kind = static_cast<int>(r[3]);
   const int64_t n0 = r[4], s0 = r[5], n1 = r[6], s1 = r[7], n2 = r[8], s2 = r[9];
-  int64_t src = s + l, dst = 1;
+  int64_t src = s + l, dst = (l < leaves1) ? 1 : 2;
   if (kind == 1) {
     src = pages[src];
-    dst = pages[1];
+    dst = pages[dst];
   }
   const int64_t outer = n0 * n1 * n2;
   const bool v16 = ((run | rs | s0 | s1 | s2 | reinterpret_cast<int64_t>(base)) & 15) == 0;
@@ -52,7 +52,7 @@ __global__ void promote_kernel(const int64_t* __restrict__ table, const int64_t*
 }  // namespace
 
 void leaf_promote(torch::Tensor table, torch::Tensor leaf, int64_t s, torch::Tensor pages,
-                  c10::optional<torch::Tensor> epoch) {
+                  c10::optional<torch::Tensor> epoch, int64_t leaves1) {
   TORCH_CHECK(table.is_cuda() && table.dtype() == torch::kLong && table.dim() == 2 && table.size(1) == FIELDS &&
               table.is_contiguous(), "leaf_promote: int64 [entries, 11] table");
   TORCH_CHECK(leaf.dtype() == torch::kLong && pages.dtype() == torch::kInt, "leaf_promote: int64 leaf, int32 pages");
@@ -61,7 +61,7 @@ void leaf_promote(torch::Tensor table, torch::Tensor leaf, int64_t s, torch::Ten
   dim3 grid(entries, 32);
   promote_kernel<<<grid, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
       table.data_ptr<int64_t>(), leaf.data_ptr<int64_t>(), static_cast<int>(s), pages.data_ptr<int32_t>(),
-      epoch ? epoch->data_ptr<int32_t>() : nullptr);
+      epoch ? epoch->data_ptr<int32_t>() : nullptr, static_cast<int>(leaves1));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

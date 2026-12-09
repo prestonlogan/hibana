@@ -25,17 +25,46 @@ from hibana.engine.graphs import check_context_capacity
 from hibana.engine.spec_graphs import VerifyGraphs, _prefill_wrapper
 
 
-def config() -> tuple[int, int]:
-    """(leaves, max depth); (0, 0) when off."""
-    leaves = int(os.environ.get("HIBANA_LEAF_ALTS", "0"))
-    return (leaves, int(os.environ.get("HIBANA_LEAF_MAX_DEPTH", "4"))) if leaves > 0 else (0, 0)
+def config() -> tuple[int, int, int, int]:
+    """(position-one leaves, position-two leaves, max depth, max rows); zeroes when off."""
+    text = os.environ.get("HIBANA_LEAF_ALTS", "0")
+    parts = [int(x) for x in text.split(",")]
+    if len(parts) > 2 or not parts[0]:
+        return (0, 0, 0, 0)
+    l1 = parts[0]
+    l2 = parts[1] if len(parts) == 2 else 0
+    if l1 <= 0:
+        return (0, 0, 0, 0)
+    return l1, l2, int(os.environ.get("HIBANA_LEAF_MAX_DEPTH", "4")), int(os.environ.get("HIBANA_LEAF_MAX_ROWS", "0"))
+
+
+def leaves_for_depth(depth: int, l1_max: int, l2_max: int, max_rows: int, steps: int) -> tuple[int, int]:
+    """The leaf layout of one depth inside the row cap: first pos-1 leaf, first pos-2 leaf, second pos-1 leaf,
+    then the rest of pos-2 and pos-1."""
+    cap = min(max_rows, steps) if max_rows > 0 else steps
+    spare = cap - (depth + 1)
+    if spare <= 0:
+        return (0, 0)
+    l1 = l2 = 0
+    if l1_max >= 1 and spare >= 1:
+        l1 = 1
+    if depth >= 2 and l2_max >= 1 and spare - l1 >= 1:
+        l2 = 1
+    if l1_max >= 2 and spare - l1 - l2 >= 1:
+        l1 += 1
+    while depth >= 2 and l2 < l2_max and l1 + l2 < spare:
+        l2 += 1
+    while l1 < l1_max and l1 + l2 < spare:
+        l1 += 1
+    return l1, l2
 
 
 class LeafVerifyGraphs(VerifyGraphs):
-    def __init__(self, spec, depth: int, leaves: int):
+    def __init__(self, spec, depth: int, leaves1: int, leaves2: int = 0):
         super().__init__(spec, depth, sizes=(1,))
-        self.leaves = leaves
-        self.rows = self.s_len + leaves
+        self.leaves1, self.leaves2 = leaves1, leaves2
+        self.leaves = leaves1 + leaves2
+        self.rows = self.s_len + self.leaves
         self.variants = ("dense",)
         if self.rows > spec.steps:
             raise ValueError(f"leaf verify: {self.rows} rows exceed the reserved {spec.steps}")
@@ -52,7 +81,7 @@ class LeafVerifyGraphs(VerifyGraphs):
             # attention: the chain, then each leaf as a request of one row
             "qo_indptr": torch.tensor([0] + [s + i for i in range(L + 1)], dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(L + 2, dtype=torch.int32, device=d),
-            "kv_indices": torch.zeros((L + 1) * (self.max_context + 2), dtype=torch.int32, device=d),
+            "kv_indices": torch.zeros((L + 1) * (self.max_context + 3), dtype=torch.int32, device=d),
             "last_page_len": torch.ones(L + 1, dtype=torch.int32, device=d),
             "cu": torch.tensor([0, n], dtype=torch.int32, device=d),  # the recurrence: one sequence of n rows
             "side": self.ex.extras.buffers(n) if self.ex.extras is not None else None,
@@ -67,7 +96,7 @@ class LeafVerifyGraphs(VerifyGraphs):
             mode="verify", kv_pool=self.ex.kv_pool, state_pool=self.ex.state_pool, positions=st["positions"],
             rope_positions=st["rope_positions"],
             pages=st["pages"], seq_len=n, cu_seqlens=st["cu"], seq_slots=st["slots"],
-            seq_prefix_lens=[0], seq_lens=[n], verify_steps=n, verify_leaves=L,
+            seq_prefix_lens=[0], seq_lens=[n], verify_steps=n, verify_leaves=self.leaves1, verify_leaves2=self.leaves2,
             verify_scratch=torch.arange(1, dtype=torch.int32, device=d), inter_ssm=self.spec.inter_ssm,
             verify_replay=self.spec.replay.layer_inputs if self.spec.replay is not None else {},
             verify_conv_windows=self.spec.conv_windows, verify_aux_windows=self.spec.aux_windows,
@@ -83,11 +112,18 @@ class LeafVerifyGraphs(VerifyGraphs):
         c = main.shape[0] - s if committed is None else committed
         if leaf_pages is None:
             leaf_pages = torch.zeros(L, dtype=torch.int32, device=self.device)
-        head = main[:c + 1]  # the committed prefix and the pending token
+        head1 = main[:c + 1]  # the committed prefix and the pending token
+        head2 = main[:c + 2]  # also drafted token 1, the parent of the position-two leaves
         parts = [main]
-        for l in range(L):
-            parts += [head, leaf_pages[l:l + 1]]
-        indptr = torch.tensor([0, c + s] + [c + s + (l + 1) * (c + 2) for l in range(L)], dtype=torch.int32)
+        for l in range(self.leaves1):
+            parts += [head1, leaf_pages[l:l + 1]]
+        for m in range(self.leaves2):
+            parts += [head2, leaf_pages[self.leaves1 + m:self.leaves1 + m + 1]]
+        lengths = [c + s] + [c + 2] * self.leaves1 + [c + 3] * self.leaves2
+        indptr = [0]
+        for length in lengths:
+            indptr.append(indptr[-1] + length)
+        indptr = torch.tensor(indptr, dtype=torch.int32)
         self.ex.attention.paged_prefill(st["wrapper"], st["host_qo"], indptr, torch.cat(parts), st["host_last"],
                                         causal=True, guard=False, page_size=1)
 
@@ -95,16 +131,29 @@ class LeafVerifyGraphs(VerifyGraphs):
         """The leaf rows' inputs from row 1's and the round's alternatives / pages (inside the graph)."""
         s, L = self.s_len, self.leaves
         st["tokens"][s:].copy_(st["alts"].view(-1))
-        st["positions"][s:].copy_(st["positions"][1:2].expand(L))
-        if st["rope_positions"] is not None:
-            st["rope_positions"][s:].copy_(st["rope_positions"][1:2].expand(L))
+        l1, l2 = self.leaves1, self.leaves2
+        if l1:
+            st["positions"][s:s + l1].copy_(st["positions"][1:2].expand(l1))
+            if st["rope_positions"] is not None:
+                st["rope_positions"][s:s + l1].copy_(st["rope_positions"][1:2].expand(l1))
+        if l2:
+            st["positions"][s + l1:].copy_(st["positions"][2:3].expand(l2))
+            if st["rope_positions"] is not None:
+                st["rope_positions"][s + l1:].copy_(st["rope_positions"][2:3].expand(l2))
         st["pages"][s:].copy_(st["leaf_pages"])
         side = st["side"]
         if side is not None and side.qsa_members is not None:
-            # row 1's key group with its own page replaced by the leaf's; a leaf writes a compressed key where row 1 does
-            side.qsa_members[s:].copy_(side.qsa_members[1:2].expand(L, -1))
-            side.qsa_members[s:, -1].copy_(st["leaf_pages"])
-            side.qsa_writes[s:].copy_(torch.where(side.qsa_writes[1:2] != 0, st["leaf_pages"], torch.zeros_like(st["leaf_pages"])))
+            zero = torch.zeros_like(st["leaf_pages"])
+            if l1:
+                # row 1's key group with its own page replaced by the leaf's
+                side.qsa_members[s:s + l1].copy_(side.qsa_members[1:2].expand(l1, -1))
+                side.qsa_members[s:s + l1, -1].copy_(st["leaf_pages"][:l1])
+                side.qsa_writes[s:s + l1].copy_(torch.where(side.qsa_writes[1:2] != 0, st["leaf_pages"][:l1], zero[:l1]))
+            if l2:
+                # row 2's key group with its own page replaced by the leaf's
+                side.qsa_members[s + l1:].copy_(side.qsa_members[2:3].expand(l2, -1))
+                side.qsa_members[s + l1:, -1].copy_(st["leaf_pages"][l1:])
+                side.qsa_writes[s + l1:].copy_(torch.where(side.qsa_writes[2:3] != 0, st["leaf_pages"][l1:], zero[l1:]))
 
     def capture(self, log=None) -> None:
         st = self._static(1)
@@ -127,7 +176,7 @@ class LeafVerifyGraphs(VerifyGraphs):
         if log:
             log(f"  captured leaf verify graph: depth {self.s_len - 1}, {self.leaves} leaves")
 
-    def _leaf_ple(self, st: dict, r0) -> None:
+    def _leaf_ple(self, st: dict, r0, y) -> None:
         """Each leaf's PLE row (the n-gram ending in the leaf after the pending token): a one-draft gather writes the
         pending token's row and the leaf's into rows s-1+l, s+l; leaves last to first, so each overwrites only the row
         before it, and the chain's gather (extras.fill) rewrites rows 0..s-1 afterwards."""
@@ -135,8 +184,14 @@ class LeafVerifyGraphs(VerifyGraphs):
         if side.ple_rows is None:
             return
         hp = [ext._history(r0, r0.context_len - 1) + [r0.output_ids[-1]]]
-        for l in reversed(range(self.leaves)):
-            ext.ple.verify_rows_device(hp, st["alts"][:, l:l + 1], ext.eos, out=side.ple_rows[s - 1 + l:s + 1 + l])
+        # Pos-2 rows first, pos-1 rows next, and the chain last: overlapping scratch rows are rewritten in parent order.
+        for m in reversed(range(self.leaves2)):
+            pair = torch.cat([y[:, 0:1], st["alts"][:, self.leaves1 + m:self.leaves1 + m + 1]], dim=1).contiguous()
+            at = s + self.leaves1 + m
+            ext.ple.verify_rows_device(hp, pair, ext.eos, out=side.ple_rows[at - 2:at + 1])
+        for l in reversed(range(self.leaves1)):
+            ext.ple.verify_rows_device(hp, st["alts"][:, l:l + 1].contiguous(), ext.eos,
+                                       out=side.ple_rows[s + l - 1:s + l + 1])
 
     def run_leaves(self, batch):
         """Replay for a leaf round (Verification.leaf_pages set, the alternatives drawn into st["alts"]). Returns the
@@ -151,7 +206,7 @@ class LeafVerifyGraphs(VerifyGraphs):
         st["leaf_pages"].copy_(batch.leaf_pages)
         self._plan(st, batch.kv_pages, r0.committed_len, batch.leaf_pages)
         if st["side"] is not None:
-            self._leaf_ple(st, r0)
+            self._leaf_ple(st, r0, batch.proposal.tokens)
             self.ex.extras.fill(st["side"], batch.requests, batch.proposal.tokens,
                                 [(r0.context_len - 1, s, batch.kv_pages[0])], s, columns=batch.proposal.columns)
         self._graphs[1, "dense"].replay()
@@ -166,8 +221,11 @@ class LeafAcceptGraphs(AcceptGraphs):
     def __init__(self, spec, verify_graphs: LeafVerifyGraphs):
         super().__init__(spec, verify_graphs)
         self.leaves = verify_graphs.leaves
+        self.leaves1, self.leaves2 = verify_graphs.leaves1, verify_graphs.leaves2
         self.promotion = None
         self.leaf_hits_t = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.leaf1_hits_t = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.leaf2_hits_t = torch.zeros(1, dtype=torch.int64, device=self.device)
 
     def _static(self, b: int) -> dict:
         st = super()._static(b)
@@ -218,13 +276,17 @@ class LeafAcceptGraphs(AcceptGraphs):
         y = st["y"]
         alts = vst["alts"]
         accepted, correction, flags, fit, leaf = verify_candidates(values, index, y, st["params"], st["rng"], st["q"],
-                                                                   st["support"], alts=alts)
-        hit = leaf >= 0
+                                                                   st["support"], alts=alts, leaves1=self.leaves1)
+        hit1 = (leaf >= 0) & (leaf < self.leaves1)
+        hit2 = leaf >= self.leaves1
         alt = alts.gather(1, leaf.clamp(min=0).unsqueeze(1)).squeeze(1)
-        y[:, 0].copy_(torch.where(hit, alt, y[:, 0]))  # an accepted leaf is token 1: the packet and the commit read it
+        y[:, 0].copy_(torch.where(hit1, alt, y[:, 0]))  # an accepted pos-1 leaf is token 1
         if self.k > 1:
-            # prevent accept_block from matching y[:, 1] if the leaf's bonus happens to equal the rejected chain's token 2
-            y[:, 1].copy_(torch.where(hit, torch.full_like(y[:, 1], -2), y[:, 1]))
+            # hide the rejected chain's token 2 on a pos-1 hit; a pos-2 leaf is token 2
+            y[:, 1].copy_(torch.where(hit1, torch.full_like(y[:, 1], -2), torch.where(hit2, alt, y[:, 1])))
+        if self.k > 2:
+            # hide the rejected chain's token 3 on a pos-2 hit
+            y[:, 2].copy_(torch.where(hit2, torch.full_like(y[:, 2], -2), y[:, 2]))
         offsets = torch.arange(s, device=self.device).unsqueeze(0)
         drafted = torch.cat([y, y[:, -1:]], dim=1)
         st["z_s"].copy_(torch.where(offsets < accepted.unsqueeze(1), drafted, correction.unsqueeze(1)))
@@ -234,7 +296,9 @@ class LeafAcceptGraphs(AcceptGraphs):
         safe_leaf = torch.where(fit != 0, leaf, torch.full_like(leaf, -1))
         st["leaf"].copy_(safe_leaf)
         self.leaf_hits_t.add_((safe_leaf >= 0).to(torch.int64))
-        self.promotion.run(st["leaf"], s, vst["pages"])
+        self.leaf1_hits_t.add_(((safe_leaf >= 0) & (safe_leaf < self.leaves1)).to(torch.int64))
+        self.leaf2_hits_t.add_((safe_leaf >= self.leaves1).to(torch.int64))
+        self.promotion.run(st["leaf"], s, vst["pages"], self.leaves1)
 
     def _counts_body(self, b: int, st: dict, sampled: bool = False) -> None:
         super()._counts_body(b, st, sampled)

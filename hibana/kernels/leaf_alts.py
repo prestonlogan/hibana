@@ -21,7 +21,10 @@ import torch
 import triton
 import triton.language as tl
 
-ALT_OFFSET = 48  # Philox offsets past the verification's draws in a round (engine/sampling_rng: VERIFY 32 + j)
+ALT_OFFSET = 48  # legacy position-one draws, kept for tests of the T201 layout
+SEED_XOR_POS1 = 0x4C45414631313131  # disjoint Philox keys for position-one leaf draws
+SEED_XOR_POS2 = 0x4C45414632323232  # disjoint Philox keys for position-two leaf draws
+DRAW_STRIDE = 32  # leaf draws never overlap the draft/verify stream's ROUND_STRIDE = 64 offsets
 
 
 @triton.jit
@@ -121,6 +124,6 @@ class Promotion:
         self.table = torch.tensor(rows, dtype=torch.int64, device=self.device)
         self.bytes = sum(r[2] * r[4] * r[6] * r[8] for r in rows)
 
-    def run(self, leaf: torch.Tensor, s: int, pages: torch.Tensor) -> None:
-        """leaf int64 [1] (-1: none), s the main rows, pages int32 [rows] (the verify rows' KV pages)."""
-        module().leaf_promote(self.table, leaf, int(s), pages, self.epoch)
+    def run(self, leaf: torch.Tensor, s: int, pages: torch.Tensor, leaves1: int) -> None:
+        """leaf int64 [1] (-1: none), s the main rows, pages int32 [rows], leaves1 the position-one leaf count."""
+        module().leaf_promote(self.table, leaf, int(s), pages, self.epoch, int(leaves1))

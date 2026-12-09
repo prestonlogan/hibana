@@ -58,7 +58,8 @@ class ForwardContext:
     # kernel from the committed state without updating it, recording the state
     # after every token in inter_ssm[layer][scratch, step]
     verify_steps: int = 0
-    verify_leaves: int = 0  # HIBANA_LEAF_ALTS: the last rows of a b=1 verify are alternatives to row 1 (children of row 0)
+    verify_leaves: int = 0  # HIBANA_LEAF_ALTS: last rows that are alternatives to row 1 (children of row 0)
+    verify_leaves2: int = 0  # HIBANA_LEAF_ALTS=L1,L2: last rows that are alternatives to row 2 (children of rows 0, 1)
     verify_scratch: torch.Tensor | None = None  # int32 [B]
     # packed verify of per-sequence lengths (at most verify_steps; cu_seqlens holds the offsets): each row's
     # sequence and position in it, int32 [rows]; None when every sequence verifies verify_steps rows

@@ -418,21 +418,27 @@ class PleLayer:
             steps = ctx.verify_steps
             b = x.shape[0] // steps
             prev = states[ctx.seq_slots.to(torch.int64)]  # [B, C, s_len], read only
-            leaves = ctx.verify_leaves
-            main = steps - leaves
+            l1, l2 = ctx.verify_leaves, ctx.verify_leaves2
+            main = steps - l1 - l2
             xs = x.view(b, steps, -1).transpose(1, 2)
             full = torch.cat([prev, xs[:, :, :main]], dim=-1)  # [B, C, s_len + main]
             conv = F.conv1d(full, self.conv_weight.unsqueeze(1), dilation=d, groups=x.shape[1])  # [B, C, main]
             windows = ctx.verify_aux_windows.get(self.STATE_NAME)
             if windows is not None:  # state after step j = the s_len rows ending at token j
                 windows[:b, :main].copy_(full.unfold(2, s_len, 1)[:, :, 1:].permute(0, 2, 1, 3))
-            if leaves:  # alternatives to row 1: the history, row 0 and the leaf
+            if l1 or l2:
                 outs = [conv]
-                for l in range(leaves):
+                for l in range(l1):  # alternatives to row 1: the history, row 0 and the leaf
                     fl = torch.cat([prev, xs[:, :, :1], xs[:, :, main + l:main + l + 1]], dim=-1)  # [B, C, s_len + 2]
                     outs.append(F.conv1d(fl, self.conv_weight.unsqueeze(1), dilation=d, groups=x.shape[1])[:, :, 1:])
                     if windows is not None:
                         windows[:b, main + l].copy_(fl[:, :, 2:])
+                for m in range(l2):  # alternatives to row 2: the history, rows 0 and 1, and the leaf
+                    at = main + l1 + m
+                    fl = torch.cat([prev, xs[:, :, :2], xs[:, :, at:at + 1]], dim=-1)  # [B, C, s_len + 3]
+                    outs.append(F.conv1d(fl, self.conv_weight.unsqueeze(1), dilation=d, groups=x.shape[1])[:, :, 2:])
+                    if windows is not None:
+                        windows[:b, at].copy_(fl[:, :, 3:])
                 conv = torch.cat(outs, dim=-1)
             return conv.transpose(1, 2).reshape(x.shape[0], -1).to(x.dtype)
         if ctx is not None and ctx.mode == "decode":

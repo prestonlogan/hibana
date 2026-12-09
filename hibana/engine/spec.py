@@ -347,12 +347,13 @@ class SpecDecoder:
                 graphs.accept = AcceptGraphs(self, graphs)
                 graphs.accept.capture(log=log)
         from hibana.engine import leaf_graphs
-        leaves, max_depth = leaf_graphs.config()
+        l1_max, l2_max, max_depth, max_rows = leaf_graphs.config()
         self.leaf_graphs = {}
-        if leaves and AcceptGraphs.supported(self) and self.ex.max_batch >= 1:
+        if l1_max and AcceptGraphs.supported(self) and self.ex.max_batch >= 1:
             for depth in self.verify_depths:
-                if depth <= max_depth and depth + 1 + leaves <= self.steps:
-                    graphs = leaf_graphs.LeafVerifyGraphs(self, depth, leaves)
+                l1, l2 = leaf_graphs.leaves_for_depth(depth, l1_max, l2_max, max_rows, self.steps)
+                if depth <= max_depth and l1:
+                    graphs = leaf_graphs.LeafVerifyGraphs(self, depth, l1, l2)
                     graphs.capture(log=log)
                     graphs.accept = leaf_graphs.LeafAcceptGraphs(self, graphs)
                     graphs.accept.capture(log=log)
@@ -386,6 +387,8 @@ class SpecDecoder:
             out.update({
                 "leaf_rounds": getattr(self, "leaf_rounds", 0),
                 "leaf_hits": sum(int(g.accept.leaf_hits_t.item()) for g in self.leaf_graphs.values()),
+                "leaf1_hits": sum(int(g.accept.leaf1_hits_t.item()) for g in self.leaf_graphs.values()),
+                "leaf2_hits": sum(int(g.accept.leaf2_hits_t.item()) for g in self.leaf_graphs.values()),
             })
         policy = getattr(self, "depth_policy", None)
         if isinstance(policy, RowBudget):
@@ -783,9 +786,17 @@ class SpecDecoder:
         r0 = batch.requests[0]
         p = batch.proposal
         st = lg._st[1]
-        rng = sampling_rng.rows("leaf_alts", [[r0.rng_seed, sampling_rng.ROUND_STRIDE * r0.spec_rounds + leaf_alts.ALT_OFFSET]],
-                                torch.int64, self.device)
-        leaf_alts.draw(p.probabilities[:, 0], p.support[:, 0], p.tokens[:, 0], rng, lg.leaves, out=st["alts"])
+        mask = (1 << 63) - 1
+        if lg.leaves1:
+            seed = (r0.rng_seed ^ leaf_alts.SEED_XOR_POS1) & mask
+            rng = sampling_rng.rows("leaf_alts1", [[seed, leaf_alts.DRAW_STRIDE * r0.spec_rounds]], torch.int64, self.device)
+            leaf_alts.draw(p.probabilities[:, 0], p.support[:, 0], p.tokens[:, 0], rng, lg.leaves1,
+                           out=st["alts"][:, :lg.leaves1])
+        if lg.leaves2:
+            seed = (r0.rng_seed ^ leaf_alts.SEED_XOR_POS2) & mask
+            rng = sampling_rng.rows("leaf_alts2", [[seed, leaf_alts.DRAW_STRIDE * r0.spec_rounds]], torch.int64, self.device)
+            leaf_alts.draw(p.probabilities[:, 1], p.support[:, 1], p.tokens[:, 1], rng, lg.leaves2,
+                           out=st["alts"][:, lg.leaves1:])
         norm_rows, logits, _, layers, _ = lg.run_leaves(batch)
         if self.timing:
             torch.cuda.synchronize()
