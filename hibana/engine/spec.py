@@ -25,6 +25,11 @@ from hibana.engine.rejection import Proposal, distribution, verify_batch, verify
 from hibana.engine import accept_graphs
 from hibana.engine.accept_graphs import AcceptGraphs
 
+import os as _os
+from hibana.engine.depth import log_round
+_depth_log = bool(_os.environ.get("HIBANA_DEPTH_LOG"))
+
+
 
 def _parse_ngram(text: str) -> tuple[int, int]:
     if not text:
@@ -991,6 +996,8 @@ class SpecDecoder:
             self.emitted += len(emitted)
             if observe is not None:
                 observe(r, depth, a)
+            if _depth_log:
+                log_round(r, depth, a, getattr(self, "_last_was_ngram", False))
             relaxed_here = min(used[i], count)  # stop truncation can cut accepted tokens
             self.relaxed_accepts += relaxed_here
             r.spec_relaxed += relaxed_here

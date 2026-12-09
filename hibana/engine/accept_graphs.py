@@ -42,6 +42,11 @@ from hibana.engine.accept import MAX_STOPS, accept_block
 from hibana.engine.rejection import gate_slots
 from hibana.kernels import accept_copy
 
+import os as _os
+from hibana.engine.depth import log_round
+_depth_log = bool(_os.environ.get("HIBANA_DEPTH_LOG"))
+
+
 def enabled() -> bool:
     """HIBANA_DEVICE_ACCEPT."""
     from hibana.engine.config import current
@@ -405,6 +410,8 @@ class AcceptGraphs:
             spec.emitted += count
             if observe is not None:
                 observe(r, k, a)
+            if _depth_log:
+                log_round(r, k, a, getattr(spec, "_last_was_ngram", False))
             relaxed_here = min(sum(flags), count)
             spec.relaxed_accepts += relaxed_here
             r.spec_relaxed += relaxed_here

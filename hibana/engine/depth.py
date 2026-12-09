@@ -12,6 +12,9 @@ their measured cost.
 
 from __future__ import annotations
 
+import os
+import random
+import time
 from collections import Counter
 
 import torch
@@ -76,6 +79,21 @@ def parse_depths(text: str | None, sizes: tuple[int, ...], k: int) -> BatchDepth
 
 
 
+_LOG = None
+
+
+def log_round(request, depth: int, accepted: int, ngram: bool) -> None:
+    """HIBANA_DEPTH_LOG=path (analysis, default off): one line per request per round (time, request, depth, accepted,
+    n-gram round) for fitting depth policies offline."""
+    global _LOG
+    path = os.environ.get("HIBANA_DEPTH_LOG")
+    if not path:
+        return
+    if _LOG is None:
+        _LOG = open(path, "a", buffering=1)
+    _LOG.write(f"{time.perf_counter():.6f} {getattr(request, "request_id", id(request))} {depth} {accepted} {int(bool(ngram))}\n")
+
+
 class AcceptanceDepth:
     """Adaptive depth: each request drafts as deep as its own recent acceptance pays for.
 
@@ -110,10 +128,14 @@ class AcceptanceDepth:
         q = min(accepted / tested, 0.999)
         return max(range(1, cap + 1), key=lambda d: (1 - q ** (d + 1)) / (1 - q) / (1 + self.step_cost * (d - 1)))
 
+    RANDOM = os.environ.get("HIBANA_DEPTH_RANDOM") == "1"  # analysis probe: a uniform depth each round (still exact)
+
     def choose(self, requests) -> int:
         cap = self.base.choose(requests)
         if not cap or len(requests) > self.ADAPTIVE_BATCH:
             return cap
+        if self.RANDOM:
+            return random.randint(1, cap)
         return max(self.wanted(r, cap) for r in requests)
 
     def observe(self, request, depth: int, accepted: int) -> None:
