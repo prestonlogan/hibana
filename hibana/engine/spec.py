@@ -734,14 +734,14 @@ class SpecDecoder:
         s_len = k + 1
         seqs = [(r.context_len - 1, s_len, pages) for r, pages in zip(batch.requests, batch.kv_pages)]
         variant = self.ex.variant(seqs)
-        if batch.leaf_pages is not None and variant == "dense" and self.ex.use_graphs:
+        if batch.leaf_pages is not None and self.ex.use_graphs:
             lg = self.leaf_graphs.get(k)
             p = batch.proposal
-            if (lg is not None and batch.sampled and not getattr(self, "_last_was_ngram", False) and self.device_accept
+            if (lg is not None and variant in lg.variants and batch.sampled and not getattr(self, "_last_was_ngram", False) and self.device_accept
                     and p.probabilities is not None and p.support is not None and p.columns is None
                     and all(r.grammar is None for r in batch.requests)
                     and lg.accept.eligible_sampled(batch.requests, p)):
-                return self._verify_leaves(batch, lg)
+                return self._verify_leaves(batch, lg, variant=variant)
         graphs = self.width_graphs.get(k, self.verify_graphs)
         if self.ex.use_graphs and graphs is not None and variant in graphs.variants:
             norm_rows, z_flat, ctx, layers, logits = graphs.run(batch.tokens, batch.positions, batch.pages,
@@ -778,7 +778,7 @@ class SpecDecoder:
         ctx = self.context(batch, self._eager_wrapper())
         self.finish(batch, self.ex.model.forward(batch.tokens, ctx))
 
-    def _verify_leaves(self, batch: Verification, lg) -> None:
+    def _verify_leaves(self, batch: Verification, lg, *, variant: str = "dense") -> None:
         """A sampled round with sibling leaves (engine/leaf_graphs.py): draw the alternatives to y1, replay the leaf
         verify graph and its device accept; a law wider than the candidates takes the host path on the chain's rows."""
         from hibana.kernels import leaf_alts
@@ -787,7 +787,7 @@ class SpecDecoder:
         st = lg._st[1]
         leaf_alts.draw_pos12(p.probabilities, p.support, p.tokens, r0.rng_seed, r0.spec_rounds,
                              lg.leaves1, lg.leaves2, out=st["alts"])
-        norm_rows, logits, _, layers, _ = lg.run_leaves(batch)
+        norm_rows, logits, _, layers, _ = lg.run_leaves(batch, variant=variant)
         if self.timing:
             torch.cuda.synchronize()
         if lg.accept.round(batch, p.tokens, batch.started, batch.prepared):

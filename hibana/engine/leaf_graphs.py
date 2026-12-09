@@ -14,6 +14,7 @@ the GDN recurrence and the causal convolutions treat the last L rows of the one 
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import torch
@@ -65,7 +66,6 @@ class LeafVerifyGraphs(VerifyGraphs):
         self.leaves1, self.leaves2 = leaves1, leaves2
         self.leaves = leaves1 + leaves2
         self.rows = self.s_len + self.leaves
-        self.variants = ("dense",)
         if self.rows > spec.steps:
             raise ValueError(f"leaf verify: {self.rows} rows exceed the reserved {spec.steps}")
 
@@ -103,10 +103,16 @@ class LeafVerifyGraphs(VerifyGraphs):
             verify_conv_windows=self.spec.conv_windows, verify_aux_windows=self.spec.aux_windows,
             paged_prefill_wrapper=st["wrapper"], extras=st["side"],
         )
+        if "selecting" in self.variants:
+            st["row_seq"] = torch.tensor([0] * s + [1 + i for i in range(L)], dtype=torch.int64, device=d)
+            st["ctx_sparse"] = dataclasses.replace(
+                st["ctx"],
+                extras=self.ex.extras.selecting(st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context),
+            )
         return st
 
     def _plan(self, st: dict, kv_all: list[torch.Tensor], committed: int | None = None,
-              leaf_pages: torch.Tensor | None = None) -> None:
+              leaf_pages: torch.Tensor | None = None, *, variant: str = "dense") -> None:
         s, L = self.s_len, self.leaves
         main = kv_all[0]
         check_context_capacity([main.shape[0]], self.max_context)
@@ -135,8 +141,11 @@ class LeafVerifyGraphs(VerifyGraphs):
             at += 1
         kv_indices = st["kv_indices"][:total]
         torch.cat(parts, out=kv_indices)
-        self.ex.attention.paged_prefill(st["wrapper"], st["host_qo"], indptr, kv_indices, st["host_last"],
-                                        causal=True, guard=False, page_size=1)
+        if variant == "selecting":
+            st["kv_indptr"].copy_(indptr)
+        else:
+            self.ex.attention.paged_prefill(st["wrapper"], st["host_qo"], indptr, kv_indices, st["host_last"],
+                                            causal=True, guard=False, page_size=1)
 
     def _prologue(self, st: dict) -> None:
         """The leaf rows' inputs from row 1's and the round's alternatives / pages (inside the graph)."""
@@ -184,8 +193,14 @@ class LeafVerifyGraphs(VerifyGraphs):
             st["argmax"] = logits.argmax(-1)
             st["logits"] = logits
         self._graphs[1, "dense"] = graph_set.capture(self._pool, body, warmup=warm)
+        if "selecting" in self.variants:
+            def sparse_body():
+                self._prologue(st)
+                self._sparse_body(st)
+            self._graphs[1, "selecting"] = graph_set.capture(self._pool, sparse_body)
         if log:
-            log(f"  captured leaf verify graph: depth {self.s_len - 1}, {self.leaves} leaves")
+            kinds = "dense and selecting " if "selecting" in self.variants else ""
+            log(f"  captured {kinds}leaf verify graph: depth {self.s_len - 1}, {self.leaves} leaves")
 
     def _leaf_ple(self, st: dict, r0, y) -> None:
         """Each leaf's PLE row (the n-gram ending in the leaf after the pending token): a one-draft gather writes the
@@ -204,7 +219,7 @@ class LeafVerifyGraphs(VerifyGraphs):
             ext.ple.verify_rows_device(hp, st["alts"][:, l:l + 1].contiguous(), ext.eos,
                                        out=side.ple_rows[s + l - 1:s + l + 1])
 
-    def run_leaves(self, batch):
+    def run_leaves(self, batch, variant: str = "dense"):
         """Replay for a leaf round (Verification.leaf_pages set, the alternatives drawn into st["alts"]). Returns the
         chain's (norm rows, logits, features) like `run` (rows 0..s-1; the leaves' rows follow in the buffers)."""
         from hibana.kernels import flashnext_fast
@@ -215,7 +230,7 @@ class LeafVerifyGraphs(VerifyGraphs):
         flashnext_fast.fill_verify_1seq(batch.proposal.tokens, batch.pages, r0.output_ids[-1], r0.context_len - 1, delta,
                                         r0.slot, s, st["tokens"], st["positions"], st["rope_positions"], st["pages"], st["slots"])
         st["leaf_pages"].copy_(batch.leaf_pages)
-        self._plan(st, batch.kv_pages, r0.committed_len, batch.leaf_pages)
+        self._plan(st, batch.kv_pages, r0.committed_len, batch.leaf_pages, variant=variant)
         if st["side"] is not None:
             ext = self.ex.extras
             if st["side"].ple_rows is not None and ext.ple.resident is not None:
@@ -232,8 +247,10 @@ class LeafVerifyGraphs(VerifyGraphs):
                 self._leaf_ple(st, r0, batch.proposal.tokens)
                 ext.fill(st["side"], batch.requests, batch.proposal.tokens,
                          [(r0.context_len - 1, s, batch.kv_pages[0])], s, columns=batch.proposal.columns)
-        self._graphs[1, "dense"].replay()
+        self._graphs[1, variant].replay()
         layers = {lid: value[:s] for lid, value in st["features"].items()} if st["features"] else None
+        if layers is not None and variant == "selecting" and st.get("selecting_queries") is not None:
+            layers["queries"] = st["selecting_queries"][:s]
         return st["norm"][:s], st["logits"][:s], st["ctx"], layers, st["logits"][:s]
 
 
