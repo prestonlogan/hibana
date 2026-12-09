@@ -382,6 +382,11 @@ class SpecDecoder:
         if getattr(self, "_ngram_n", 0) > 0:
             out.update({"ngram_hits": self.ngram_hits, "ngram_proposed": self.ngram_proposed,
                         "ngram_accepted": self.ngram_accepted})
+        if getattr(self, "leaf_graphs", None):
+            out.update({
+                "leaf_rounds": getattr(self, "leaf_rounds", 0),
+                "leaf_hits": sum(int(g.accept.leaf_hits_t.item()) for g in self.leaf_graphs.values()),
+            })
         policy = getattr(self, "depth_policy", None)
         if isinstance(policy, RowBudget):
             out["budget"] = policy.stats()

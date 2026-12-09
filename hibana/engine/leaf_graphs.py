@@ -167,6 +167,7 @@ class LeafAcceptGraphs(AcceptGraphs):
         super().__init__(spec, verify_graphs)
         self.leaves = verify_graphs.leaves
         self.promotion = None
+        self.leaf_hits_t = torch.zeros(1, dtype=torch.int64, device=self.device)
 
     def _static(self, b: int) -> dict:
         st = super()._static(b)
@@ -221,12 +222,18 @@ class LeafAcceptGraphs(AcceptGraphs):
         hit = leaf >= 0
         alt = alts.gather(1, leaf.clamp(min=0).unsqueeze(1)).squeeze(1)
         y[:, 0].copy_(torch.where(hit, alt, y[:, 0]))  # an accepted leaf is token 1: the packet and the commit read it
+        if self.k > 1:
+            # prevent accept_block from matching y[:, 1] if the leaf's bonus happens to equal the rejected chain's token 2
+            y[:, 1].copy_(torch.where(hit, torch.full_like(y[:, 1], -2), y[:, 1]))
         offsets = torch.arange(s, device=self.device).unsqueeze(0)
         drafted = torch.cat([y, y[:, -1:]], dim=1)
         st["z_s"].copy_(torch.where(offsets < accepted.unsqueeze(1), drafted, correction.unsqueeze(1)))
         st["flags_s"].copy_(flags)
         st["fit"].copy_(fit)
-        st["leaf"].copy_(leaf)
+        # do not promote on an unfit row (host fallback verifies the main chain)
+        safe_leaf = torch.where(fit != 0, leaf, torch.full_like(leaf, -1))
+        st["leaf"].copy_(safe_leaf)
+        self.leaf_hits_t.add_((safe_leaf >= 0).to(torch.int64))
         self.promotion.run(st["leaf"], s, vst["pages"])
 
     def _counts_body(self, b: int, st: dict, sampled: bool = False) -> None:
