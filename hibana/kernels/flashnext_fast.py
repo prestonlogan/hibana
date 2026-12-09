@@ -73,6 +73,13 @@ def ple_verify_gather_1seq(h0: int, h1: int, pending: int, drafts: torch.Tensor,
     module().ple_verify_gather_1seq(int(h0), int(h1), int(pending), drafts, mult, sizes, offsets, table, out, int(hpn), int(eos), int(base))
 
 
+def ple_verify_gather_tree_1seq(h0: int, h1: int, pending: int, drafts: torch.Tensor, alts: torch.Tensor,
+                                mult: torch.Tensor, sizes: torch.Tensor, offsets: torch.Tensor, table: torch.Tensor,
+                                out: torch.Tensor, hpn: int, eos: int, base: int, leaves1: int, leaves2: int) -> None:
+    module().ple_verify_gather_tree_1seq(int(h0), int(h1), int(pending), drafts, alts, mult, sizes, offsets, table, out,
+                                         int(hpn), int(eos), int(base), int(leaves1), int(leaves2))
+
+
 def draft_fill_1seq(st: dict, kv_lens: torch.Tensor, intws: torch.Tensor, table: torch.Tensor, row: int, last_tok: int,
                     mask_tok: int, pos0: int, base: int, end: int, window: int, s: int) -> None:
     module().draft_fill_1seq(st['tokens'], st['positions'], st['pages'], st['indices'], st['kv'], st['qo'], st['last'],

@@ -89,6 +89,7 @@ class LeafVerifyGraphs(VerifyGraphs):
             "leaf_pages": torch.zeros(L, dtype=torch.int32, device=d),
             "host_qo": torch.tensor([0] + [s + i for i in range(L + 1)], dtype=torch.int32),
             "host_last": torch.ones(L + 1, dtype=torch.int32),
+            "host_kv_indptr": torch.zeros(L + 2, dtype=torch.int32),
         }
         st["wrapper"] = _prefill_wrapper(self._ws, st)
         st["ctx"] = ForwardContext(
@@ -119,12 +120,22 @@ class LeafVerifyGraphs(VerifyGraphs):
             parts += [head1, leaf_pages[l:l + 1]]
         for m in range(self.leaves2):
             parts += [head2, leaf_pages[self.leaves1 + m:self.leaves1 + m + 1]]
-        lengths = [c + s] + [c + 2] * self.leaves1 + [c + 3] * self.leaves2
-        indptr = [0]
-        for length in lengths:
-            indptr.append(indptr[-1] + length)
-        indptr = torch.tensor(indptr, dtype=torch.int32)
-        self.ex.attention.paged_prefill(st["wrapper"], st["host_qo"], indptr, torch.cat(parts), st["host_last"],
+        indptr = st["host_kv_indptr"]
+        indptr[0] = 0
+        total = c + s
+        indptr[1] = total
+        at = 2
+        for _ in range(self.leaves1):
+            total += c + 2
+            indptr[at] = total
+            at += 1
+        for _ in range(self.leaves2):
+            total += c + 3
+            indptr[at] = total
+            at += 1
+        kv_indices = st["kv_indices"][:total]
+        torch.cat(parts, out=kv_indices)
+        self.ex.attention.paged_prefill(st["wrapper"], st["host_qo"], indptr, kv_indices, st["host_last"],
                                         causal=True, guard=False, page_size=1)
 
     def _prologue(self, st: dict) -> None:
@@ -206,9 +217,21 @@ class LeafVerifyGraphs(VerifyGraphs):
         st["leaf_pages"].copy_(batch.leaf_pages)
         self._plan(st, batch.kv_pages, r0.committed_len, batch.leaf_pages)
         if st["side"] is not None:
-            self._leaf_ple(st, r0, batch.proposal.tokens)
-            self.ex.extras.fill(st["side"], batch.requests, batch.proposal.tokens,
-                                [(r0.context_len - 1, s, batch.kv_pages[0])], s, columns=batch.proposal.columns)
+            ext = self.ex.extras
+            if st["side"].ple_rows is not None and ext.ple.resident is not None:
+                hp = ext._history(r0, r0.context_len - 1) + [r0.output_ids[-1]]
+                flashnext_fast.ple_verify_gather_tree_1seq(
+                    hp[0], hp[1], hp[2], batch.proposal.tokens, st["alts"],
+                    ext.ple._mult_dev, ext.ple._sizes_dev, ext.ple._offsets_dev, ext.ple.resident.rows,
+                    st["side"].ple_rows, ext.ple.heads_per_ngram, ext.eos, ext.ple.resident.base,
+                    self.leaves1, self.leaves2)
+                if st["side"].qsa_members is not None:
+                    flashnext_fast.qsa_static_rows_1seq(batch.kv_pages[0], r0.context_len - 1, s, ext.ratio,
+                                                        st["side"].qsa_members[:s], st["side"].qsa_writes[:s])
+            else:
+                self._leaf_ple(st, r0, batch.proposal.tokens)
+                ext.fill(st["side"], batch.requests, batch.proposal.tokens,
+                         [(r0.context_len - 1, s, batch.kv_pages[0])], s, columns=batch.proposal.columns)
         self._graphs[1, "dense"].replay()
         layers = {lid: value[:s] for lid, value in st["features"].items()} if st["features"] else None
         return st["norm"][:s], st["logits"][:s], st["ctx"], layers, st["logits"][:s]

@@ -781,22 +781,12 @@ class SpecDecoder:
     def _verify_leaves(self, batch: Verification, lg) -> None:
         """A sampled round with sibling leaves (engine/leaf_graphs.py): draw the alternatives to y1, replay the leaf
         verify graph and its device accept; a law wider than the candidates takes the host path on the chain's rows."""
-        from hibana.engine import sampling_rng
         from hibana.kernels import leaf_alts
         r0 = batch.requests[0]
         p = batch.proposal
         st = lg._st[1]
-        mask = (1 << 63) - 1
-        if lg.leaves1:
-            seed = (r0.rng_seed ^ leaf_alts.SEED_XOR_POS1) & mask
-            rng = sampling_rng.rows("leaf_alts1", [[seed, leaf_alts.DRAW_STRIDE * r0.spec_rounds]], torch.int64, self.device)
-            leaf_alts.draw(p.probabilities[:, 0], p.support[:, 0], p.tokens[:, 0], rng, lg.leaves1,
-                           out=st["alts"][:, :lg.leaves1])
-        if lg.leaves2:
-            seed = (r0.rng_seed ^ leaf_alts.SEED_XOR_POS2) & mask
-            rng = sampling_rng.rows("leaf_alts2", [[seed, leaf_alts.DRAW_STRIDE * r0.spec_rounds]], torch.int64, self.device)
-            leaf_alts.draw(p.probabilities[:, 1], p.support[:, 1], p.tokens[:, 1], rng, lg.leaves2,
-                           out=st["alts"][:, lg.leaves1:])
+        leaf_alts.draw_pos12(p.probabilities, p.support, p.tokens, r0.rng_seed, r0.spec_rounds,
+                             lg.leaves1, lg.leaves2, out=st["alts"])
         norm_rows, logits, _, layers, _ = lg.run_leaves(batch)
         if self.timing:
             torch.cuda.synchronize()

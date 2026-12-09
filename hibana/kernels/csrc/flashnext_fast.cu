@@ -1106,6 +1106,81 @@ void ple_verify_gather_1seq(
       k, heads, static_cast<int>(hpn), eos, base, row_bytes);
 }
 
+
+__global__ void __launch_bounds__(128) ple_verify_gather_tree_1seq_kernel(
+    int64_t h0, int64_t h1, int64_t pending,
+    const int64_t* __restrict__ drafts,    // [k]
+    const int64_t* __restrict__ alts,      // [leaves1 + leaves2]
+    const int64_t* __restrict__ mult,      // [3]
+    const int64_t* __restrict__ sizes,     // [heads]
+    const int64_t* __restrict__ offsets,   // [heads]
+    const uint8_t* __restrict__ table,     // [rows_in_shard, row_bytes]
+    uint8_t* __restrict__ out,             // [k + 1 + leaves1 + leaves2, heads, row_bytes]
+    int k, int leaves1, int leaves2, int heads, int hpn, int64_t eos, int64_t base, int row_bytes) {
+  const int j = blockIdx.x;
+  const int h = blockIdx.y;
+  const int s = k + 1;
+  auto tok_at = [&](int idx) -> int64_t {
+    if (idx == 0) return h0;
+    if (idx == 1) return h1;
+    if (idx == 2) return pending;
+    return drafts[idx - 3];
+  };
+  int64_t cur, b1, b2;
+  if (j < s) {
+    cur = tok_at(j + 2);
+    b1 = tok_at(j + 1);
+    b2 = tok_at(j);
+  } else if (j < s + leaves1) {
+    cur = alts[j - s];
+    b1 = pending;
+    b2 = h1;
+  } else {
+    cur = alts[j - s];
+    b1 = drafts[0];
+    b2 = pending;
+  }
+  if (b1 == eos || b2 == eos) b2 = eos;
+
+  uint64_t umix = (static_cast<uint64_t>(cur) * static_cast<uint64_t>(mult[0]))
+                ^ (static_cast<uint64_t>(b1) * static_cast<uint64_t>(mult[1]));
+  if (h >= hpn) umix ^= (static_cast<uint64_t>(b2) * static_cast<uint64_t>(mult[2]));
+  const int64_t mix = static_cast<int64_t>(umix);
+  const int64_t mod = sizes[h];
+  int64_t rem = mix % mod;
+  if (rem < 0) rem += mod;
+  const int64_t tidx = rem + offsets[h] - base;
+
+  const uint4* src = reinterpret_cast<const uint4*>(table + tidx * static_cast<size_t>(row_bytes));
+  uint4* dst = reinterpret_cast<uint4*>(out + (static_cast<size_t>(j) * heads + h) * row_bytes);
+  const int n16 = row_bytes >> 4;
+  for (int i = threadIdx.x; i < n16; i += 128) {
+    dst[i] = src[i];
+  }
+}
+
+void ple_verify_gather_tree_1seq(
+    int64_t h0, int64_t h1, int64_t pending,
+    torch::Tensor drafts, torch::Tensor alts,
+    torch::Tensor mult, torch::Tensor sizes, torch::Tensor offsets,
+    torch::Tensor table, torch::Tensor out,
+    int64_t hpn, int64_t eos, int64_t base, int64_t leaves1, int64_t leaves2) {
+  const int k = static_cast<int>(drafts.size(1));
+  const int heads = static_cast<int>(sizes.size(0));
+  const int row_bytes = static_cast<int>(table.size(1));
+  TORCH_CHECK(drafts.size(0) == 1 && drafts.is_contiguous() && drafts.scalar_type() == torch::kInt64,
+              "ple_verify_gather_tree_1seq: drafts constraints");
+  TORCH_CHECK(alts.size(0) == 1 && alts.is_contiguous() && alts.scalar_type() == torch::kInt64
+              && alts.size(1) == leaves1 + leaves2 && (row_bytes & 15) == 0,
+              "ple_verify_gather_tree_1seq: alternatives constraints");
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  ple_verify_gather_tree_1seq_kernel<<<dim3(k + 1 + leaves1 + leaves2, heads), dim3(128), 0, stream>>>(
+      h0, h1, pending, drafts.data_ptr<int64_t>(), alts.data_ptr<int64_t>(),
+      mult.data_ptr<int64_t>(), sizes.data_ptr<int64_t>(), offsets.data_ptr<int64_t>(),
+      table.data_ptr<uint8_t>(), out.data_ptr<uint8_t>(),
+      k, static_cast<int>(leaves1), static_cast<int>(leaves2), heads, static_cast<int>(hpn), eos, base, row_bytes);
+}
+
 __global__ void __launch_bounds__(256) qsa_static_rows_1seq_kernel(
     const int32_t* __restrict__ pages,
     int32_t* __restrict__ members_out,  // [n, ratio]
@@ -1290,6 +1365,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("silu_mul_cuda", &silu_mul_cuda);
   m.def("ple_verify_gather", &ple_verify_gather);
   m.def("ple_verify_gather_1seq", &ple_verify_gather_1seq);
+  m.def("ple_verify_gather_tree_1seq", &ple_verify_gather_tree_1seq);
   m.def("qsa_static_rows_1seq", &qsa_static_rows_1seq);
   m.def("fill_verify_1seq", &fill_verify_1seq);
   m.def("draft_fill_1seq", &draft_fill_1seq);

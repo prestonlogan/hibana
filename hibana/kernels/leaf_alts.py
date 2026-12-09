@@ -62,6 +62,50 @@ def draw(q0: torch.Tensor, support0: torch.Tensor, drafts0: torch.Tensor, rng: t
     return out
 
 
+@triton.jit
+def _draw_pos12(q, support, drafts, seed1, seed2, offset, out, QS1, SS1, YS0, W,
+                L1: tl.constexpr, L2: tl.constexpr, BLOCK_W: tl.constexpr):
+    pos = tl.program_id(0)
+    w = tl.arange(0, BLOCK_W)
+    in_w = w < W
+    qw = tl.load(q + pos * QS1 + w, in_w, 0.0)
+    sw = tl.load(support + pos * SS1 + w, in_w, -2)
+    y = tl.load(drafts + pos * YS0)
+    seed = tl.where(pos == 0, seed1, seed2)
+    u = tl.rand(seed, offset + w)
+    u = tl.minimum(tl.maximum(u, 1e-12), 1.0 - 1e-7)
+    key = tl.log(tl.maximum(qw, 1e-38)) - tl.log(-tl.log(u))
+    key = tl.where(in_w & (qw > 0) & (sw != y), key, float('-inf'))
+    leaves = tl.where(pos == 0, L1, L2)
+    start = tl.where(pos == 0, 0, L1)
+    for l in tl.static_range(L1 + L2):
+        best = tl.max(key, 0)
+        at = tl.min(tl.where(key == best, w, BLOCK_W), 0)
+        token = tl.sum(tl.where(w == at, sw, 0), 0)
+        token = tl.where(best > float('-inf'), token, y)
+        tl.store(out + start + l, token, mask=l < leaves)
+        key = tl.where(w == at, float('-inf'), key)
+
+
+def draw_pos12(probs: torch.Tensor, support: torch.Tensor, tokens: torch.Tensor, rng_seed: int, spec_rounds: int,
+               l1: int, l2: int, out: torch.Tensor) -> torch.Tensor:
+    """One launch for the position-one and position-two draws of batch one. probs/support [1, 2, W] (row strided),
+    tokens [1, k], out int64 [1, l1 + l2]; exactly the two independent `draw` calls' tokens."""
+    if probs.shape[0] != 1 or tokens.shape[0] != 1 or out.shape != (1, l1 + l2):
+        raise ValueError("draw_pos12 is the batch-one leaf draw")
+    w = probs.shape[-1]
+    mask = (1 << 63) - 1
+    seed1 = (int(rng_seed) ^ SEED_XOR_POS1) & mask
+    seed2 = (int(rng_seed) ^ SEED_XOR_POS2) & mask
+    offset = DRAW_STRIDE * int(spec_rounds)
+    qs1 = probs.stride(-2) if l2 else 0
+    ss1 = support.stride(-2) if l2 else 0
+    ys = tokens.stride(-1) if l2 else 0
+    _draw_pos12[(2,)](probs, support, tokens, seed1, seed2, offset, out.view(-1),
+                      qs1, ss1, ys, w, l1, l2, triton.next_power_of_2(w), num_warps=1)
+    return out
+
+
 def reference(q0, support0, drafts0, u, leaves):
     """The same draw from given uniforms u [B, W] (tests)."""
     u = u.clamp(1e-12, 1 - 1e-7)
