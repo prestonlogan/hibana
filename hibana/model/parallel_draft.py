@@ -185,7 +185,11 @@ class ParallelDraftModel:
         """The target's rows at the draft's taps ({layer: [N, W]}, and its final norm [N, W] when the draft taps it)
         -> the draft's context rows [N, hidden]."""
         joined = torch.cat([features[i] for i in self.features] + ([norm] if self.final_norm else []), dim=-1)
-        return rms(self._linear(joined, 'fc.weight'), self.weights['hidden_norm.weight'])
+        projected = self._linear(joined, 'fc.weight')
+        if os.environ.get('HIBANA_DRAFT_FUSE') == '1' and projected.is_cuda and projected.dtype == torch.bfloat16:
+            from hibana.kernels.draft_norm import rms_bf16_fast
+            return rms_bf16_fast(projected, self.weights['hidden_norm.weight'])
+        return rms(projected, self.weights['hidden_norm.weight'])
 
     def _kv_batch(self):
         """HIBANA_DRAFT_KV_BATCH=1: every layer's packed NVFP4 k|v weight concatenated along N with one global scale
@@ -214,8 +218,15 @@ class ParallelDraftModel:
             for layer, (keys, values) in enumerate(caches):
                 p = f'layers.{layer}.self_attn.'
                 k, v = out[:, layer * width:(layer + 1) * width].chunk(2, dim=-1)
-                k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'k_norm.weight'])
-                rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
+                k = k.view(-1, self.kv_heads, self.head_dim)
+                v = v.view(-1, self.kv_heads, self.head_dim)
+                if os.environ.get('HIBANA_DRAFT_FUSE') == '1' and k.is_cuda and k.dtype == torch.bfloat16:
+                    from hibana.kernels.draft_rope import rms_rotate_bf16
+                    rms_rotate_bf16(k, self.weights[p + 'k_norm.weight'], positions, self.cos, self.sin,
+                                    values=v, caches=(keys, values), pages=pages)
+                else:
+                    k = rms(k, self.weights[p + 'k_norm.weight'])
+                    rotate_and_cache(k, v, positions, self.cos, self.sin, (keys, values), pages)
             return
         for layer, (keys, values) in enumerate(caches):
             p = f'layers.{layer}.self_attn.'
@@ -247,26 +258,57 @@ class ParallelDraftModel:
         stop = self.layers if stop is None else stop
         if start == 0:
             hidden = self.embed(tokens)
+        fuse = os.environ.get('HIBANA_DRAFT_FUSE') == '1' and self.hidden == 2048
+        x = None
         for layer in range(start, stop):
             p = f'layers.{layer}.'
+            if x is None:
+                x = rms(hidden, self.weights[p + 'input_layernorm.weight'])
             residual = hidden
-            x = rms(hidden, self.weights[p + 'input_layernorm.weight'])
             x, coefficients = self._prepare_conv(x, p + 'attention_conv')
             flat = x.view(-1, self.hidden)
-            q = rms(self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim), self.weights[p + 'self_attn.q_norm.weight'])
+            q = self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim)
             k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
-            k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'self_attn.k_norm.weight'])
-            q = rotate(q, positions, self.cos, self.sin)
-            rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, caches[layer], pages)
+            k = k.view(-1, self.kv_heads, self.head_dim)
+            v = v.view(-1, self.kv_heads, self.head_dim)
+            if fuse and q.is_cuda and q.dtype == torch.bfloat16:
+                from hibana.kernels.draft_rope import rms_rotate_bf16
+                q = rms_rotate_bf16(q, self.weights[p + 'self_attn.q_norm.weight'], positions, self.cos, self.sin)
+                rms_rotate_bf16(k, self.weights[p + 'self_attn.k_norm.weight'], positions, self.cos, self.sin,
+                                values=v, caches=caches[layer], pages=pages)
+            else:
+                q = rms(q, self.weights[p + 'self_attn.q_norm.weight'])
+                k = rms(k, self.weights[p + 'self_attn.k_norm.weight'])
+                q = rotate(q, positions, self.cos, self.sin)
+                rotate_and_cache(k, v, positions, self.cos, self.sin, caches[layer], pages)
             attended = self.attend(q, caches[layer], attention, layer).reshape(batch, steps, self.heads * self.head_dim)
             projected = self._linear(attended, p + 'self_attn.o_proj.weight')
-            hidden = residual + self._finish_conv(projected, coefficients, p + 'attention_conv')
+            if fuse and projected.is_cuda and projected.dtype == torch.bfloat16:
+                from hibana.kernels.draft_conv import convolve_add_rms_bf16
+                hidden, x = convolve_add_rms_bf16(projected, coefficients, self.weights[p + 'attention_conv.base_kernel'][1],
+                                                  residual, self.weights[p + 'post_attention_layernorm.weight'])
+            else:
+                hidden = residual + self._finish_conv(projected, coefficients, p + 'attention_conv')
+                x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'])
             residual = hidden
-            x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'])
             x, coefficients = self._prepare_conv(x, p + 'mlp_conv')
             gate, up = self._linear(x, p + 'mlp.gate_up').chunk(2, dim=-1)
             x = self._linear(F.silu(gate) * up, p + 'mlp.down_proj.weight')
-            hidden = residual + self._finish_conv(x, coefficients, p + 'mlp_conv')
+            continuing = layer + 1 < stop
+            completing = stop == self.layers and layer == self.layers - 1
+            if fuse and (continuing or completing) and x.is_cuda and x.dtype == torch.bfloat16:
+                if continuing:
+                    norm_weight = self.weights[f'layers.{layer + 1}.input_layernorm.weight']
+                else:
+                    norm_weight = self.weights['norm.weight']
+                from hibana.kernels.draft_conv import convolve_add_rms_bf16
+                hidden, x = convolve_add_rms_bf16(x, coefficients, self.weights[p + 'mlp_conv.base_kernel'][1],
+                                                  residual, norm_weight)
+            else:
+                hidden = residual + self._finish_conv(x, coefficients, p + 'mlp_conv')
+                x = None
+        if stop == self.layers and fuse:
+            return x
         if stop < self.layers:
             return hidden
         return rms(hidden, self.weights['norm.weight'])

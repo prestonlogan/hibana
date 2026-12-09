@@ -48,3 +48,61 @@ def rms_bf16(x, weight, eps=1e-6):
     _finish[grid](x, variance, weight, out, x.numel(), x.shape[-1], heads,
                   x.stride(0), stride_head, eps, 1024, enable_fp_fusion=False)
     return out
+
+@triton.jit
+def _sum_down32(v):
+    v = tl.sum(tl.reshape(v, (2, 16)), axis=0)
+    v = tl.sum(tl.reshape(v, (2, 8)), axis=0)
+    v = tl.sum(tl.reshape(v, (2, 4)), axis=0)
+    v = tl.sum(tl.reshape(v, (2, 2)), axis=0)
+    return tl.sum(v, axis=0)
+
+
+@triton.jit
+def _rms_row(X, Weight, Y, Rows, D: tl.constexpr, H: tl.constexpr,
+             X0: tl.constexpr, X1: tl.constexpr, EPS: tl.constexpr):
+    row = tl.program_id(0)
+    logical = row // H
+    head = row % H
+    cols = tl.arange(0, D)
+    base = X + logical * X0 + head * X1
+    x = tl.load(base + cols, row < Rows, 0).to(tl.float32)
+    lanes = tl.arange(0, 32)
+    acc0 = tl.zeros((32,), tl.float32)
+    acc1 = tl.zeros((32,), tl.float32)
+    acc2 = tl.zeros((32,), tl.float32)
+    acc3 = tl.zeros((32,), tl.float32)
+    for j in tl.static_range(D // 128):
+        idx = lanes * 4 + j * 128
+        x0 = tl.load(base + idx, row < Rows, 0).to(tl.float32)
+        x1 = tl.load(base + idx + 1, row < Rows, 0).to(tl.float32)
+        x2 = tl.load(base + idx + 2, row < Rows, 0).to(tl.float32)
+        x3 = tl.load(base + idx + 3, row < Rows, 0).to(tl.float32)
+        acc0 += x0 * x0
+        acc1 += x1 * x1
+        acc2 += x2 * x2
+        acc3 += x3 * x3
+    lane_sum = ((acc0 + acc1) + acc2) + acc3
+    variance = _sum_down32(lane_sum) / D
+    norm = (x * tl.rsqrt(variance + EPS)).to(tl.bfloat16).to(tl.float32)
+    weight = tl.load(Weight + cols).to(tl.float32)
+    out = (norm * weight).to(tl.bfloat16)
+    tl.store(Y + row * D + cols, out, row < Rows)
+
+
+def rms_bf16_fast(x, weight, eps=1e-6):
+    """One BF16 RMS kernel per row, keeping the same BF16 round point before the weight."""
+    if (x.ndim not in (2, 3) or x.dtype != torch.bfloat16 or x.stride(-1) != 1
+            or weight.shape != (x.shape[-1],) or weight.dtype != x.dtype or not weight.is_contiguous()):
+        raise ValueError('invalid BF16 draft RMS geometry')
+    d = x.shape[-1]
+    if d != triton.next_power_of_2(d):
+        raise ValueError('fast draft RMS requires a power-of-two width')
+    heads = x.shape[1] if x.ndim == 3 else 1
+    stride_head = x.stride(1) if x.ndim == 3 else 0
+    rows = x.numel() // d
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if rows:
+        _rms_row[(rows,)](x, weight, out, rows, d, heads, x.stride(0), stride_head, eps,
+                          enable_fp_fusion=False)
+    return out
