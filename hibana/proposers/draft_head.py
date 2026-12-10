@@ -166,6 +166,11 @@ class ShortlistHead:
         """The shortlist's global ids [M, r] and their logits by the target head's FP8 rows, without the
         common weight scale [M, r]."""
         cand = self._global(logits.topk(r, dim=-1).indices)
+        from hibana.engine.config import current
+        if (current().draft_fuse and x.is_cuda and x.dtype == torch.bfloat16
+                and self.source.weight.dtype == torch.float8_e4m3fn and x.shape[-1] % 16 == 0):
+            from hibana.kernels import flashnext_fast
+            return cand, flashnext_fast.fp8_shortlist_rescore(x.contiguous(), self.source.weight, cand)
         rows = self.source.weight[cand].float()  # [M, r, K] of the target's head
         return cand, torch.bmm(rows, x.float().unsqueeze(-1)).squeeze(-1)
 

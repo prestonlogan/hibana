@@ -3,6 +3,7 @@
 // single-launch budgeted MoE routing (route_budget), and PDL inject_combine_norm.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/Float8_e4m3fn.h>
@@ -1356,6 +1357,102 @@ void draft_fill_1seq(torch::Tensor tokens, torch::Tensor positions, torch::Tenso
       table.data_ptr<int32_t>() + row * words, words, last_tok, mask_tok, pos0, base, end, window, static_cast<int>(s));
 }
 
+// One warp per candidate row of a FP8 shortlist head: exact FP32 dot products without materializing [M, R, K].
+__global__ void __launch_bounds__(128) fp8_shortlist_rescore_kernel(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ w,
+    const __nv_bfloat16* __restrict__ x,
+    const int64_t* __restrict__ cand,
+    int M, int R, int K) {
+  const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int m = blockIdx.y;
+  const int lane = threadIdx.x & 31;
+  if (r >= R) return;
+  const int64_t row = cand[static_cast<size_t>(m) * R + r];
+  const uint8_t* wr = w + static_cast<size_t>(row) * K;
+  const __nv_bfloat16* xr = x + static_cast<size_t>(m) * K;
+  float acc = 0.0f;
+  for (int k = lane * 16; k < K; k += 512) {
+    const uint4 wv = *reinterpret_cast<const uint4*>(wr + k);
+    const uint4 xv0 = *reinterpret_cast<const uint4*>(xr + k);
+    const uint4 xv1 = *reinterpret_cast<const uint4*>(xr + k + 8);
+    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+    const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(&xv0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float wf = __half2float(__half(__nv_cvt_fp8_to_halfraw(wb[i], __NV_E4M3)));
+      acc += wf * __bfloat162float(xh[i]);
+    }
+    xh = reinterpret_cast<const __nv_bfloat16*>(&xv1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float wf = __half2float(__half(__nv_cvt_fp8_to_halfraw(wb[i + 8], __NV_E4M3)));
+      acc += wf * __bfloat162float(xh[i]);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  if (lane == 0) out[static_cast<size_t>(m) * R + r] = acc;
+}
+
+torch::Tensor fp8_shortlist_rescore(torch::Tensor x, torch::Tensor w_fp8, torch::Tensor cand) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == at::kBFloat16 && x.is_contiguous() && x.dim() == 2, "x must be contiguous BF16 [M, K]");
+  TORCH_CHECK(w_fp8.is_cuda() && w_fp8.dtype() == at::kFloat8_e4m3fn && w_fp8.is_contiguous() && w_fp8.dim() == 2, "w must be contiguous FP8 [V, K]");
+  TORCH_CHECK(cand.is_cuda() && cand.dtype() == at::kLong && cand.is_contiguous() && cand.dim() == 2, "cand must be contiguous int64 [M, R]");
+  const int M = x.size(0), K = x.size(1), R = cand.size(1);
+  TORCH_CHECK(K % 16 == 0 && w_fp8.size(1) == K && cand.size(0) == M, "shape mismatch");
+  auto out = torch::empty({M, R}, x.options().dtype(at::kFloat));
+  fp8_shortlist_rescore_kernel<<<dim3((R + 3) / 4, M), dim3(128), 0, c10::cuda::getCurrentCUDAStream()>>>(
+      out.data_ptr<float>(), static_cast<const uint8_t*>(w_fp8.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), cand.data_ptr<int64_t>(), M, R, K);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+// BF16 silu(gate) * up with the same rounding as the eager elementwise kernels, eight output values per thread.
+__global__ void __launch_bounds__(256) silu_mul_split_bf16_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gu,
+    int64_t vectors, int I) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= vectors) return;
+  const int per_row = I / 8;
+  const int64_t row = idx / per_row;
+  const int off = static_cast<int>(idx % per_row) * 8;
+  const __nv_bfloat16* gate = gu + row * 2 * I + off;
+  const __nv_bfloat16* up = gate + I;
+  uint4 gv = *reinterpret_cast<const uint4*>(gate);
+  uint4 uv = *reinterpret_cast<const uint4*>(up);
+  const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
+  const __nv_bfloat16* upp = reinterpret_cast<const __nv_bfloat16*>(&uv);
+  __nv_bfloat16 ov[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float g = __bfloat162float(gp[i]);
+    const float silu = __bfloat162float(__float2bfloat16_rn(g / (1.0f + __expf(-g))));
+    ov[i] = __float2bfloat16_rn(silu * __bfloat162float(upp[i]));
+  }
+  *reinterpret_cast<uint4*>(out + row * I + off) = *reinterpret_cast<uint4*>(ov);
+}
+
+torch::Tensor silu_mul_split_bf16(torch::Tensor gate_up) {
+  TORCH_CHECK(gate_up.is_cuda() && gate_up.dtype() == at::kBFloat16 && gate_up.is_contiguous(), "gate_up must be contiguous BF16");
+  const int64_t width = gate_up.size(-1);
+  TORCH_CHECK(width % 16 == 0, "gate_up width must be a multiple of 16");
+  const int I = width / 2;
+  auto sizes = gate_up.sizes().vec();
+  sizes.back() = I;
+  auto out = torch::empty(sizes, gate_up.options());
+  const int64_t vectors = out.numel() / 8;
+  const int threads = 256;
+  const int64_t blocks = (vectors + threads - 1) / threads;
+  silu_mul_split_bf16_kernel<<<blocks, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(gate_up.data_ptr()), vectors, I);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
@@ -1370,4 +1467,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fill_verify_1seq", &fill_verify_1seq);
   m.def("draft_fill_1seq", &draft_fill_1seq);
   m.def("fp8_kv_write", &fp8_kv_write);
+  m.def("fp8_shortlist_rescore", &fp8_shortlist_rescore);
+  m.def("silu_mul_split_bf16", &silu_mul_split_bf16);
 }

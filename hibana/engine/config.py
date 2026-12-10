@@ -135,6 +135,9 @@ class EngineConfig:
     draft_pages_wait: bool = False            # HIBANA_DRAFT_PAGES_WAIT: a draft waits for its pages' reads instead of drafting on the previous pick meanwhile (repeatable runs)
     host_floor_gib: float = HOST_FLOOR_KIB / 2**20  # HIBANA_HOST_FLOOR_GIB: MemAvailable the pools leave for the OS and other programs; admission holds and the guard acts under half of it
     draft_vocab: int = 0                      # HIBANA_DRAFT_VOCAB: reduced MTP draft vocabulary rows (0: full)
+    draft_fuse: bool = False                  # HIBANA_DRAFT_FUSE: fused DFlash2 kernels
+    draft_conv_nvfp4: bool = False            # HIBANA_DRAFT_CONV_NVFP4: FP8 DFlash2 convolution projections
+    draft_w3: bool = False                    # HIBANA_DRAFT_W3: 3-bit DFlash2 decode copies
     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
     draft_head_rescore: int = 8               # HIBANA_DRAFT_HEAD_RESCORE (default 8, 16 for w2)
     device_accept: bool = False               # HIBANA_DEVICE_ACCEPT
@@ -260,6 +263,9 @@ class EngineConfig:
             draft_pages_wait=_flag(e, "HIBANA_DRAFT_PAGES_WAIT"),
             host_floor_gib=floor_kib(e) / 2**20,
             draft_vocab=_int(e, "HIBANA_DRAFT_VOCAB", 0),
+            draft_fuse=_flag(e, "HIBANA_DRAFT_FUSE"),
+            draft_conv_nvfp4=_flag(e, "HIBANA_DRAFT_CONV_NVFP4"),
+            draft_w3=_flag(e, "HIBANA_DRAFT_W3"),
             draft_head=_str(e, "HIBANA_DRAFT_HEAD", "fp8"),
             draft_head_rescore=_int(e, "HIBANA_DRAFT_HEAD_RESCORE", 16 if e.get("HIBANA_DRAFT_HEAD") == "w2" else 8),
             device_accept=_flag(e, "HIBANA_DEVICE_ACCEPT"),

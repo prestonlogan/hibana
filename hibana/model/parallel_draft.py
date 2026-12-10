@@ -14,6 +14,8 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from hibana.engine.config import current
+
 
 def rms_reference(x, weight, eps=1e-6):
     value = x.float()
@@ -129,10 +131,11 @@ class ParallelDraftModel:
         if precision == 'fp8':
             from hibana.model.draft_linear import DraftFp8Linear
             for name in list(self.weights):
-                if self.is_fp8_name(name):
+                if self.is_fp8_name(name) or (current().draft_conv_nvfp4 and name.endswith('.kernel_projection.weight')):
                     self.fp8_weights[name] = DraftFp8Linear.from_bf16(self.weights.pop(name))
             from hibana.kernels import w3
-            if w3.enabled() and getattr(target, "precision", None) == "fp8" and getattr(getattr(target, "lm_head", None), "w3", None) is not None:  # the 3-bit decode copies cover the FP8 draft as well
+            if (current().draft_w3 or (w3.enabled() and getattr(target, "precision", None) == "fp8"
+                    and getattr(getattr(target, "lm_head", None), "w3", None) is not None)):
                 w3.attach_draft(self)
 
     @staticmethod
@@ -186,7 +189,7 @@ class ParallelDraftModel:
         -> the draft's context rows [N, hidden]."""
         joined = torch.cat([features[i] for i in self.features] + ([norm] if self.final_norm else []), dim=-1)
         projected = self._linear(joined, 'fc.weight')
-        if os.environ.get('HIBANA_DRAFT_FUSE') == '1' and projected.is_cuda and projected.dtype == torch.bfloat16:
+        if current().draft_fuse and projected.is_cuda and projected.dtype == torch.bfloat16:
             from hibana.kernels.draft_norm import rms_bf16_fast
             return rms_bf16_fast(projected, self.weights['hidden_norm.weight'])
         return rms(projected, self.weights['hidden_norm.weight'])
@@ -208,6 +211,34 @@ class ParallelDraftModel:
                                     tiles.contiguous(), widths[0], sum(widths))
         return self._kv_cat
 
+    def _qkv_fused(self, layer):
+        """One packed NVFP4 QKV projection for a draft layer when q and k|v use the same quantization path."""
+        cache = getattr(self, '_qkv_cat', None)
+        if cache is None:
+            cache = {}
+            self._qkv_cat = cache
+        if layer in cache:
+            return cache[layer]
+        p = f'layers.{layer}.self_attn.'
+        q_lin = self.fp8_weights.get(p + 'q_proj.weight')
+        kv_lin = self.fp8_weights.get(p + 'kv')
+        out = None
+        if (current().draft_fuse and q_lin is not None and kv_lin is not None
+                and q_lin.nvfp4 is not None and kv_lin.nvfp4 is not None
+                and getattr(q_lin, 'w3', None) is None and getattr(kv_lin, 'w3', None) is None):
+            q_width = q_lin.nvfp4[3]
+            kv_width = kv_lin.nvfp4[3]
+            if q_width % 16 == 0 and kv_width % 16 == 0:
+                tiles = torch.cat([
+                    q_lin.nvfp4[2].float().reshape(1).expand(q_width // 16),
+                    kv_lin.nvfp4[2].float().reshape(1).expand(kv_width // 16),
+                ])
+                out = (torch.cat([q_lin.nvfp4[0].view(-1), kv_lin.nvfp4[0].view(-1)]),
+                       torch.cat([q_lin.nvfp4[1].view(-1), kv_lin.nvfp4[1].view(-1)]),
+                       tiles.contiguous(), q_width, kv_width, q_width + kv_width)
+        cache[layer] = out
+        return out
+
     def context_kv(self, hidden, positions, caches, pages):
         cat = self._kv_batch()
         flat = hidden.reshape(-1, hidden.shape[-1])
@@ -220,7 +251,7 @@ class ParallelDraftModel:
                 k, v = out[:, layer * width:(layer + 1) * width].chunk(2, dim=-1)
                 k = k.view(-1, self.kv_heads, self.head_dim)
                 v = v.view(-1, self.kv_heads, self.head_dim)
-                if os.environ.get('HIBANA_DRAFT_FUSE') == '1' and k.is_cuda and k.dtype == torch.bfloat16:
+                if current().draft_fuse and k.is_cuda and k.dtype == torch.bfloat16:
                     from hibana.kernels.draft_rope import rms_rotate_bf16
                     rms_rotate_bf16(k, self.weights[p + 'k_norm.weight'], positions, self.cos, self.sin,
                                     values=v, caches=(keys, values), pages=pages)
@@ -235,7 +266,7 @@ class ParallelDraftModel:
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
 
     def _prepare_conv(self, hidden, name):
-        coefficients = self._bf16_linear(hidden, self.weights[name + '.kernel_projection.weight']).view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
+        coefficients = self._linear(hidden, name + '.kernel_projection.weight').view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
         return convolve(hidden, coefficients[:, :, 0], self.weights[name + '.base_kernel'][0]), coefficients[:, :, 1]
 
     def _finish_conv(self, hidden, coefficients, name):
@@ -258,7 +289,7 @@ class ParallelDraftModel:
         stop = self.layers if stop is None else stop
         if start == 0:
             hidden = self.embed(tokens)
-        fuse = os.environ.get('HIBANA_DRAFT_FUSE') == '1' and self.hidden == 2048
+        fuse = current().draft_fuse and self.hidden == 2048
         x = None
         for layer in range(start, stop):
             p = f'layers.{layer}.'
@@ -267,8 +298,16 @@ class ParallelDraftModel:
             residual = hidden
             x, coefficients = self._prepare_conv(x, p + 'attention_conv')
             flat = x.view(-1, self.hidden)
-            q = self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim)
-            k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
+            qkv = self._qkv_fused(layer)
+            if qkv is not None and 1 <= flat.shape[0] <= 16 and flat.is_cuda and flat.dtype == torch.bfloat16:
+                from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc_tiles
+                w_pack, sf_pack, tiles, q_width, kv_width, total_width = qkv
+                projected_qkv = nvfp4_w4a16_tc_tiles(flat, w_pack, sf_pack, tiles, total_width)
+                q = projected_qkv[:, :q_width].view(-1, self.heads, self.head_dim)
+                k, v = projected_qkv[:, q_width:].chunk(2, dim=-1)
+            else:
+                q = self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim)
+                k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
             k = k.view(-1, self.kv_heads, self.head_dim)
             v = v.view(-1, self.kv_heads, self.head_dim)
             if fuse and q.is_cuda and q.dtype == torch.bfloat16:
@@ -292,8 +331,14 @@ class ParallelDraftModel:
                 x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'])
             residual = hidden
             x, coefficients = self._prepare_conv(x, p + 'mlp_conv')
-            gate, up = self._linear(x, p + 'mlp.gate_up').chunk(2, dim=-1)
-            x = self._linear(F.silu(gate) * up, p + 'mlp.down_proj.weight')
+            gate_up = self._linear(x, p + 'mlp.gate_up')
+            if fuse and gate_up.is_cuda and gate_up.dtype == torch.bfloat16:
+                from hibana.kernels.flashnext_fast import silu_mul_split_bf16
+                activated = silu_mul_split_bf16(gate_up)
+            else:
+                gate, up = gate_up.chunk(2, dim=-1)
+                activated = F.silu(gate) * up
+            x = self._linear(activated, p + 'mlp.down_proj.weight')
             continuing = layer + 1 < stop
             completing = stop == self.layers and layer == self.layers - 1
             if fuse and (continuing or completing) and x.is_cuda and x.dtype == torch.bfloat16:
