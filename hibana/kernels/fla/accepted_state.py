@@ -70,11 +70,11 @@ class AcceptedState:
         device = pool.ssm_all.device
         self.batch, self.steps = batch, steps
         self.cuda = cuda  # the model's GDN layers verify with kernels/gdn_verify.py: commit with its replay
-        # HIBANA_GDN_FUSED_COMMIT=1 (CUDA verify, FP32 pool): `run` only records the accepted counts and advances the
+        # HIBANA_GDN_FUSED_COMMIT=1 (CUDA verify, FP32 or FP16 pool): `run` only records the accepted counts and advances the
         # epoch; the next verify replays them over the state it loads anyway (one state read per round instead of two)
         # and writes the committed state back. Two ring halves alternate so that verify can read the last round's
         # prefix while writing its own. Any other reader first calls `flush` (SpecDecoder.join_commit).
-        self.fused = (cuda and os.environ.get("HIBANA_GDN_FUSED_COMMIT") == "1" and pool.ssm_all.dtype == torch.float32
+        self.fused = (cuda and os.environ.get("HIBANA_GDN_FUSED_COMMIT") == "1" and pool.ssm_all.dtype in (torch.float32, torch.float16)
                       and device.type == "cuda")
         halves = (2,) if self.fused else ()
         self.raw_k_all = torch.empty((*halves, layers, batch, key_heads, steps, k), dtype=torch.bfloat16, device=device)

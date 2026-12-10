@@ -738,10 +738,10 @@ torch::Tensor gdn_verify(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
     p.ring_indices = ring_indices->data_ptr<int32_t>();
   }
   if (fc_epoch) {
-    TORCH_CHECK(ring_k && h0.dtype() == torch::kFloat && ring_halves.size() == 4 && fc_applied->dtype() == torch::kInt &&
+    TORCH_CHECK(ring_k && ring_halves.size() == 4 && fc_applied->dtype() == torch::kInt &&
                 fc_epoch->dtype() == torch::kInt && fc_counts->dtype() == torch::kInt && fc_applied->is_contiguous() &&
                 fc_applied->size(-1) == HV * VSPLIT && fc_applied->size(0) >= n_seqs && fc_counts->numel() >= n_seqs,
-                "gdn_verify: the fused commit takes FP32 states, a ring, [B, HV * 2] int32 flags");
+                "gdn_verify: the fused commit takes a ring and [B, HV * 2] int32 flags");
     p.fc_applied = fc_applied->data_ptr<int32_t>();
     p.fc_epoch = fc_epoch->data_ptr<int32_t>();
     p.fc_counts = fc_counts->data_ptr<int32_t>();

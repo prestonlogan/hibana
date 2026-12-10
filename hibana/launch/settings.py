@@ -79,7 +79,7 @@ TARGET_SETTINGS = {
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on both, Mamba-2's FP16 with stochastic rounding.
-SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4")}
+SSM_STATES = {"gdn": ("fp32", "fp16", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4")}
 
 # The serving profiles: the default of every speed/fidelity knob a setting does not fix.
 #   exact     the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)
