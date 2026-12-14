@@ -6,6 +6,7 @@ this driver owns target verify buffers, graph replay and acceptance metrics.
 
 from __future__ import annotations
 
+import math
 import os
 
 import time
@@ -168,6 +169,81 @@ class Verification:
     leaf_pages: torch.Tensor | None = None  # HIBANA_LEAF_ALTS: the reserved pages after the chain's (engine/leaf_graphs.py)
 
 
+class _PrefixConfPolicy:
+    """Choose verify depth and sibling leaves from prefix-only draft confidence."""
+
+    def __init__(self, k: int):
+        self.k = k
+        self.base_ms = float(os.environ.get("HIBANA_CONF_BASE_MS", "16.0"))
+        self.row_ms = float(os.environ.get("HIBANA_CONF_ROW_MS", "2.0"))
+        self.leaf_scale = float(os.environ.get("HIBANA_CONF_LEAF_SCALE", "0.85"))
+        self.shift = [0.0] * k
+        self.chosen_depths: dict[int, int] = {}
+        self.chosen_leaf_on = 0
+        self.chosen_leaf_off = 0
+
+    @staticmethod
+    def _sigmoid(x: float) -> float:
+        if x >= 0:
+            z = math.exp(-x)
+            return 1.0 / (1.0 + z)
+        z = math.exp(x)
+        return z / (1.0 + z)
+
+    def choose(self, c1, c2, verify_depths, leaf_graphs):
+        """The depth and leaf choice maximizing prefix-conditioned expected tokens per millisecond."""
+        q_hat = []
+        for j in range(self.k):
+            p = min(max(float(c1[j]), 1e-4), 1.0 - 1e-4)
+            q_hat.append(self._sigmoid(math.log(p / (1.0 - p)) + self.shift[j]))
+        best = None
+        for depth in sorted(d for d in verify_depths if 1 <= d <= self.k):
+            survival = 1.0
+            expected = 1.0
+            for j in range(depth):
+                survival *= q_hat[j]
+                expected += survival
+            plain = expected / (self.base_ms + self.row_ms * (depth + 1))
+            if best is None or plain > best[0] + 1e-12:
+                best = (plain, depth, False)
+            leaf_g = leaf_graphs.get(depth) if leaf_graphs else None
+            if leaf_g is not None:
+                bonus = 0.0
+                if leaf_g.leaves1 >= 1:
+                    bonus += self.leaf_scale * (1.0 - q_hat[0]) * float(c2[0])
+                if leaf_g.leaves2 >= 1 and depth >= 2:
+                    bonus += self.leaf_scale * q_hat[0] * (1.0 - q_hat[1]) * float(c2[1])
+                score = (expected + bonus) / (self.base_ms + self.row_ms * (depth + 1 + leaf_g.leaves))
+                if score > best[0] + 1e-12:
+                    best = (score, depth, True)
+        if best is None:
+            raise ValueError("no captured verification depth for confidence policy")
+        _, depth, use_leaf = best
+        self.chosen_depths[depth] = self.chosen_depths.get(depth, 0) + 1
+        if use_leaf:
+            self.chosen_leaf_on += 1
+        else:
+            self.chosen_leaf_off += 1
+        return depth, use_leaf, q_hat
+
+    def observe(self, q_hat, depth: int, accepted: int) -> None:
+        """Calibrate tested positions from a completed round and decay untested positions."""
+        tested = min(accepted + 1, len(q_hat))
+        for j in range(tested):
+            target = 1.0 if accepted > j else 0.0
+            self.shift[j] = min(3.0, max(-3.0, self.shift[j] + 0.02 * (target - q_hat[j])))
+        for j in range(tested, len(self.shift)):
+            self.shift[j] *= 0.995
+
+    def stats(self) -> dict:
+        return {
+            "chosen_depths": dict(sorted(self.chosen_depths.items())),
+            "chosen_leaf_on": self.chosen_leaf_on,
+            "chosen_leaf_off": self.chosen_leaf_off,
+            "shift": [round(x, 6) for x in self.shift],
+        }
+
+
 class SpecDecoder:
     aux_windows: dict = {}  # class attribute: test decoders skip __init__
     # Called where a round's host waits for the GPU (a drafted column, the acceptance result): the engine loop hands
@@ -254,6 +330,8 @@ class SpecDecoder:
             proposer.score_drafts = True
             self.short_drafts = False  # else the proposer's capability (`drafts_short`)
             self.verify_depths = self.depth_policy.verify_depths
+        self._conf_policy = _PrefixConfPolicy(self.k) if os.environ.get("HIBANA_CONF_DEPTH", "0") == "1" else None
+        self._last_conf_q = None
         self._ngram_extra_depth = (self._ngram_len if (self._ngram_len > 0 and self._ngram_len not in self.verify_depths) else 0)
         self.width_graphs = {}
         self._ngram_pinned = os.environ.get("HIBANA_NGRAM_PINNED") == "1"
@@ -390,6 +468,8 @@ class SpecDecoder:
                 "leaf1_hits": sum(int(g.accept.leaf1_hits_t.item()) for g in self.leaf_graphs.values()),
                 "leaf2_hits": sum(int(g.accept.leaf2_hits_t.item()) for g in self.leaf_graphs.values()),
             })
+        if getattr(self, "_conf_policy", None) is not None:
+            out.update(self._conf_policy.stats())
         policy = getattr(self, "depth_policy", None)
         if isinstance(policy, RowBudget):
             out["budget"] = policy.stats()
@@ -561,6 +641,10 @@ class SpecDecoder:
         toks_t, poss_t, slots_t = rows[0], rows[1], rows[2].to(torch.int32)
         inputs = StepInputs(toks_t, poss_t, slots_t)
         short = self.drafts_short
+        sampled = any(not r.params.greedy for r in reqs)
+        draft_k = k
+        conf_active = False
+        leaf_allowed = True
         copied = None
         if getattr(self, "_ngram_n", 0) > 0 and b_sz == 1 and not packed:
             copied = self._ngram_copy(reqs[0])
@@ -584,20 +668,41 @@ class SpecDecoder:
             self.ngram_hits += 1
             self.ngram_proposed += k
             self._last_was_ngram = True
+            self._last_conf_q = None
         else:
             self._last_was_ngram = False
-            proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": k} if short else {}))
+            conf_active = (getattr(self, "_conf_policy", None) is not None and b_sz == 1 and sampled and not packed
+                           and reqs[0].grammar is None)
+            if conf_active:
+                draft_k = self.k
+            proposed = self.proposer.propose(reqs, new_pages, inputs, graphs=ex.use_graphs, **({"depth": draft_k} if short else {}))
             proposal = proposed if isinstance(proposed, Proposal) else Proposal(proposed)
         if proposal.columns is not None:
             proposal.columns.on_wait = self.waiting
         y = proposal.tokens
         s_len = k + 1
-        sampled = any(not r.params.greedy for r in reqs)
-        width = k if (short or self._last_was_ngram) else self.k
+        width = k if self._last_was_ngram else (draft_k if short else self.k)
         if (y.shape != (b_sz, width) or y.dtype != torch.int64 or y.device.type != self.device.type
                 or (self.device.index is not None and y.device.index != self.device.index)):
             raise ValueError("proposer must return int64 [batch, k] on the target device")
+        conf_qhat = None
+        if conf_active:
+            if proposal.confidence is None:
+                raise ValueError("confidence depth requires prefix confidence from the proposer")
+            confidence = proposal.confidence[0].detach().float().cpu().tolist()
+            c1 = [row[0] for row in confidence]
+            c2 = [row[1] for row in confidence]
+            k, use_leaf, q_hat = self._conf_policy.choose(c1, c2, self.verify_depths, getattr(self, "leaf_graphs", {}))
+            if k not in getattr(self, "verify_depths", (self.k,)):
+                raise ValueError("uncaptured confidence verification depth")
+            leaf_allowed = use_leaf
+            s_len = k + 1
+            conf_qhat = q_hat[:k]
+        else:
+            self._last_conf_q = None
         if getattr(self, "ragged_graphs", None) is not None and ex.use_graphs:
+            if conf_qhat is not None:
+                self._last_conf_q = (conf_qhat, k, False)
             return self._prepare_ragged(reqs, proposal, y, k, toks_t, poss_t, slots_t, new_pages, sampled, t0, timing)
         proposal = proposal.head(k)
         y = proposal.tokens
@@ -612,8 +717,10 @@ class SpecDecoder:
         if b_sz == 1 and ex.use_graphs and d.type == "cuda" and new_pages_flat.dtype == torch.int32 and new_pages_flat.is_contiguous():
             r0 = reqs[0]
             kv_all = [ex.state.step_pages(r0)[:r0.committed_len + s_len]]
-            leaf = getattr(self, "leaf_graphs", {}).get(k)
+            leaf = getattr(self, "leaf_graphs", {}).get(k) if leaf_allowed else None
             leaf_pages = new_pages[0, s_len:s_len + leaf.leaves] if leaf is not None and sampled else None
+            if conf_qhat is not None:
+                self._last_conf_q = (conf_qhat, k, leaf_pages is not None)
             return Verification(list(reqs), proposal, sampled, None, None, new_pages_flat,
                                 slots_t, kv_all, t0, t1, drafted_host, rope_positions=None, leaf_pages=leaf_pages)
         tokens_v = torch.cat([toks_t.unsqueeze(1), y], dim=1).reshape(-1)
@@ -623,6 +730,8 @@ class SpecDecoder:
         for i, r in enumerate(reqs):
             kv_all.append(ex.state.step_pages(r)[:r.committed_len + s_len])
             kv_indptr.append(kv_indptr[-1] + kv_all[-1].shape[0])
+        if conf_qhat is not None:
+            self._last_conf_q = (conf_qhat, k, False)
         return Verification(list(reqs), proposal, sampled, tokens_v, positions, new_pages_flat,
                             slots_t, kv_all, t0, t1, drafted_host,
                             rope_positions=self._rope(positions, reqs, [s_len] * len(reqs)))
@@ -724,6 +833,18 @@ class SpecDecoder:
                      proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
                      limits=None if batch.sampled else limits)
 
+    def _observe_conf(self, depth: int, accepted: int) -> None:
+        data = getattr(self, "_last_conf_q", None)
+        if data is None:
+            return
+        q_hat, chosen, leaf_on = data
+        if chosen != depth:
+            raise ValueError("confidence calibration depth mismatch")
+        self._last_conf_q = None
+        if leaf_on:
+            return
+        self._conf_policy.observe(q_hat, depth, accepted)
+
     def verify(self, batch: Verification) -> None:
         # the verify reads the recurrent state and rewrites the rings the commit reads (a fused commit's verify replays
         # the deferred prefix itself when its rows are the accept's rows)
@@ -760,7 +881,9 @@ class SpecDecoder:
                                                               else accept.eligible(batch.requests)):
                 if self.timing:
                     torch.cuda.synchronize()
+                accepted_before = self.accepted
                 if accept.round(batch, batch.proposal.tokens, batch.started, batch.prepared):
+                    self._observe_conf(k, self.accepted - accepted_before)
                     return  # else a sampled law wider than its candidates: the host path below
             norm = norm_rows.view(b_sz, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
             layers = {lid: value.view(b_sz, s_len, -1).clone() for lid, value in layers.items()} if layers else None
@@ -790,8 +913,10 @@ class SpecDecoder:
         norm_rows, logits, _, layers, _ = lg.run_leaves(batch)
         if self.timing:
             torch.cuda.synchronize()
+        accepted_before = self.accepted
         if lg.accept.round(batch, p.tokens, batch.started, batch.prepared):
             self.leaf_rounds = getattr(self, "leaf_rounds", 0) + 1
+            self._observe_conf(p.tokens.shape[1], self.accepted - accepted_before)
             return
         s_len = p.tokens.shape[1] + 1
         norm = norm_rows.view(1, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
@@ -1034,6 +1159,8 @@ class SpecDecoder:
             for tok in emitted:
                 r.push(int(tok))
             depth = k if limits is None else limits[i]
+            if i == 0:
+                self._observe_conf(depth, a)
             self.proposed += depth
             self.accepted += a
             if getattr(self, "_last_was_ngram", False):

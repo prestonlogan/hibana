@@ -26,6 +26,18 @@ from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerRequir
 from hibana.engine.rejection import Proposal, sample_lattice
 
 
+def _prefix_top2(scores: torch.Tensor) -> torch.Tensor:
+    """Top two probabilities of every position's prefix-only first lattice row."""
+    probs = scores[:, :, 0, :].float().softmax(-1)
+    return probs.topk(2, dim=-1).values
+
+
+def _prefix_confidence(scores: torch.Tensor, requests) -> torch.Tensor | None:
+    if os.environ.get("HIBANA_CONF_DEPTH", "0") != "1" or len(requests) != 1 or requests[0].params.greedy:
+        return None
+    return _prefix_top2(scores)
+
+
 class FeatureCache:
     """Independent LRU reference for standalone adapters and benchmark controls."""
     def __init__(self, capacity):
@@ -508,7 +520,8 @@ class ParallelProposer:
                 acceptance = self.acceptance(candidates, scores, tokens_x) if self.score_drafts else None
                 if req.params.greedy:
                     return Proposal(tokens_x, acceptance=acceptance)
-                return Proposal(tokens_x, acceptance=acceptance, probabilities=laws, support=candidates)
+                return Proposal(tokens_x, acceptance=acceptance, probabilities=laws, support=candidates,
+                                confidence=_prefix_confidence(scores, requests))
         tokens = torch.full((batch, s), self.model.mask_token, device=device, dtype=torch.int64)
         tokens[:, 0] = inputs.tokens
         positions = self._unrotated((inputs.positions[:, None] + torch.arange(s, device=device)).reshape(-1))
@@ -543,7 +556,8 @@ class ParallelProposer:
                     hidden, candidates, scores, tokens_s, laws = self.graphs.run(
                         tokens, positions, torch.cat(write), histories, lat_params=lp, lat_rng=lr, **extra)
                     return Proposal(tokens_s, acceptance=self.acceptance(candidates, scores, tokens_s) if self.score_drafts else None,
-                                    probabilities=laws, support=candidates)
+                                    probabilities=laws, support=candidates,
+                                    confidence=_prefix_confidence(scores, requests))
                 lp = [[1.0, 0.0, 1.0, 1.0, 1.0, 0.0] for _ in requests]
                 lr = [[0, 0] for _ in requests]
                 hidden, candidates, scores, tokens_g, _ = self.graphs.run(
@@ -570,7 +584,7 @@ class ParallelProposer:
             tokens_s, laws = sampled_lattice(candidates, scores, params, rng)
         else:
             tokens_s, laws = sample_lattice(candidates, scores, [r.params for r in requests], [r.generator for r in requests])
-        return Proposal(tokens_s, laws, candidates)  # sampled rounds verify one depth for all: no scores
+        return Proposal(tokens_s, laws, candidates, confidence=_prefix_confidence(scores, requests))  # sampled rounds verify one depth for all: no scores
 
     # ---- far pages: the target picks them, the page store holds them (proposers/draft_pages.py) ----
     def _seal(self, req, state):

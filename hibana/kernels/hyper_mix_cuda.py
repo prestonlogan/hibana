@@ -43,7 +43,7 @@ def hyper_mix_fp8_cuda(normed: torch.Tensor, w_down: torch.Tensor, s_down: torch
     """normed: BF16 [M<=16, 4 * hidden]; w_down [320, 4 * hidden] and w_up [4 * hidden, 320] FP8 with their per-tensor
     scales, per tensor or per output row, producing BF16 [M, hidden]."""
     sd, su = s_down.reshape(-1).contiguous(), s_up.reshape(-1).contiguous()
-    if normed.shape[0] <= 4:
+    if normed.shape[0] <= 4 and os.environ.get("HIBANA_HYPER_TC_ALL", "0") != "1":
         return _module("hyper_mix_cuda.cu").hyper_mix_fp8(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
     return _module("hyper_mix_tc.cu").hyper_mix_tc(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
 
