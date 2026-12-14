@@ -112,7 +112,7 @@ class EngineConfig:
     trunk_tc_rows: int = 0                    # HIBANA_TRUNK_TC_ROWS: Flash-Next FP8 TrunkLinear calls of 5..N rows (<= 16) run via inkling.qkv BF16-act TC (0: off)
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     hyper_mix_cuda: int = 0                   # HIBANA_HYPER_MIX_CUDA: Flash-Next calls of at most this many rows (<= 16) mix in kernels/hyper_mix_cuda.py, BF16 activations (0: off)
-    flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4 | cuda (SM120/121 Qwen4 NVFP4 MoE for <=16 rows)
+    flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 | nvfp4 | cuda | fp8_block
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
     vision_max_pixels: int = 16_777_216       # HIBANA_VISION_MAX_PIXELS: the Qwen targets' resize cap per image (16,384 tokens)

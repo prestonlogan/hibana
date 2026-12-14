@@ -64,7 +64,8 @@ __global__ void __launch_bounds__(128) hyper_down_silu_kernel(
     const uint8_t* __restrict__ w,
     const float* __restrict__ w_scale,
     const int N_down,
-    const int K) {
+    const int K,
+    const int rowwise_scale) {
   const int r = blockIdx.x;
   if (r >= N_down) return;
 
@@ -106,7 +107,7 @@ __global__ void __launch_bounds__(128) hyper_down_silu_kernel(
 
   if (threadIdx.x < M) {
     const int m = threadIdx.x;
-    const float s = (smem[0][m] + smem[1][m] + smem[2][m] + smem[3][m]) * (*w_scale);
+    const float s = (smem[0][m] + smem[1][m] + smem[2][m] + smem[3][m]) * w_scale[rowwise_scale ? r : 0];
     d_out[m * N_down + r] = s / (1.0f + __expf(-s));
   }
 }
@@ -118,7 +119,8 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_kernel(
     const uint8_t* __restrict__ w_up,
     const float* __restrict__ w_scale,
     const __nv_bfloat16* __restrict__ normed,
-    const int H) {
+    const int H,
+    const int rowwise_scale) {
   __shared__ __align__(16) float sd[M * K_RANK];
 
   const int tid = threadIdx.x;
@@ -135,7 +137,6 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_kernel(
   const int c = blockIdx.x * 32 + group_in_block;
   if (c >= H) return;
 
-  const float sc = *w_scale;
   float sum_m[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) sum_m[m] = 0.0f;
@@ -168,6 +169,7 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_kernel(
       const int col_idx = s * H + c;
 #pragma unroll
       for (int m = 0; m < M; ++m) {
+        const float sc = w_scale[rowwise_scale ? col_idx : 0];
         const float g = 1.0f / (1.0f + __expf(-(acc[m] * sc)));
         const float nv = __bfloat162float(normed[static_cast<size_t>(m) * (4 * H) + col_idx]);
         sum_m[m] = fmaf(g, nv, sum_m[m]);
@@ -203,7 +205,8 @@ torch::Tensor dispatch_mix(
       static_cast<const uint8_t*>(w_down.data_ptr()),
       s_down.data_ptr<float>(),
       N_down,
-      K);
+      K,
+      static_cast<int>(s_down.numel() > 1));
 
   const int blocks_up = (H + 31) / 32;
   if (N_down == 256) {
@@ -213,7 +216,8 @@ torch::Tensor dispatch_mix(
         static_cast<const uint8_t*>(w_up.data_ptr()),
         s_up.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
-        H);
+        H,
+        static_cast<int>(s_up.numel() > 1));
   } else {
     hyper_up_gate_mean_kernel<M, 320><<<blocks_up, 128, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
@@ -221,7 +225,8 @@ torch::Tensor dispatch_mix(
         static_cast<const uint8_t*>(w_up.data_ptr()),
         s_up.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
-        H);
+        H,
+        static_cast<int>(s_up.numel() > 1));
   }
   return out;
 }

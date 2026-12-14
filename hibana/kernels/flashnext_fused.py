@@ -62,6 +62,36 @@ def quant_fp8_parts(x: torch.Tensor, parts: torch.Tensor):
     return out, scale
 
 
+@triton.jit
+def _quant_fp8_rowwise_kernel(X, Q, S, stride_x, stride_q, K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    peak = tl.zeros([BLOCK], dtype=tl.float32)
+    for k0 in tl.range(0, K, BLOCK):
+        cols = k0 + tl.arange(0, BLOCK)
+        x = tl.load(X + row * stride_x + cols, mask=cols < K, other=0.0).to(tl.float32)
+        peak = tl.maximum(peak, tl.abs(x))
+    scale = tl.maximum(tl.max(peak, 0) * (1.0 / 448.0), 1.0e-12)
+    tl.store(S + row, scale)
+    inv = 1.0 / scale
+    for k0 in tl.range(0, K, BLOCK):
+        cols = k0 + tl.arange(0, BLOCK)
+        mask = cols < K
+        x = tl.load(X + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        q = tl.minimum(tl.maximum(x * inv, -448.0), 448.0)
+        tl.store(Q + row * stride_q + cols, q.to(tl.float8e4nv), mask=mask)
+
+
+def quant_fp8_rowwise(x: torch.Tensor):
+    """Per-token dynamic FP8 of contiguous rows x [M, K]: scales [M, 1], one program a row."""
+    assert x.dim() == 2 and x.stride(1) == 1
+    m, k = x.shape
+    out = torch.empty(x.shape, device=x.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((m, 1), device=x.device, dtype=torch.float32)
+    block = min(1024, triton.next_power_of_2(k))
+    _quant_fp8_rowwise_kernel[(m,)](x, out, scale, x.stride(0), out.stride(0), k, BLOCK=block, num_warps=4)
+    return out, scale
+
+
 # ---- mixer gate and mean: mixed[t, c] = mean_s sigmoid(u[t, s*H + c]) * normed[t, s*H + c] ----
 @triton.jit
 def _gate_mean_kernel(U, N, Y, stride_u, stride_n, stride_y, H: tl.constexpr, HC: tl.constexpr, BLOCK: tl.constexpr):
@@ -838,27 +868,44 @@ def _act_load(X, base, cols, cmask, HALF: tl.constexpr, ACT: tl.constexpr):
 @triton.jit
 def _fp8_gemv_quant_kernel(X, W, WScale, Y, ScaleOut, Parts, M, NPARTS, stride_x, stride_w, stride_y, N: tl.constexpr, K: tl.constexpr,
                            ACT: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, PBLOCK: tl.constexpr,
-                           STORE_SCALE: tl.constexpr, HAS_PARTS: tl.constexpr):
+                           STORE_SCALE: tl.constexpr, HAS_PARTS: tl.constexpr, ROWWISE: tl.constexpr):
     # quant_fp8_small's per-tensor scale over all M rows (a max: order-free; from the producer's block maxima when
     # it wrote them), then `_fp8_gemv_kernel` on the quantized values, recomputed per program from the (small,
-    # cached) activation.
-    if HAS_PARTS:
-        j = tl.arange(0, PBLOCK)
-        peak = tl.load(Parts + j, mask=j < NPARTS, other=0.0)
-    else:
-        peak = tl.zeros([PBLOCK], dtype=tl.float32)
-        for m in range(M):
-            for p0 in tl.static_range(0, K, PBLOCK):
-                pc = p0 + tl.arange(0, PBLOCK)
-                peak = tl.maximum(peak, tl.abs(_act_load(X, m * stride_x, pc, pc < K, K, ACT)))
-    scale = tl.maximum(tl.max(peak, 0) * (1.0 / 448.0), 1.0e-12)
-    alpha = scale * tl.load(WScale).to(tl.float32)
+    # cached) activation. Rowwise matrices instead scale each activation row independently and each output row by
+    # its own weight scale.
     r = tl.program_id(0)
-    if STORE_SCALE:
-        if r == 0 and tl.program_id(1) == 0:
-            tl.store(ScaleOut, scale)
     rows = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     rmask = rows < N
+    if ROWWISE:
+        peak = tl.zeros([PBLOCK], dtype=tl.float32)
+        if HAS_PARTS:
+            groups = NPARTS // M
+            j = tl.arange(0, PBLOCK)
+            peak = tl.load(Parts + r * groups + j, mask=j < groups, other=0.0)
+        else:
+            for p0 in tl.static_range(0, K, PBLOCK):
+                pc = p0 + tl.arange(0, PBLOCK)
+                peak = tl.maximum(peak, tl.abs(_act_load(X, r * stride_x, pc, pc < K, K, ACT)))
+        scale = tl.maximum(tl.max(peak, 0) * (1.0 / 448.0), 1.0e-12)
+        alpha = scale * tl.load(WScale + rows, mask=rmask, other=0.0).to(tl.float32)
+    else:
+        if HAS_PARTS:
+            j = tl.arange(0, PBLOCK)
+            peak = tl.load(Parts + j, mask=j < NPARTS, other=0.0)
+        else:
+            peak = tl.zeros([PBLOCK], dtype=tl.float32)
+            for m in range(M):
+                for p0 in tl.static_range(0, K, PBLOCK):
+                    pc = p0 + tl.arange(0, PBLOCK)
+                    peak = tl.maximum(peak, tl.abs(_act_load(X, m * stride_x, pc, pc < K, K, ACT)))
+        scale = tl.maximum(tl.max(peak, 0) * (1.0 / 448.0), 1.0e-12)
+        alpha = scale * tl.load(WScale).to(tl.float32)
+    if STORE_SCALE:
+        if ROWWISE:
+            if tl.program_id(1) == 0:
+                tl.store(ScaleOut + r, scale)
+        elif r == 0 and tl.program_id(1) == 0:
+            tl.store(ScaleOut, scale)
     acc = tl.zeros([BLOCK_N], dtype=tl.float32)
     for k0 in tl.static_range(0, K, BLOCK_K):
         cols = k0 + tl.arange(0, BLOCK_K)
@@ -883,10 +930,12 @@ def fp8_gemv_quant_any(x: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor, 
     block_n, block_k = 32, 512
     nparts = amax_parts.numel() if amax_parts is not None else 0
     pblock = triton.next_power_of_2(nparts) if amax_parts is not None else min(4096, triton.next_power_of_2(k))
-    _fp8_gemv_quant_kernel[(m, triton.cdiv(n, block_n))](x, w, w_scale, y, scale_out if scale_out is not None else y,
+    rowwise = w_scale.ndim == 2 and w_scale.shape[0] > 1
+    ws = w_scale.reshape(-1)
+    _fp8_gemv_quant_kernel[(m, triton.cdiv(n, block_n))](x, w, ws, y, scale_out if scale_out is not None else y,
                                                          amax_parts if amax_parts is not None else y, m, nparts, x.stride(0), w.stride(0),
                                                          y.stride(0), n, k, ACT=act, BLOCK_N=block_n, BLOCK_K=block_k, PBLOCK=pblock,
-                                                         STORE_SCALE=scale_out is not None, HAS_PARTS=amax_parts is not None, num_warps=4)
+                                                         STORE_SCALE=scale_out is not None, HAS_PARTS=amax_parts is not None, ROWWISE=rowwise, num_warps=4)
     return y
 
 

@@ -38,6 +38,33 @@ def nvfp4_expert_names(prefix: str, experts: int) -> list[str]:
             for kind in kinds]
 
 
+def fp8_block_expert_names(prefix: str, experts: int) -> list[str]:
+    """Every tensor `load_fp8_block_experts` reads for the layer at `prefix`."""
+    kinds = ("weight", "weight_scale_inv")
+    return [f"{prefix}.experts.{e}.{proj}.{kind}" for e in range(experts) for proj in ("gate_proj", "up_proj", "down_proj")
+            for kind in kinds]
+
+
+def load_fp8_block_experts(w, prefix: str, experts: int, device, rows=None, cols=None) -> dict[str, torch.Tensor]:
+    """A layer's block-FP8 experts, with w13 and w2 stored in the CUDA kernel's packed tile layout."""
+    rows = rows or (lambda t, unit=1: t)
+    cols = cols or (lambda t, dim=-1: t)
+    t = w.get_whole(fp8_block_expert_names(prefix, experts), device)
+
+    def each(proj: str, kind: str, cut=lambda x: x) -> torch.Tensor:
+        return torch.stack([cut(t[f"{prefix}.experts.{e}.{proj}.{kind}"]) for e in range(experts)])
+
+    w13 = torch.cat([each("up_proj", "weight", rows), each("gate_proj", "weight", rows)], dim=1)
+    s13 = torch.cat([each("up_proj", "weight_scale_inv", lambda x: rows(x, unit=128)),
+                     each("gate_proj", "weight_scale_inv", lambda x: rows(x, unit=128))], dim=1).float()
+    w2 = each("down_proj", "weight", cols)
+    s2 = each("down_proj", "weight_scale_inv", cols).float()
+    from hibana.kernels.qwen4_fp8_moe import pack_fp8_weight
+    w13 = pack_fp8_weight(w13.contiguous())
+    w2 = pack_fp8_weight(w2.contiguous())
+    return {k: v.contiguous() for k, v in {"w13": w13, "s13": s13, "w2": w2, "s2": s2}.items()}
+
+
 def load_nvfp4_experts(w, prefix: str, experts: int, device, rows=None, cols=None) -> dict[str, torch.Tensor]:
     """A layer's NVFP4 experts as stored: w13 [E, 2I, H/2] = [up rows; gate rows] and w2 [E, H, I/2] uint8 (low nibble
     first), their float8_e4m3fn block scales s13 / s2 (unswizzled), the per-expert global scales scale2_13 / scale2_2
@@ -110,6 +137,13 @@ class MoeLayer:
         if w3 is not None:
             if w3.base + w3.experts > self.experts:
                 raise ValueError(f"3-bit experts {w3.base}..{w3.base + w3.experts - 1}: the model has {self.experts}")
+            return
+        if cfg.flashnext_experts == "fp8_block":
+            fp8 = load_fp8_block_experts(w, prefix, self.experts, device, ColumnParallel((self.inter,)).rows, ROW_PARALLEL.cols)
+            self.w13, self.s13, self.w2, self.s2 = fp8["w13"], fp8["s13"], fp8["w2"], fp8["s2"]
+            self.use_fp8_block_moe = (self.experts == 256 and self.hidden == 2048 and self.inter == 512 and self.topk <= 8)
+            if not self.use_fp8_block_moe:
+                raise ValueError("fp8_block experts require the single-Spark Qwen4 geometry")
             return
         nv = load_nvfp4_experts(w, prefix, self.experts, device, ColumnParallel((self.inter,)).rows, ROW_PARALLEL.cols)
         self.w13, self.w2 = nv["w13"], nv["w2"]  # [E, 2I, K/2], [E, K, I/2] uint8
@@ -196,6 +230,11 @@ class MoeLayer:
         if self.w3 is not None:
             from hibana.kernels.w3_moe import w3_moe
             return w3_moe(self.w3, x, ids, weights)
+        if getattr(self, "use_fp8_block_moe", False) and x.dtype == torch.bfloat16:
+            from hibana.kernels.qwen4_fp8_moe import qwen4_fp8_moe, qwen4_fp8_moe_prefill
+            if x.shape[0] <= 64:
+                return qwen4_fp8_moe(x, ids, weights, self.w13, self.s13, self.w2, self.s2)
+            return qwen4_fp8_moe_prefill(x, ids, weights, self.w13, self.s13, self.w2, self.s2)
         if getattr(self, "use_cuda_moe", False) and x.shape[0] <= 16 and x.dtype == torch.bfloat16:
             from hibana.kernels.qwen4_moe import qwen4_routed_moe
             return qwen4_routed_moe(x, ids, weights, self.w13, self.s13, self.w2, self.s2,
@@ -252,6 +291,21 @@ class MoeLayer:
             shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
+        if getattr(self, "use_fp8_block_moe", False) and x.is_cuda and x.shape[0] <= 64:
+            aux_stream = self._shared_stream
+            if aux_stream is not None:
+                main_stream = torch.cuda.current_stream(x.device)
+                x.record_stream(aux_stream)
+                self._ev_fork.record(main_stream)
+                aux_stream.wait_event(self._ev_fork)
+                with torch.cuda.stream(aux_stream):
+                    shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+                shared.record_stream(main_stream)
+                self._ev_join.record(aux_stream)
+                ids, weights = self.route(x, ctx)
+                routed = self.routed(x, ids, weights)
+                main_stream.wait_event(self._ev_join)
+                return moe_combine(routed, shared, x, self.shared_gate_vec)
         ids, weights = self.route(x, ctx)
         routed = self.routed(x, ids, weights)
         shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)  # SiLU-mul inside the down projection's quantization

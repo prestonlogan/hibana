@@ -5,8 +5,9 @@ queued requests while there is room (FCFS, bounded by max_running, max_queued
 and the pools), run prefill chunks for the requests still prefilling (shortest
 remaining prompt first, so a short prompt does not wait behind a long one), and
 run one decode step for every running request. Prefill chunks and decode
-steps are separate forwards; interleaving them bounds the decode stall to one
-chunk and keeps the CUDA-graph decode path. Retraction under memory pressure
+steps are separate forwards; mixed prefills are capped to one small chunk
+per step so decoding requests do not wait behind a long prompt. Retraction under
+memory pressure
 frees the newest running request back to the queue.
 """
 
@@ -163,7 +164,7 @@ class Scheduler:
             if self.on_progress:
                 self.on_progress()
             self._admit()
-            if self.prefilling:
+            if self.prefilling and not self.running:
                 self._prefill_step()
                 if self.on_progress:
                     self.on_progress()
@@ -238,6 +239,8 @@ class Scheduler:
         budget, chunk = self.cfg.prefill_budget, self.cfg.chunk_size
         if len(self.prefilling) == 1 and not self.running and self.cfg.solo_chunk_size > chunk:
             budget = chunk = self.cfg.solo_chunk_size
+        elif self.running:
+            budget = min(budget, 2048)
         chunks: list[tuple[Request, int]] = []
         waits = self._prefill_waits
         order = sorted(self.prefilling, key=lambda r: (waits.get(r.request_id, 0) < self.cfg.prefill_max_waits, r.prefill_len - r.prefill_pos))

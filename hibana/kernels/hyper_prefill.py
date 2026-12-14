@@ -126,14 +126,13 @@ def combine_norm(hyper: torch.Tensor, block: torch.Tensor | None, inj: torch.Ten
 
 @triton.jit
 def _up_gate_mean_kernel(A, Wq, WS, Hp, Rstd, Nw, Out, Amax, T, stride_a, stride_w, stride_h, stride_o, H: tl.constexpr, K: tl.constexpr,
-                         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+                         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, ROWWISE: tl.constexpr):
     pm = tl.program_id(0)
     pn = tl.program_id(1)
     rm = pm * BM + tl.arange(0, BM)
     rn = pn * BN + tl.arange(0, BN)
     mm = rm < T
     mn = rn < H
-    ws = tl.load(WS)
     mix = tl.zeros((BM, BN), dtype=tl.float32)
     for s in tl.static_range(4):
         # BK columns of K at a time (a pipelined loop): the products accumulate in the same order as one dot over K
@@ -143,7 +142,12 @@ def _up_gate_mean_kernel(A, Wq, WS, Hp, Rstd, Nw, Out, Amax, T, stride_a, stride
             a = tl.load(A + rm[:, None] * stride_a + kk[None, :], mask=mm[:, None] & (kk[None, :] < K), other=0.0)
             w = tl.load(Wq + (s * H + rn)[None, :] * stride_w + kk[:, None], mask=mn[None, :] & (kk[:, None] < K), other=0.0)
             acc = tl.dot(a, w.to(tl.bfloat16), acc)
-        u = (acc * ws).to(tl.bfloat16).to(tl.float32)
+        if ROWWISE:
+            ws = tl.load(WS + s * H + rn, mask=mn, other=0.0)
+            u = (acc * ws[None, :]).to(tl.bfloat16).to(tl.float32)
+        else:
+            ws = tl.load(WS)
+            u = (acc * ws).to(tl.bfloat16).to(tl.float32)
         x = tl.load(Hp + rm[:, None] * stride_h + (s * H + rn)[None, :], mask=mm[:, None] & mn[None, :], other=0.0).to(tl.float32)
         r = tl.load(Rstd + rm * 4 + s, mask=mm, other=0.0)
         nw = tl.load(Nw + s * H + rn, mask=mn, other=0.0).to(tl.float32)
@@ -169,15 +173,19 @@ def up_gate_mean(a: torch.Tensor, up_w: torch.Tensor, up_scale: torch.Tensor, hy
     grid = (triton.cdiv(t, bm), triton.cdiv(hidden, bn))
     out = torch.empty((t, hidden), dtype=torch.bfloat16, device=a.device)
     parts = torch.empty((grid[0] * grid[1],), dtype=torch.float32, device=a.device)
-    _up_gate_mean_kernel[grid](a, up_w, up_scale, hyper, rstd, norm, out, parts, t, a.stride(0), up_w.stride(0), hyper.stride(0), out.stride(0),
-                               hidden, k, BM=bm, BN=bn, BK=64, num_warps=4, num_stages=3)
+    rowwise = up_scale.ndim == 2 and up_scale.shape[0] > 1
+    _up_gate_mean_kernel[grid](a, up_w, up_scale.reshape(-1), hyper, rstd, norm, out, parts, t, a.stride(0), up_w.stride(0), hyper.stride(0), out.stride(0),
+                               hidden, k, BM=bm, BN=bn, BK=64, ROWWISE=rowwise, num_warps=4, num_stages=3)
     return out, parts
 
 
 def mix(nq: torch.Tensor, xs: torch.Tensor, rstd: torch.Tensor, hyper: torch.Tensor, down, up, norm: torch.Tensor, hidden: int) -> torch.Tensor:
     """The block input from `combine_norm`'s outputs: down (FP8, row scales), SiLU, then `up_gate_mean`.
     `down` / `up` are the site's FP8 `TrunkLinear`s (the 1/hc of silu(down(x)/hc) folded into `down`)."""
-    ws = down.scale.reshape(1, 1).expand(1, down.out_features).contiguous()
+    if down.scale.ndim == 2 and down.scale.shape[0] > 1:
+        ws = down.scale.T.contiguous()
+    else:
+        ws = down.scale.reshape(1, 1).expand(1, down.out_features).contiguous()
     d = torch._scaled_mm(nq, down.weight.T, scale_a=xs, scale_b=ws, out_dtype=torch.bfloat16)
     mixed, parts = up_gate_mean(torch.nn.functional.silu(d), up.weight, up.scale, hyper, rstd, norm, hidden)
     mixed._hibana_amax_parts = parts  # for `fp8_input`

@@ -152,7 +152,7 @@ class StateManager:
         request's lock is taken. A failure after the match unlocks."""
         if req.slot >= 0 or req.pages is not None or req.reservation is not None or req.released:
             raise ValueError("request already owns resources or has been released")
-        cache = self.cache
+        cache = self.cache if req.cacheable else None
         match, lock, slot, own = None, None, -1, None
         try:
             if cache is not None:

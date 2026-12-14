@@ -53,6 +53,8 @@ class Request(RequestState):
     spec_relaxed: int = 0  # emitted draft tokens accepted by the relaxed rule rather than as the argmax
     # opt-in trace sink (engine/traces.py): per-round records while recording, else None
     trace_rounds: list[dict] | None = None
+    # compact teacher-forced rows when prompt_logprobs is set: (position, token, logprob, rank, top token, top logprob)
+    prompt_logprob_rows: list[tuple[int, int, float, int, int, float]] = field(default_factory=list)
     # constrained output (engine/grammar.py): the request's position in its grammar, None when unconstrained
     grammar: object = None
 

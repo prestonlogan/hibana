@@ -484,7 +484,17 @@ def _qwen4() -> Target:
 
 
 QWEN4 = _qwen4()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4)}
+
+
+def _qwen4_fp8() -> Target:
+    from hibana.model.qwen4_fp8 import config as c
+    return replace(QWEN4, name="qwen4_fp8", model_id=c.MODEL_ID, model_revision=c.MODEL_REVISION,
+                   model_cache_key=c.MODEL_CACHE_KEY, weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES,
+                   draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()))
+
+
+QWEN4_FP8 = _qwen4_fp8()
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4, QWEN4_FP8)}
 DEFAULT_TARGET = QWEN38
 
 

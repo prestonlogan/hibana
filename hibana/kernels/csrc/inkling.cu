@@ -668,7 +668,7 @@ template <int M, int F>
 __global__ void __launch_bounds__(kGemvMaxSplit * kGemvPerBlock * 32) gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
                                                                                   const float* __restrict__ scales, uint16_t* __restrict__ out,
                                                                                   int n, int k, int first, int second, int64_t set_stride,
-                                                                                  const uint4* __restrict__ escapes) {
+                                                                                  const uint4* __restrict__ escapes, int rowwise_scales) {
   constexpr bool FP8 = F == kFp8, NF12 = F == kNf12;
   constexpr int kVec = FP8 ? 16 : 8;  // weights a 16-byte load holds (an NF12 group's 12 bytes hold 8)
   grid_launch();
@@ -756,7 +756,8 @@ __global__ void __launch_bounds__(kGemvMaxSplit * kGemvPerBlock * 32) gemv_kerne
     for (int p = 0; p < split; ++p) {
       v += partial[warp + p][lane];
     }
-    out[static_cast<int64_t>(lane) * n + row] = float_to_bf16(FP8 || NF12 ? v * scales[segment] : v);
+    const float scale = FP8 ? (rowwise_scales ? scales[row] : scales[segment]) : NF12 ? scales[segment] : 1.f;
+    out[static_cast<int64_t>(lane) * n + row] = float_to_bf16(FP8 || NF12 ? v * scale : v);
   }
 }
 
@@ -786,7 +787,7 @@ template <int NT, int F>  // 8-row groups of inputs: rows <= 8 NT; F: how the ma
 __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
                                                           const float* __restrict__ scales, uint16_t* __restrict__ y, int rows, int k,
                                                           int n, int first, int second, int64_t set_stride,
-                                                          const uint4* __restrict__ escapes) {
+                                                          const uint4* __restrict__ escapes, int rowwise_scales) {
   constexpr bool RAW = F == kBf16, NF12 = F == kNf12;
   grid_launch();
   int tile = blockIdx.x, seg = 0, begin = 0, end = first;
@@ -894,7 +895,7 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
   }
   __syncthreads();
   if (part != 0) return;
-  const float scale = RAW ? 1.f : scales[seg];
+  const float scale_base = RAW ? 1.f : scales[seg];
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
     const int token = t * 8 + lane % 4 * 2;
@@ -905,6 +906,7 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
         float v = partial[0][tt][row - base];
 #pragma unroll
         for (int p = 1; p < kQkvSplit; ++p) v += partial[p][tt][row - base];
+        const float scale = rowwise_scales && !RAW ? scales[row] : scale_base;
         y[static_cast<int64_t>(tt) * n + row] = float_to_bf16(v * scale);
       }
     }
@@ -2025,8 +2027,9 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t seco
   check(w.dim() == 2 && w.is_contiguous() && (fp8 || nf12 || w.scalar_type() == torch::kBFloat16) && w.size(1) == (nf12 ? k / 2 * 3 : k),
         "w must be contiguous BF16 or E4M3 [N, K], or NF12 [N, 3K / 2]");
   const int segments = 1 + (first < n) + (second < n);
-  check(!(fp8 || nf12) || (scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.numel() == segments),
-        "an E4M3 or NF12 matrix needs an FP32 scale a segment");
+  check(!(fp8 || nf12) || (scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() &&
+                            (scales.numel() == segments || (fp8 && scales.numel() == n))),
+        "an E4M3 matrix needs an FP32 scale a segment or output row");
   check(!nf12 || (k % 256 == 0 && escapes.is_cuda() && escapes.scalar_type() == torch::kInt16 && escapes.is_contiguous() && escapes.dim() == 2 &&
                   escapes.size(0) >= 1 && escapes.size(1) == 8), "an NF12 matrix has whole 256-value chunks and an int16 [E, 8] side buffer");
   const int row_bytes = k * (fp8 ? 1 : 2);  // as BF16 for NF12: the same warps a row, so the same sums
@@ -2049,11 +2052,12 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t seco
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   const int ni = n, ki = k, fi = first, si = second;
+  const int rowwise_scales = fp8 && scales.numel() == n;
   const int64_t stride = sets > 1 ? static_cast<int64_t>(m) * k : 0;
 #define LAUNCH_GEMV(M_)                                                                                               \
-  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, gemv_kernel<M_, kFp8>, xp, wp, sp, op, ni, ki, fi, si, stride, ep)     \
-                 : nf12 ? cudaLaunchKernelEx(&cfg, gemv_kernel<M_, kNf12>, xp, wp, sp, op, ni, ki, fi, si, stride, ep) \
-                        : cudaLaunchKernelEx(&cfg, gemv_kernel<M_, kBf16>, xp, wp, sp, op, ni, ki, fi, si, stride, ep))
+  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, gemv_kernel<M_, kFp8>, xp, wp, sp, op, ni, ki, fi, si, stride, ep, rowwise_scales)     \
+                 : nf12 ? cudaLaunchKernelEx(&cfg, gemv_kernel<M_, kNf12>, xp, wp, sp, op, ni, ki, fi, si, stride, ep, 0) \
+                        : cudaLaunchKernelEx(&cfg, gemv_kernel<M_, kBf16>, xp, wp, sp, op, ni, ki, fi, si, stride, ep, 0))
   switch (m) {
     case 1: LAUNCH_GEMV(1); break;
     case 2: LAUNCH_GEMV(2); break;
@@ -2076,8 +2080,9 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
         "w must be contiguous E4M3 or BF16 [N, K], or NF12 [N, 3K / 2]");
   const int segments = 1 + (first < n) + (second < n);
   check(0 < first && first <= second && second <= n && (sets == 1 || sets == segments), "the segments do not match w or x's sets");
-  check(!(fp8 || nf12) || (scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.numel() == segments),
-        "an E4M3 or NF12 matrix needs an FP32 scale a segment");
+  check(!(fp8 || nf12) || (scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() &&
+                            (scales.numel() == segments || (fp8 && scales.numel() == n))),
+        "an E4M3 matrix needs an FP32 scale a segment or output row");
   check(!nf12 || (escapes.is_cuda() && escapes.scalar_type() == torch::kInt16 && escapes.is_contiguous() && escapes.dim() == 2 &&
                   escapes.size(0) >= 1 && escapes.size(1) == 8), "an NF12 matrix has an int16 [E, 8] side buffer");
   check(m >= 5 && m <= 24 && k % kQkvK == 0, "unexpected projection shape");
@@ -2088,6 +2093,7 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
   const auto* ep = nf12 ? reinterpret_cast<const uint4*>(escapes.data_ptr()) : nullptr;
   auto* op = reinterpret_cast<uint16_t*>(out.data_ptr());
   const int fi = first, si = second;
+  const int rowwise_scales = fp8 && scales.numel() == n;
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((fi + kQkvTile - 1) / kQkvTile + (si - fi + kQkvTile - 1) / kQkvTile + (n - si + kQkvTile - 1) / kQkvTile);
   cfg.blockDim = dim3(kQkvThreads);
@@ -2099,9 +2105,9 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
   cfg.numAttrs = 1;
   const int64_t stride = sets > 1 ? static_cast<int64_t>(m) * k : 0;
 #define LAUNCH_QKV(NT_)                                                                                                 \
-  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8>, xp, wp, sp, op, m, k, n, fi, si, stride, ep)     \
-                 : nf12 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kNf12>, xp, wp, sp, op, m, k, n, fi, si, stride, ep) \
-                        : cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kBf16>, xp, wp, sp, op, m, k, n, fi, si, stride, ep))
+  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, rowwise_scales)     \
+                 : nf12 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kNf12>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, 0) \
+                        : cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kBf16>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, 0))
   if (m <= 8) {
     LAUNCH_QKV(1);
   } else if (m <= 16) {

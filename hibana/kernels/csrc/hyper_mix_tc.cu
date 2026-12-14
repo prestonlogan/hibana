@@ -135,7 +135,9 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_tc_kernel(
     const float* __restrict__ s_up,
     const __nv_bfloat16* __restrict__ normed,
     const int M,
-    const int H) {
+    const int H,
+    const int sd_rowwise,
+    const int su_rowwise) {
   __shared__ __align__(16) __nv_bfloat16 sd[16 * K_RANK];  // 10 KB
 
   const int c0 = blockIdx.x * 16;
@@ -152,14 +154,13 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_tc_kernel(
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 
   const int tid = threadIdx.x;
-  const float sd_sc = *s_down;
   const int total_elems = M * K_RANK;
   const size_t split_stride = static_cast<size_t>(M) * K_RANK;
   for (int i = tid; i < total_elems; i += 128) {
     float v = 0.0f;
 #pragma unroll
     for (int sk = 0; sk < kSplitK; ++sk) v += partials[sk * split_stride + i];
-    v *= sd_sc;
+    v *= s_down[sd_rowwise ? (i % K_RANK) : 0];
     sd[i] = __float2bfloat16(v / (1.0f + __expf(-v)));
   }
   __syncthreads();
@@ -198,23 +199,22 @@ __global__ void __launch_bounds__(128) hyper_up_gate_mean_tc_kernel(
     wv1_cur = wv1_nxt;
   }
 
-  const float su_sc = *s_up;
   __shared__ float smem[4][16][16];  // 4 KB
   const int col0 = 2 * t;
   const int col1 = 2 * t + 1;
   if (ok0) {
     const size_t base0 = static_cast<size_t>(g) * (4 * H) + static_cast<size_t>(s) * H + c0;
-    smem[s][g][col0] = (1.0f / (1.0f + __expf(-(acc0[0] * su_sc)))) * __bfloat162float(normed[base0 + col0]);
-    smem[s][g][col1] = (1.0f / (1.0f + __expf(-(acc0[1] * su_sc)))) * __bfloat162float(normed[base0 + col1]);
-    smem[s][g][8 + col0] = (1.0f / (1.0f + __expf(-(acc1[0] * su_sc)))) * __bfloat162float(normed[base0 + 8 + col0]);
-    smem[s][g][8 + col1] = (1.0f / (1.0f + __expf(-(acc1[1] * su_sc)))) * __bfloat162float(normed[base0 + 8 + col1]);
+    smem[s][g][col0] = (1.0f / (1.0f + __expf(-(acc0[0] * s_up[su_rowwise ? s * H + c0 + col0 : 0])))) * __bfloat162float(normed[base0 + col0]);
+    smem[s][g][col1] = (1.0f / (1.0f + __expf(-(acc0[1] * s_up[su_rowwise ? s * H + c0 + col1 : 0])))) * __bfloat162float(normed[base0 + col1]);
+    smem[s][g][8 + col0] = (1.0f / (1.0f + __expf(-(acc1[0] * s_up[su_rowwise ? s * H + c0 + 8 + col0 : 0])))) * __bfloat162float(normed[base0 + 8 + col0]);
+    smem[s][g][8 + col1] = (1.0f / (1.0f + __expf(-(acc1[1] * s_up[su_rowwise ? s * H + c0 + 8 + col1 : 0])))) * __bfloat162float(normed[base0 + 8 + col1]);
   }
   if (ok1) {
     const size_t base1 = static_cast<size_t>(g + 8) * (4 * H) + static_cast<size_t>(s) * H + c0;
-    smem[s][g + 8][col0] = (1.0f / (1.0f + __expf(-(acc0[2] * su_sc)))) * __bfloat162float(normed[base1 + col0]);
-    smem[s][g + 8][col1] = (1.0f / (1.0f + __expf(-(acc0[3] * su_sc)))) * __bfloat162float(normed[base1 + col1]);
-    smem[s][g + 8][8 + col0] = (1.0f / (1.0f + __expf(-(acc1[2] * su_sc)))) * __bfloat162float(normed[base1 + 8 + col0]);
-    smem[s][g + 8][8 + col1] = (1.0f / (1.0f + __expf(-(acc1[3] * su_sc)))) * __bfloat162float(normed[base1 + 8 + col1]);
+    smem[s][g + 8][col0] = (1.0f / (1.0f + __expf(-(acc0[2] * s_up[su_rowwise ? s * H + c0 + col0 : 0])))) * __bfloat162float(normed[base1 + col0]);
+    smem[s][g + 8][col1] = (1.0f / (1.0f + __expf(-(acc0[3] * s_up[su_rowwise ? s * H + c0 + col1 : 0])))) * __bfloat162float(normed[base1 + col1]);
+    smem[s][g + 8][8 + col0] = (1.0f / (1.0f + __expf(-(acc1[2] * s_up[su_rowwise ? s * H + c0 + 8 + col0 : 0])))) * __bfloat162float(normed[base1 + 8 + col0]);
+    smem[s][g + 8][8 + col1] = (1.0f / (1.0f + __expf(-(acc1[3] * s_up[su_rowwise ? s * H + c0 + 8 + col1 : 0])))) * __bfloat162float(normed[base1 + 8 + col1]);
   }
   __syncthreads();
 
@@ -655,7 +655,7 @@ torch::Tensor hyper_mix_tc(
         static_cast<const uint8_t*>(w_up.data_ptr()),
         s_up.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
-        M, H));
+        M, H, static_cast<int>(s_down.numel() > 1), static_cast<int>(s_up.numel() > 1)));
   } else {
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, hyper_up_gate_mean_tc_kernel<320>,
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
@@ -664,7 +664,7 @@ torch::Tensor hyper_mix_tc(
         static_cast<const uint8_t*>(w_up.data_ptr()),
         s_up.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(normed.data_ptr()),
-        M, H));
+        M, H, static_cast<int>(s_down.numel() > 1), static_cast<int>(s_up.numel() > 1)));
   }
   return out;
 }

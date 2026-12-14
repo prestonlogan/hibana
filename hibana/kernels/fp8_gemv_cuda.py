@@ -42,3 +42,8 @@ def fp8_gemv_quant_cuda(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tenso
     it (one launch instead of two, the same bits); w_q: [N, K] fp8 with its [1, 1] fp32 scale -> [M, N] bf16.
     `scale_out` ([1] fp32) receives the activation scale when given."""
     return _module().fp8_gemv_quant(x.contiguous(), w_q, w_scale.reshape(1).contiguous(), scale_out)
+
+
+def fp8_gemv_quant_rowwise_cuda(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
+    """x: BF16 [M<=4, K], quantized independently a row; w_q: [N, K] fp8 with w_scale [N, 1] fp32 -> [M, N] bf16."""
+    return _module().fp8_gemv_quant_rowwise(x.contiguous(), w_q, w_scale.reshape(-1).contiguous())

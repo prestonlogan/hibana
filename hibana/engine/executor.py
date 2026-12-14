@@ -323,6 +323,9 @@ class Executor:
         if req.generator is None and not params.greedy:
             req.generator = self.sampler.generator(params.seed)
             req.rng_seed = request_seed(params.seed)
+        if params.prompt_logprobs:
+            req.cacheable = False
+            req.prompt_logprob_rows.clear()
         self.state.admit(req, req.prefill_ids)
         req.state = State.PREFILL
         if self.spec is not None and getattr(self.spec.proposer, "pages", False):
@@ -480,6 +483,7 @@ class Executor:
     def retract(self, req: Request) -> None:
         if self.spec is not None:
             self.spec.join_commit()  # HIBANA_COMMIT_OVERLAP: a pending side-stream state commit first
+        req.prompt_logprob_rows.clear()
         self.state.retract(req)
         if self.spec is not None:
             self.spec.proposer.release(req)
@@ -752,6 +756,26 @@ class Executor:
             ctx.extras = self.extras.for_prefill([(req, req.prefill_pos, n, req.pages[:req.prefill_pos + n]) for req, n in chunks])
         return PrefillBatch(list(chunks), ids, ctx, started)
 
+    def _record_prompt_logprobs(self, req: Request, norm: torch.Tensor, start: int, count: int) -> None:
+        """Teacher-forced rows this uncached prefill chunk scores, compacted before it leaves the GPU."""
+        if not req.params.prompt_logprobs:
+            return
+        limit = len(req.prompt_ids)
+        rows = [(row, start + row + 1) for row in range(count) if start + row + 1 < limit]
+        width = 128
+        for lo in range(0, len(rows), width):
+            part = rows[lo:lo + width]
+            row_ids = torch.tensor([row for row, _ in part], dtype=torch.int64, device=norm.device)
+            targets = torch.tensor([req.prompt_ids[pos] for _, pos in part], dtype=torch.int64, device=norm.device)
+            logits = self.model.logits(norm.index_select(0, row_ids))
+            log_probs = torch.log_softmax(logits.float(), dim=-1)
+            actual = log_probs.gather(1, targets[:, None]).squeeze(1)
+            ranks = (log_probs > actual[:, None]).sum(dim=1).to(torch.int32) + 1
+            top_lp, top_ids = log_probs.max(dim=1)
+            packed = torch.stack([actual, ranks.float(), top_ids.float(), top_lp], dim=1).cpu()
+            for (_, pos), tid, vals in zip(part, targets.tolist(), packed.tolist()):
+                req.prompt_logprob_rows.append((pos, int(tid), float(vals[0]), int(vals[1]), int(vals[2]), float(vals[3])))
+
     def _finish_prefill(self, batch: PrefillBatch, out) -> int | None:
         chunks, started = batch.chunks, batch.started
         if len(chunks) == 1:
@@ -767,6 +791,8 @@ class Executor:
             done = [chunks[i][0] for i in finishing]
             tokens = self.sampler.sample(logits, [r.params for r in done], [r.generator for r in done],
                                          sample_masks(done, logits.shape[-1])).tolist()
+        for i, (req, n_new) in enumerate(chunks):
+            self._record_prompt_logprobs(req, out["norm"][cu[i]:cu[i + 1]], req.prefill_pos, n_new)
         for req, n_new in chunks:
             self._chunk_checkpoint(req, req.prefill_pos + n_new)
         if self.spec is not None:
@@ -795,6 +821,7 @@ class Executor:
         start, n, started = req.prefill_pos, req.prefill_len, batch.started
         end = start + t
         new_ids = self._model_ids(req, req.prefill_ids[start:end])
+        self._record_prompt_logprobs(req, out["norm"], start, t)
         self.state.commit_prefill(req, end)
         self._chunk_checkpoint(req, end)
         if self.spec is not None:

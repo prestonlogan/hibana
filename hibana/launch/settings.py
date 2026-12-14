@@ -25,10 +25,11 @@ ALIASES = {"27b": "qwen38", "27B": "qwen38", "qwen38": "qwen38", "qwen3.8-27b": 
            "nemotron": "nemotron", "nemotron-super": "nemotron", "Nemotron": "nemotron",
            "bolt": "bolt", "nemotron-bolt": "bolt",
            "inkling": "inkling", "inkling-2-mini": "inkling", "Inkling": "inkling",
-           "qwen4": "qwen4", "qwen4-35b": "qwen4", "Qwen4": "qwen4", "35b": "qwen4", "35B": "qwen4"}
-TARGET_CHOICES = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "qwen38", "flash-next", "nemotron-super",
-                  "nemotron-bolt", "inkling-2-mini", "qwen4-35b", "35b")
-SERVED = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4")  # one name per target, in the order `status`, `stop` and the clients look
+           "qwen4": "qwen4", "qwen4-35b": "qwen4", "Qwen4": "qwen4", "35b": "qwen4", "35B": "qwen4",
+           "qwen4_fp8": "qwen4_fp8", "qwen4-fp8": "qwen4_fp8"}
+TARGET_CHOICES = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "qwen4_fp8", "qwen38", "flash-next", "nemotron-super",
+                  "nemotron-bolt", "inkling-2-mini", "qwen4-35b", "qwen4-fp8", "35b")
+SERVED = ("27b", "flashnext", "nemotron", "bolt", "inkling", "qwen4", "qwen4_fp8")  # one name per target, in the order `status`, `stop` and the clients look
 SERVE_HINT = "hibana serve " + ", ".join(SERVED[:-1]) + " or " + SERVED[-1]  # what to run when nothing is serving
 
 # What each target serves when nothing else says so (port, service, drafter: the HIBANA_* keys), and what the launcher
@@ -76,6 +77,12 @@ TARGET_SETTINGS = {
               # no published 3-bit copies yet: HIBANA_W3_DECODE=1 serves a calibration named by HIBANA_W3_CHECKPOINT
               # (or w3-checkpoints/qwen4-current), else the FP8 trunk and NVFP4 experts
               "w3_missing": "the FP8 trunk and the checkpoint's NVFP4 experts"},
+    "qwen4_fp8": {"HIBANA_SERVICE": "hibana-qwen4-fp8", "HIBANA_PORT": "30009", "HIBANA_PROPOSER": "dflash2",
+                   "HIBANA_VERIFY_STATE": "reconstruct", "HIBANA_DRAFT_PRECISION": "fp8", "HIBANA_DRAFT": "pinned",
+                   "HIBANA_DRAFT_HEAD": "fp8", "HIBANA_FLASHNEXT_TRUNK": "fp8", "HIBANA_FLASHNEXT_EXPERTS": "fp8_block",
+                   "HIBANA_KV_FORMAT": "fp8", "HIBANA_MOE_KEEP": "8", "HIBANA_MOE_BUDGET": "0",
+                   "HIBANA_ACCEPT_DEFAULT": "off", "HIBANA_ACCEPT_SOFT": "0", "HIBANA_W3_DECODE": "0",
+                   "w3_calibrated_only": True},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on both, Mamba-2's FP16 with stochastic rounding.
@@ -194,9 +201,11 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             d = "7" if proposer == "dflash2" else "3"
             p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS=",".join(f"{n}:{d}" for n in (1, 2, 4, 8, 16)))
         return p
-    flashnext = target in ("flashnext", "qwen4")
+    flashnext = target in ("flashnext", "qwen4", "qwen4_fp8")
     if target == "qwen4":
         flashnext_experts = "nvfp4"
+    if target == "qwen4_fp8":
+        flashnext_experts = "fp8_block"
     if profile == "exact":
         p = {"HIBANA_ACCEPT_DEFAULT": "off", "HIBANA_ACCEPT_SOFT": "0", "HIBANA_W3_DECODE": "0", "HIBANA_DEVICE_ACCEPT": "0"}
     elif profile in ("fast", "throughput"):
@@ -279,6 +288,10 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
     # the SSD tier in every profile: a restore gives back the state the GPU held, and an evicted or restarted prefix
     # resumes in a fraction of a second instead of a full prefill (HIBANA_SSD=0 turns it off)
     p["HIBANA_SSD"] = "1"
+    if target == "qwen4_fp8":
+        p.update(HIBANA_W3_DECODE="0", HIBANA_FLASHNEXT_TRUNK="fp8", HIBANA_FLASHNEXT_EXPERTS="fp8_block",
+                 HIBANA_KV_FORMAT="fp8", HIBANA_MOE_KEEP="8", HIBANA_MOE_BUDGET="0",
+                 HIBANA_ACCEPT_DEFAULT="off", HIBANA_ACCEPT_SOFT="0")
     if target == "qwen4":
         # no calibrated 3-bit copies: every profile serves the checkpoint's NVFP4 experts; `exact` the BF16 trunk as
         # published, fast and throughput the trunk in FP8 at load (Flash-Next's TrunkLinear)
@@ -356,6 +369,8 @@ def model_config(name: str):
         from hibana.model.nemotron import config as c
     elif name == "inkling":
         from hibana.model.inkling import config as c
+    elif name == "qwen4_fp8":
+        from hibana.model.qwen4_fp8 import config as c
     elif name == "qwen4":
         from hibana.model.qwen4 import config as c
     else:
@@ -587,7 +602,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     depths = values.get("HIBANA_SPEC_DEPTHS", "")
     _check(not depths or re.fullmatch(r"\d+:\d+(,\d+:\d+)*", depths) is not None, "HIBANA_SPEC_DEPTHS must be BUCKET:DEPTH pairs, e.g. 8:1,16:0")
     _check(values.get("HIBANA_SPEC_POLICY", "fixed") in ("fixed", "budget"), "HIBANA_SPEC_POLICY must be fixed or budget")
-    _check(values.get("HIBANA_FLASHNEXT_EXPERTS", "w3") in ("w3", "nvfp4", "cuda"), "HIBANA_FLASHNEXT_EXPERTS must be w3, nvfp4 or cuda")
+    _check(values.get("HIBANA_FLASHNEXT_EXPERTS", "w3") in ("w3", "nvfp4", "cuda", "fp8_block"), "HIBANA_FLASHNEXT_EXPERTS must be w3, nvfp4, cuda or fp8_block")
     _check(values.get("HIBANA_BOLT_EXPERTS", "b12x") in ("bf16", "fp8", "b12x"), "HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x")
     _check(values.get("HIBANA_DRAFT_HEAD", "fp8") in ("fp8", "w3", "w2"), "HIBANA_DRAFT_HEAD must be fp8, w3 or w2")
     _check(values.get("HIBANA_QSA_SPARSE_GRAPHS", "1") in ("0", "1"), "HIBANA_QSA_SPARSE_GRAPHS must be 0 or 1")

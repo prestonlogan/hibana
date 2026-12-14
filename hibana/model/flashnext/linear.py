@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Trunk projections. The checkpoint ships them in BF16; the engine keeps an FP8 copy with one
-weight scale and quantizes activations per call (the draft's dynamic scheme), or the BF16
+"""Trunk projections. The checkpoint ships them in BF16; the engine keeps an FP8 copy with per-row
+weight scales and quantizes activations per call (the draft's dynamic scheme), or the BF16
 matrix itself for parity runs. A 3-bit decode copy can be attached later like the draft's.
+FP8 matrices carry one scale per output row, with activations scaled per token.
 
 HIBANA_TRUNK_KEEP_BF16=<regex> keeps the matching projections in BF16 (a diagnostic: which
-module's quantization moves the logits, `profiling/flashnext_quant.py`). Finer FP8 scales (per
-row, per output channel) were measured and do not beat numerical noise."""
+module's quantization moves the logits, `profiling/flashnext_quant.py`)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ GEMV_MAX_ROWS = 4
 @dataclass
 class TrunkLinear:
     weight: torch.Tensor  # [N, K] bf16, float8_e4m3fn with `scale`, or uint8 packed NVFP4 with `nvfp4`
-    scale: torch.Tensor | None = None  # [1, 1] fp32 weight scale (fp8 only)
+    scale: torch.Tensor | None = None  # [N, 1] fp32 weight scales, or [1, 1] for a legacy per-tensor matrix
     w3: object = None  # optional 3-bit decode copy (hibana.kernels.w3.W3Weight)
     nf12: object = None  # optional lossless 12-bit copy of a BF16 matrix, which Inkling's decode reads (hibana.kernels.nf12.Nf12)
     nvfp4: tuple[torch.Tensor, ...] | None = None  # optional NVFP4 (w_fp4, w_sf_swz, w_pack, sf_pack, inv_gs_w, n_out, k_in)
@@ -50,7 +50,8 @@ class TrunkLinear:
                 inv_gs_w = (1.0 / gs_w).reshape(1)
                 if keep_fp8:
                     # lm_head only runs M <= 16 in decode/verify; keep FP8 for ShortlistHead and M > 16 fallback.
-                    scale = (w_amax / FP8_MAX).clamp_min(1e-12).reshape(1, 1)
+                    scale = (weight.float().abs().amax(dim=1, keepdim=True) / FP8_MAX).clamp_min(1e-12)
+                    scale = shard.rows(scale).contiguous()
                     packed = (sharded.float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
                     nv = (None, None, w_pack, sf_pack, inv_gs_w, n, k)
                     return cls(packed.contiguous(), scale, nvfp4=nv, shard=shard)
@@ -59,7 +60,8 @@ class TrunkLinear:
             precision = "fp8"
         if precision != "fp8":
             raise ValueError(f"unknown trunk precision {precision!r}")
-        scale = (weight.float().abs().amax() / FP8_MAX).clamp_min(1e-12).reshape(1, 1)
+        scale = (weight.float().abs().amax(dim=1, keepdim=True) / FP8_MAX).clamp_min(1e-12)
+        scale = shard.rows(scale).contiguous()
         packed = (shard(weight).float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
         return cls(packed.contiguous(), scale, shard=shard)
 
@@ -90,7 +92,8 @@ class TrunkLinear:
             return copy.bytes
         if self.nvfp4 is not None:
             return self.nvfp4[2].numel() + self.nvfp4[3].numel()
-        return self.weight.numel() * self.weight.element_size()
+        scale_bytes = self.scale.numel() * self.scale.element_size() if self.scale is not None else 0
+        return self.weight.numel() * self.weight.element_size() + scale_bytes
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float() * self.scale.float() if self.scale is not None else self.weight.float()
@@ -167,14 +170,18 @@ class TrunkLinear:
                 out = flat @ self.weight.T
             return out.reshape(*x.shape[:-1], self.out_features)
         flat = flat.contiguous()
+        rowwise = self.scale.ndim == 2 and self.scale.shape[0] > 1
         if rows <= GEMV_MAX_ROWS and k % 512 == 0 and k <= 8192:  # the CUDA GEMV kernel's shape rule
             # decode rows: the GEMV quantizes its input itself (one launch; the bits of quant_fp8_small + fp8_gemv_cuda)
-            from hibana.kernels.fp8_gemv_cuda import fp8_gemv_quant_cuda
+            from hibana.kernels.fp8_gemv_cuda import fp8_gemv_quant_cuda, fp8_gemv_quant_rowwise_cuda
             if act == fk.ACT_SILU:
                 flat = torch.nn.functional.silu(flat)
             elif act == fk.ACT_SILU_MUL:
                 flat = fk.silu_mul(flat)
-            out = fp8_gemv_quant_cuda(flat, self.weight, self.scale)
+            if rowwise:
+                out = fp8_gemv_quant_rowwise_cuda(flat, self.weight, self.scale)
+            else:
+                out = fp8_gemv_quant_cuda(flat, self.weight, self.scale)
         elif rows <= GEMV_MAX_ROWS and k % 16 == 0:  # other widths (mixers K=320/10240, shared down K=640)
             if act == fk.ACT_SILU:  # computed once here: per GEMV program, the precise SiLU costs more than a launch
                 flat, act = torch.nn.functional.silu(flat), fk.ACT_NONE
@@ -189,7 +196,22 @@ class TrunkLinear:
             if (tc_rows >= rows > GEMV_MAX_ROWS and k % 256 == 0 and self.out_features % 16 == 0
                     and flat.dtype == torch.bfloat16):
                 from hibana.kernels import inkling
-                out = inkling.qkv(flat.contiguous(), self.weight, scales=self.scale.reshape(1))
+                out = inkling.qkv(flat.contiguous(), self.weight, scales=self.scale.reshape(-1))
+                return out.reshape(*x.shape[:-1], self.out_features)
+            if rowwise:
+                cache_key = "_hibana_fp8_rowwise"
+                cacheable = act == fk.ACT_NONE and rows >= hyper_prefill.ROWS
+                cached = getattr(x, cache_key, None) if cacheable else None
+                if cached is not None and cached[0].shape == flat.shape:
+                    x_q, x_scale = cached
+                else:
+                    x_q, x_scale = fk.quant_fp8_rowwise(flat)
+                    if cacheable and x.shape == flat.shape:
+                        try:
+                            setattr(x, cache_key, (x_q, x_scale))
+                        except AttributeError:
+                            pass
+                out = torch._scaled_mm(x_q, self.weight.T, scale_a=x_scale, scale_b=self.scale.T, out_dtype=torch.bfloat16)
                 return out.reshape(*x.shape[:-1], self.out_features)
             pre = hyper_prefill.fp8_input(x) if act == fk.ACT_NONE else None
             if pre is not None:  # a hyper-connection's block input: its one shared FP8 copy

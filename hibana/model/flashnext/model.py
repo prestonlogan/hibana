@@ -25,7 +25,7 @@ from hibana.model.flashnext.attention import FlashNextAttention
 from hibana.model.flashnext.gdn import FlashNextGdn
 from hibana.model.flashnext.hyper import HyperConnection
 from hibana.model.flashnext.linear import TrunkLinear
-from hibana.model.flashnext.moe import MoeLayer, nvfp4_expert_names
+from hibana.model.flashnext.moe import MoeLayer, fp8_block_expert_names, nvfp4_expert_names
 from hibana.model.flashnext.ple import PleLayer
 from hibana.model.gdn_plan import prepare_gdn_prefill
 from hibana.model import qwen_vision
@@ -115,8 +115,8 @@ class FlashNext:
         identity = {"hyper_mix_cuda": mix_rows} if mix_rows else {}
         if current().trunk_tc_rows:
             identity["trunk_tc_rows"] = current().trunk_tc_rows
-        if current().flashnext_experts == "cuda":
-            identity["flashnext_experts"] = "cuda"
+        if current().flashnext_experts in ("cuda", "fp8_block"):
+            identity["flashnext_experts"] = current().flashnext_experts
         if self.precision == "nvfp4":
             identity["flashnext_trunk"] = "nvfp4"
         self.arithmetic_identity = identity or None
@@ -156,7 +156,10 @@ class FlashNext:
                 if expert_layers:
                     calibrated.ahead(calibrated.expert_names(i))
                 else:
-                    w.ahead(nvfp4_expert_names(f"{PREFIX}.layers.{i}.mlp", target.num_experts))
+                    if current().flashnext_experts == "fp8_block":
+                        w.ahead(fp8_block_expert_names(f"{PREFIX}.layers.{i}.mlp", target.num_experts))
+                    else:
+                        w.ahead(nvfp4_expert_names(f"{PREFIX}.layers.{i}.mlp", target.num_experts))
 
         try:
             for i in range(EXPERTS_AHEAD):

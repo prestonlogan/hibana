@@ -405,6 +405,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         choice = {"index": 0, "text": text, "finish_reason": reason}
         if return_token_ids:
             choice.update(token_ids=out, prompt_token_ids=ids)
+        if params.prompt_logprobs:
+            entries = [None] * len(ids)
+            for pos, tid, lp, rank, top_tid, top_lp in ticket.req.prompt_logprob_rows:
+                entry = {str(tid): {"logprob": lp, "rank": rank}}
+                if top_tid != tid:
+                    entry[str(top_tid)] = {"logprob": top_lp, "rank": 1}
+                entries[pos] = entry
+            choice["prompt_logprobs"] = entries
         return {"id": cid, "object": "text_completion", "created": created, "model": response_model,
                 "choices": [choice], "usage": usage(len(out))}
 
@@ -490,9 +498,11 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             message["tool_calls"] = calls
             reason = "tool_calls"
         reasoning_tokens = len(tok.encode(reasoning)) if reasoning else 0
+        choice = {"index": 0, "message": message, "finish_reason": reason}
+        if body.get("return_token_ids"):
+            choice.update(token_ids=out, prompt_token_ids=ids)
         return {"id": cid, "object": "chat.completion", "created": created, "model": response_model,
-                "choices": [{"index": 0, "message": message, "finish_reason": reason}],
-                "usage": usage(len(out), reasoning_tokens)}
+                "choices": [choice], "usage": usage(len(out), reasoning_tokens)}
 
     def _chat_stopped(body: dict, text: str):
         """A chat turn the server ends itself (the refusal guard): the text as the reply, no generation."""

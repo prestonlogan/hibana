@@ -40,6 +40,7 @@ class SamplingParams:
     accept_top_k: int = 1
     accept_margin: float = 0.0
     accept_soft: float = 0.0
+    prompt_logprobs: int = 0
     # Constrained output (engine/grammar.py Constraint): every emitted token must keep the output inside the grammar.
     constraint: object = None
     # The token position where the prompt's last message starts (the chat API renders the conversation without it; 0:
@@ -70,6 +71,8 @@ class SamplingParams:
             raise InvalidRequest("accept_margin must be a finite number >= 0")
         if type(self.accept_soft) not in (int, float) or not math.isfinite(self.accept_soft) or self.accept_soft < 0:
             raise InvalidRequest("accept_soft must be a finite number >= 0")
+        if type(self.prompt_logprobs) is not int or self.prompt_logprobs < 0:
+            raise InvalidRequest("prompt_logprobs must be a non-negative integer")
         if type(self.message_boundary) is not int or self.message_boundary < 0:
             raise InvalidRequest("message_boundary must be an integer >= 0")
 
