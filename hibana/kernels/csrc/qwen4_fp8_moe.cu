@@ -22,6 +22,8 @@ constexpr int kMaxTokenRows = 64;
 constexpr int kMaxTopk = 8;
 constexpr int kWarps = 4;
 constexpr int kBlockRows = 64;
+constexpr int kSmallWarps = 2;
+constexpr int kSmallBlockRows = 32;
 constexpr int kPlanExp = 1;
 constexpr int kPlanStart = kPlanExp + kE;
 constexpr int kPlanWords = kPlanStart + kE + 1;
@@ -115,6 +117,7 @@ struct Params {
   float* xs;      // [M, kH/128]
   uint8_t* hq;    // [M * topk, kI]
   float* hs;      // [M * topk, kI/64]
+  float* hraw;    // [M * topk, kI]
   float* y;       // [M * topk, kH]
   __nv_bfloat16* out;  // [M, kH]
   int M, topk;
@@ -444,6 +447,110 @@ __global__ void __launch_bounds__(kWarps * 32, 7) up_swiglu_kernel(const Params 
 }
 
 template <int NT>
+__device__ __forceinline__ void up_swiglu_small_warp(
+    const Params& p, const uint8_t* w13, const float* s13, int R0,
+    const uint8_t* xq, const float* xs, const int* list, int topk, int cols) {
+  float acc_u[NT][4], acc_g[NT][4];
+  project_x_tile<NT>(w13, s13, R0, xq, xs, list, topk, cols, acc_u);
+  project_x_tile<NT>(w13 + static_cast<size_t>(kI) * kH, s13 + (kI / 128) * (kH / 128), R0,
+                     xq, xs, list, topk, cols, acc_g);
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int c = nt * 8 + 2 * t + (i & 1);
+      if (c < cols) {
+        const int q = list[c];
+        const float gv = acc_g[nt][i];
+        const float uv = acc_u[nt][i];
+        const float sv = gv * __fdiv_rn(1.f, 1.f + expf(-gv));
+        p.hraw[static_cast<size_t>(q) * kI + R0 + g + 8 * (i >> 1)] = sv * uv;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kSmallWarps * 32) up_swiglu_small_kernel(const Params p) {
+  grid_wait();
+  grid_launch();
+  const int b = blockIdx.x;
+  constexpr int kTilesI = kI / kSmallBlockRows;
+  const int d = b / kTilesI;
+  if (d >= p.plan[0]) return;
+  const int e = p.plan[kPlanExp + d];
+  const int s0 = p.plan[kPlanStart + d];
+  const int n = p.plan[kPlanStart + d + 1] - s0;
+  const int R0 = (b % kTilesI) * kSmallBlockRows + (threadIdx.x >> 5) * 16;
+  const uint8_t* w13 = p.w13 + static_cast<size_t>(e) * (2 * kI) * kH;
+  const float* s13 = p.s13 + static_cast<size_t>(e) * (2 * kI / 128) * (kH / 128);
+  const int tile = b % kTilesI;
+  const int pair = tile >> 1;
+  const int max_chunks = (p.M * p.topk + kMaxRows - 1) / kMaxRows;
+  for (int base = 0; base < n; base += kMaxRows) {
+    const int cols = min(kMaxRows, n - base);
+    const int* list = p.order + s0 + base;
+    if (cols <= 8) {
+      up_swiglu_small_warp<1>(p, w13, s13, R0, p.xq, p.xs, list, p.topk, cols);
+    } else {
+      up_swiglu_small_warp<2>(p, w13, s13, R0, p.xq, p.xs, list, p.topk, cols);
+    }
+    __threadfence();
+    __syncthreads();
+    const int chunk = base / kMaxRows;
+    const int slot = 64 + (d * (kTilesI / 2) + pair) * max_chunks + chunk;
+    __shared__ int second;
+    if (threadIdx.x == 0) second = atomicAdd(p.counters + slot, 1) == 1;
+    __syncthreads();
+    if (!second) continue;
+    __threadfence();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int c = warp; c < cols; c += kSmallWarps) {
+      const int q = list[c];
+      const float* src = p.hraw + static_cast<size_t>(q) * kI + pair * 64;
+      const float v0 = src[lane];
+      const float v1 = src[lane + 32];
+      float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+      const float scale = fmaxf(amax / 448.0f, 1e-12f);
+      if (lane == 0) p.hs[static_cast<size_t>(q) * (kI / 64) + pair] = scale;
+      uint8_t* dst = p.hq + static_cast<size_t>(q) * kI + pair * 64;
+      dst[lane] = quant_e4m3(v0, scale);
+      dst[lane + 32] = quant_e4m3(v1, scale);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) p.counters[slot] = 0;
+  }
+}
+
+// Quantize the raw hidden products in the same 64-value blocks as the stock kernel. Keeping this as a
+// separate tiny grid lets the up projection use 32-row tiles without changing a single quantized byte.
+__global__ void __launch_bounds__(256) hidden_quant_small_kernel(const Params p) {
+  grid_launch();
+  grid_wait();
+  constexpr int kBlocks = kI / 64;
+  const int task = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int total = p.M * p.topk * kBlocks;
+  if (task >= total) return;
+  const int q = task / kBlocks;
+  const int hb = task % kBlocks;
+  const float* src = p.hraw + static_cast<size_t>(q) * kI + hb * 64;
+  const float v0 = src[lane];
+  const float v1 = src[lane + 32];
+  float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  const float scale = fmaxf(amax / 448.0f, 1e-12f);
+  if (lane == 0) p.hs[static_cast<size_t>(q) * kBlocks + hb] = scale;
+  uint8_t* dst = p.hq + static_cast<size_t>(q) * kI + hb * 64;
+  dst[lane] = quant_e4m3(v0, scale);
+  dst[lane + 32] = quant_e4m3(v1, scale);
+}
+
+template <int NT>
 __device__ __forceinline__ void down_warp(const Params& p, const uint8_t* w2, const float* s2, int R0,
                                           const int* list, int cols) {
   float acc[NT][4];
@@ -513,6 +620,57 @@ __global__ void __launch_bounds__(kWarps * 32) down_combine_kernel(const Params 
   if (threadIdx.x == 0 && D > 0) p.counters[blockIdx.x] = 0;
 }
 
+__global__ void __launch_bounds__(kSmallWarps * 32) down_combine_small_kernel(const Params p) {
+  const int d = blockIdx.y;
+  const int D = p.plan[0];
+  const int lane = threadIdx.x & 31;
+  if (d < D) {
+    const int e = p.plan[kPlanExp + d];
+    const int R0 = blockIdx.x * kSmallBlockRows + (threadIdx.x >> 5) * 16;
+    const uint8_t* w2 = p.w2 + static_cast<size_t>(e) * kH * kI;
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+      const int i = lane + z * 32;
+      prefetch_l2(w2 + static_cast<size_t>(R0 + (i >> 2)) * kI + (i & 3) * 128);
+    }
+  }
+  grid_wait();
+  __shared__ int last;
+  if (d < D) {
+    const int e = p.plan[kPlanExp + d];
+    const int s0 = p.plan[kPlanStart + d];
+    const int n = p.plan[kPlanStart + d + 1] - s0;
+    const int R0 = blockIdx.x * kSmallBlockRows + (threadIdx.x >> 5) * 16;
+    const uint8_t* w2 = p.w2 + static_cast<size_t>(e) * kH * kI;
+    const float* s2 = p.s2 + static_cast<size_t>(e) * (kH / 128) * (kI / 128);
+    for (int base = 0; base < n; base += kMaxRows) {
+      const int cols = min(kMaxRows, n - base);
+      const int* list = p.order + s0 + base;
+      if (cols <= 8) down_warp<1>(p, w2, s2, R0, list, cols);
+      else down_warp<2>(p, w2, s2, R0, list, cols);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(p.counters + blockIdx.x, 1) == D - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+  } else if (!(D == 0 && d == 0)) {
+    return;
+  }
+  for (int i = threadIdx.x; i < p.M * kSmallBlockRows; i += kSmallWarps * 32) {
+    const int r = i / kSmallBlockRows;
+    const int f = blockIdx.x * kSmallBlockRows + i % kSmallBlockRows;
+    float v = 0.f;
+    for (int k = 0; k < p.topk; ++k) {
+      const int q = r * p.topk + k;
+      if (p.wts[q] != 0.f) v += __ldcg(p.y + static_cast<size_t>(q) * kH + f);
+    }
+    p.out[static_cast<size_t>(r) * kH + f] = __float2bfloat16_rn(v);
+  }
+  if (threadIdx.x == 0 && D > 0) p.counters[blockIdx.x] = 0;
+}
+
 void launch(void (*kernel)(const Params), dim3 grid, dim3 block, cudaStream_t stream, const Params& p, bool pdl) {
   if (!pdl) {
     kernel<<<grid, block, 0, stream>>>(p);
@@ -532,7 +690,7 @@ void launch(void (*kernel)(const Params), dim3 grid, dim3 block, cudaStream_t st
 }
 
 struct ScratchLayout {
-  size_t plan, order, xq, xs, hq, hs, y, total;
+  size_t plan, order, xq, xs, hq, hs, hraw, y, total;
 };
 
 ScratchLayout compute_layout(int M) {
@@ -550,6 +708,7 @@ ScratchLayout compute_layout(int M) {
   l.xs = take(static_cast<size_t>(M) * (kH / 128) * sizeof(float));
   l.hq = take(P * kI);
   l.hs = take(P * (kI / 64) * sizeof(float));
+  l.hraw = take(P * kI * sizeof(float));
   l.y = take(P * kH * sizeof(float));
   l.total = at;
   return l;
@@ -599,6 +758,7 @@ torch::Tensor qwen4_fp8_moe(
   p.xs = reinterpret_cast<float*>(base + lay.xs);
   p.hq = base + lay.hq;
   p.hs = reinterpret_cast<float*>(base + lay.hs);
+  p.hraw = reinterpret_cast<float*>(base + lay.hraw);
   p.y = reinterpret_cast<float*>(base + lay.y);
   p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   p.M = M;
@@ -612,11 +772,67 @@ torch::Tensor qwen4_fp8_moe(
   return out;
 }
 
+torch::Tensor qwen4_fp8_moe_smallm(
+    torch::Tensor x,
+    torch::Tensor ids,
+    torch::Tensor wts,
+    torch::Tensor w13,
+    torch::Tensor s13,
+    torch::Tensor w2,
+    torch::Tensor s2,
+    torch::Tensor scratch,
+    torch::Tensor counters) {
+  const int M = static_cast<int>(x.size(0));
+  const int topk = static_cast<int>(ids.size(1));
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dtype() == at::kBFloat16 && x.size(1) == kH, "x: bf16 [M, 2048]");
+  TORCH_CHECK(M >= 1 && M <= kMaxRows && topk >= 1 && topk <= kMaxTopk, "M in 1..16, topk in 1..8");
+  TORCH_CHECK(ids.is_cuda() && ids.is_contiguous() && ids.dtype() == at::kInt, "ids: int32");
+  TORCH_CHECK(wts.is_cuda() && wts.is_contiguous() && wts.dtype() == at::kFloat, "wts: fp32");
+  TORCH_CHECK(w13.is_cuda() && w13.is_contiguous() && w13.dtype() == at::kFloat8_e4m3fn, "w13: e4m3");
+  TORCH_CHECK(w2.is_cuda() && w2.is_contiguous() && w2.dtype() == at::kFloat8_e4m3fn, "w2: e4m3");
+  TORCH_CHECK(s13.is_cuda() && s13.is_contiguous() && s13.dtype() == at::kFloat, "s13: fp32");
+  TORCH_CHECK(s2.is_cuda() && s2.is_contiguous() && s2.dtype() == at::kFloat, "s2: fp32");
+  const auto lay = compute_layout(M);
+  TORCH_CHECK(scratch.is_cuda() && scratch.nbytes() >= lay.total, "scratch too small");
+  TORCH_CHECK(counters.is_cuda() && counters.dtype() == at::kInt && counters.numel() >= kH / kSmallBlockRows, "counters");
+
+  auto out = torch::empty({M, kH}, x.options());
+  auto* base = static_cast<uint8_t*>(scratch.data_ptr());
+  Params p{};
+  p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  p.ids = ids.data_ptr<int>();
+  p.wts = wts.data_ptr<float>();
+  p.w13 = reinterpret_cast<const uint8_t*>(w13.data_ptr());
+  p.s13 = s13.data_ptr<float>();
+  p.w2 = reinterpret_cast<const uint8_t*>(w2.data_ptr());
+  p.s2 = s2.data_ptr<float>();
+  p.plan = reinterpret_cast<int*>(base + lay.plan);
+  p.order = reinterpret_cast<int*>(base + lay.order);
+  p.counters = counters.data_ptr<int>();
+  p.xq = base + lay.xq;
+  p.xs = reinterpret_cast<float*>(base + lay.xs);
+  p.hq = base + lay.hq;
+  p.hs = reinterpret_cast<float*>(base + lay.hs);
+  p.hraw = reinterpret_cast<float*>(base + lay.hraw);
+  p.y = reinterpret_cast<float*>(base + lay.y);
+  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  p.M = M;
+  p.topk = topk;
+
+  const int d_max = std::min(kE, M * topk);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  launch(prep_and_quant_kernel, dim3(1), dim3(kE), stream, p, false);
+  launch(up_swiglu_small_kernel, dim3(d_max * (kI / kSmallBlockRows)), dim3(kSmallWarps * 32), stream, p, true);
+  launch(down_combine_small_kernel, dim3(kH / kSmallBlockRows, d_max), dim3(kSmallWarps * 32), stream, p, true);
+  return out;
+}
+
 int64_t qwen4_fp8_moe_scratch_bytes(int64_t max_rows) {
   return static_cast<int64_t>(compute_layout(static_cast<int>(max_rows)).total);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("qwen4_fp8_moe", &qwen4_fp8_moe, "SM120/121 Qwen4 FP8 block routed MoE (1..64 rows)");
+  m.def("qwen4_fp8_moe_smallm", &qwen4_fp8_moe_smallm, "small-M SM120/121 Qwen4 FP8 block routed MoE");
   m.def("qwen4_fp8_moe_scratch_bytes", &qwen4_fp8_moe_scratch_bytes, "Scratch buffer bytes for qwen4_fp8_moe");
 }

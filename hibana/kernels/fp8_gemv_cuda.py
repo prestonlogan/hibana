@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "fp8_gemv.cu"
+_FAST_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @lru_cache(maxsize=1)
@@ -47,3 +48,30 @@ def fp8_gemv_quant_cuda(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tenso
 def fp8_gemv_quant_rowwise_cuda(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
     """x: BF16 [M<=4, K], quantized independently a row; w_q: [N, K] fp8 with w_scale [N, 1] fp32 -> [M, N] bf16."""
     return _module().fp8_gemv_quant_rowwise(x.contiguous(), w_q, w_scale.reshape(-1).contiguous())
+
+
+def _fast_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    found = _FAST_SCRATCH.get(index)
+    if found is None:
+        xq = torch.empty((4, 8192), dtype=torch.uint8, device=device)
+        xs = torch.empty((4,), dtype=torch.float32, device=device)
+        found = (xq, xs)
+        _FAST_SCRATCH[index] = found
+    return found
+
+
+def prewarm_fast_gemv(device: torch.device) -> None:
+    if os.environ.get("HIBANA_FP8_GEMV_FAST", "0") == "1":
+        _fast_scratch(device)
+
+
+def fp8_gemv_quant_rowwise_fast_cuda(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
+    """Bit preserving activation quantization plus split-K rowwise FP8 GEMV."""
+    xq, xs = _fast_scratch(x.device)
+    if "HIBANA_FP8_GEMV_FAST_CHUNKS" in os.environ:
+        chunks = int(os.environ["HIBANA_FP8_GEMV_FAST_CHUNKS"])
+    else:
+        chunks = 3 if x.shape[0] == 1 or x.shape[1] >= 4096 else 4
+    per_block = int(os.environ.get("HIBANA_FP8_GEMV_FAST_PER_BLOCK", "2"))
+    return _module().fp8_gemv_quant_rowwise_fast(x.contiguous(), w_q, w_scale.reshape(-1).contiguous(), xq, xs, chunks, per_block)

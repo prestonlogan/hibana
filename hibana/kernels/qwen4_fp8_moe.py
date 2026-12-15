@@ -30,7 +30,7 @@ def _workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     if buf is None:
         nbytes = _module().qwen4_fp8_moe_scratch_bytes(MAX_ROWS)
         scratch = torch.empty((nbytes,), dtype=torch.uint8, device=device)
-        counters = torch.zeros((64,), dtype=torch.int32, device=device)
+        counters = torch.zeros((1024,), dtype=torch.int32, device=device)
         buf = (scratch, counters)
         _BUFFERS[device] = buf
     return buf
@@ -54,7 +54,9 @@ def qwen4_fp8_moe(
 ) -> torch.Tensor:
     """Routed block-FP8 SwiGLU MoE for Qwen4 (E=256, H=2048, I=512, M<=64, topk<=8)."""
     scratch, counters = _workspace(x.device)
-    return _module().qwen4_fp8_moe(
+    fast = os.environ.get("HIBANA_MOE_SMALLM_FAST", "0") == "1" and x.shape[0] <= 4
+    fn = _module().qwen4_fp8_moe_smallm if fast else _module().qwen4_fp8_moe
+    return fn(
         x.contiguous(),
         ids.to(torch.int32).contiguous(),
         weights.to(torch.float32).contiguous(),

@@ -14,6 +14,7 @@
 #include <cuda_fp8.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
 
 #include <cstdint>
 
@@ -68,6 +69,181 @@ __device__ __forceinline__ float block_amax(const __nv_bfloat16* __restrict__ x,
 __device__ __forceinline__ uint8_t quant_e4m3(float x, float scale) {
   const float q = fminf(fmaxf(__fdiv_rn(x, scale), -448.0f), 448.0f);
   return static_cast<uint8_t>(__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ void grid_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
+__device__ __forceinline__ void grid_launch() { asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory"); }
+
+// One small block quantizes one activation row into the reusable scratch. The arithmetic is the stock
+// rowwise kernel's exactly: fp32 max of absolute BF16 values, scale = max(peak / 448, 1e-12), then
+// round-to-nearest division by that scale.
+__global__ void __launch_bounds__(512) quant_rowwise_1blk_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    uint8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    const uint32_t K,
+    const uint32_t xq_stride) {
+  grid_launch();
+  const uint32_t m = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const __nv_bfloat16* row = x + static_cast<size_t>(m) * K;
+  __shared__ float red[16];
+  float peak = 0.0f;
+  for (uint32_t i = tid * 8; i < K; i += 512 * 8) {
+    const uint4 v = *reinterpret_cast<const uint4*>(row + i);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(h[j]);
+      peak = fmaxf(peak, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+#pragma unroll
+  for (uint32_t off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, off));
+  if ((tid & 31) == 0) red[tid >> 5] = peak;
+  __syncthreads();
+  if (tid == 0) {
+    peak = red[0];
+#pragma unroll
+    for (int i = 1; i < 16; ++i) peak = fmaxf(peak, red[i]);
+    xs[m] = fmaxf(peak * (1.0f / 448.0f), 1e-12f);
+  }
+  __syncthreads();
+  const float scale = xs[m];
+  uint8_t* dst = xq + static_cast<size_t>(m) * xq_stride;
+  for (uint32_t i = tid * 8; i < K; i += 512 * 8) {
+    const uint4 v = *reinterpret_cast<const uint4*>(row + i);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&v);
+    uint2 packed;
+    uint8_t* pb = reinterpret_cast<uint8_t*>(&packed);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(h[j]);
+      pb[2 * j] = quant_e4m3(f.x, scale);
+      pb[2 * j + 1] = quant_e4m3(f.y, scale);
+    }
+    *reinterpret_cast<uint2*>(dst + i) = packed;
+  }
+}
+
+__device__ __forceinline__ void decode16_fp8(const float4 v, float (&f)[16]) {
+  const __nv_fp8x2_storage_t* pairs = reinterpret_cast<const __nv_fp8x2_storage_t*>(&v);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float2 h = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[i], __NV_E4M3)));
+    f[2 * i] = h.x;
+    f[2 * i + 1] = h.y;
+  }
+}
+
+// Rowwise small-M GEMV with split K warps. Weight bytes are prefetched before the dependency wait,
+// then the quantized activations are read from the scratch written by quant_rowwise_1blk_kernel.
+template <uint32_t M, uint32_t kChunks, uint32_t kPerBlock>
+__global__ void __launch_bounds__(1024) fp8_gemv_rowwise_fast_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const uint8_t* __restrict__ xq,
+    const float* __restrict__ xs,
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ w_scale,
+    const uint32_t N,
+    const uint32_t K,
+    const uint32_t xq_stride) {
+  constexpr uint32_t kSplitCap = (kMaxK + kChunks * 512 - 1) / (kChunks * 512);
+  grid_launch();
+  const uint32_t split = blockDim.x / (32 * kPerBlock);
+  const uint32_t warp = threadIdx.x / 32;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t part = warp % split;
+  const uint32_t row = blockIdx.x * kPerBlock + warp / split;
+  const uint32_t c0 = part * kChunks * 32 * kVec + lane * kVec;
+  const uint32_t wr_row = row < N ? row : N - 1;
+  const uint8_t* wr = w + static_cast<size_t>(wr_row) * K + c0;
+  float4 wv[kChunks];
+#pragma unroll
+  for (uint32_t i = 0; i < kChunks; ++i) {
+    wv[i] = c0 + i * 32 * kVec < K ? __ldcs(reinterpret_cast<const float4*>(wr + i * 512)) : make_float4(0.f, 0.f, 0.f, 0.f);
+  }
+  grid_wait();
+
+  float acc[M];
+#pragma unroll
+  for (uint32_t m = 0; m < M; ++m) acc[m] = 0.0f;
+#pragma unroll
+  for (uint32_t i = 0; i < kChunks; ++i) {
+    const uint32_t kk = c0 + i * 32 * kVec;
+    if (kk < K) {
+      float wf[16];
+      decode16_fp8(wv[i], wf);
+#pragma unroll
+      for (uint32_t m = 0; m < M; ++m) {
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(xq + static_cast<size_t>(m) * xq_stride + kk));
+        const __nv_fp8x2_storage_t* xp = reinterpret_cast<const __nv_fp8x2_storage_t*>(&xv);
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float2 xf = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(xp[j], __NV_E4M3)));
+          dot = fmaf(wf[2 * j], xf.x, dot);
+          dot = fmaf(wf[2 * j + 1], xf.y, dot);
+        }
+        acc[m] += dot;
+      }
+    }
+  }
+
+  __shared__ float partial[kSplitCap * kPerBlock][M];
+#pragma unroll
+  for (uint32_t m = 0; m < M; ++m) {
+    float v = acc[m];
+#pragma unroll
+    for (uint32_t off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+    if (lane == 0) partial[warp][m] = v;
+  }
+  __syncthreads();
+  if (part == 0 && lane < M && row < N) {
+    float v = 0.0f;
+    for (uint32_t p = 0; p < split; ++p) v += partial[warp + p][lane];
+    out[static_cast<size_t>(lane) * N + row] = __float2bfloat16(v * xs[lane] * w_scale[row]);
+  }
+}
+
+template <uint32_t M, uint32_t kChunks, uint32_t kPerBlock>
+void launch_rowwise_fast(torch::Tensor out, torch::Tensor xq, torch::Tensor xs, torch::Tensor w, torch::Tensor w_scale,
+                         uint32_t N, uint32_t K, uint32_t xq_stride) {
+  const uint32_t split = (K + kChunks * 512 - 1) / (kChunks * 512);
+  TORCH_CHECK(split <= (kMaxK + kChunks * 512 - 1) / (kChunks * 512), "split too large");
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3((N + kPerBlock - 1) / kPerBlock);
+  cfg.blockDim = dim3(split * kPerBlock * 32);
+  cfg.stream = c10::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fp8_gemv_rowwise_fast_kernel<M, kChunks, kPerBlock>,
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+      static_cast<const uint8_t*>(xq.data_ptr()),
+      xs.data_ptr<float>(),
+      static_cast<const uint8_t*>(w.data_ptr()),
+      w_scale.data_ptr<float>(), N, K, xq_stride));
+}
+
+template <uint32_t M>
+void dispatch_fast_m(torch::Tensor out, torch::Tensor xq, torch::Tensor xs, torch::Tensor w, torch::Tensor w_scale,
+                     uint32_t N, uint32_t K, uint32_t chunks, uint32_t per_block) {
+  if (chunks == 2) {
+    if (per_block == 1) launch_rowwise_fast<M, 2, 1>(out, xq, xs, w, w_scale, N, K, kMaxK);
+    else launch_rowwise_fast<M, 2, 2>(out, xq, xs, w, w_scale, N, K, kMaxK);
+  } else if (chunks == 3) {
+    if (per_block == 1) launch_rowwise_fast<M, 3, 1>(out, xq, xs, w, w_scale, N, K, kMaxK);
+    else launch_rowwise_fast<M, 3, 2>(out, xq, xs, w, w_scale, N, K, kMaxK);
+  } else if (chunks == 4) {
+    if (per_block == 1) launch_rowwise_fast<M, 4, 1>(out, xq, xs, w, w_scale, N, K, kMaxK);
+    else launch_rowwise_fast<M, 4, 2>(out, xq, xs, w, w_scale, N, K, kMaxK);
+  } else {
+    if (per_block == 1) launch_rowwise_fast<M, 8, 1>(out, xq, xs, w, w_scale, N, K, kMaxK);
+    else launch_rowwise_fast<M, 8, 2>(out, xq, xs, w, w_scale, N, K, kMaxK);
+  }
 }
 
 template <uint32_t kRows, uint32_t kNumWarps, uint32_t M, bool kQuant>
@@ -364,9 +540,36 @@ torch::Tensor fp8_gemv_quant_rowwise(torch::Tensor x, torch::Tensor w, torch::Te
   return out;
 }
 
+// BF16 [M, K] activations are quantized into caller supplied scratch, then the split-K rowwise GEMV reads it.
+torch::Tensor fp8_gemv_quant_rowwise_fast(torch::Tensor x, torch::Tensor w, torch::Tensor wscale,
+                                          torch::Tensor xq, torch::Tensor xs, int64_t chunks, int64_t per_block) {
+  TORCH_CHECK(x.is_cuda() && w.is_cuda() && wscale.is_cuda() && xq.is_cuda() && xs.is_cuda());
+  TORCH_CHECK(x.dtype() == at::kBFloat16 && w.dtype() == at::kFloat8_e4m3fn && wscale.dtype() == at::kFloat);
+  TORCH_CHECK(xq.dtype() == at::kByte && xs.dtype() == at::kFloat);
+  const uint32_t M = x.size(0), K = x.size(1), N = w.size(0);
+  TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && xq.is_contiguous() && xs.is_contiguous());
+  TORCH_CHECK(wscale.numel() == N);
+  TORCH_CHECK(M >= 1 && M <= kMaxM, "M must be 1..4");
+  TORCH_CHECK(K % (32 * kVec) == 0 && K <= kMaxK, "K must be a multiple of 512 and <= 8192");
+  TORCH_CHECK(w.size(1) == K);
+  TORCH_CHECK(xq.numel() >= static_cast<size_t>(kMaxM) * kMaxK && xs.numel() >= kMaxM, "fast GEMV scratch too small");
+  TORCH_CHECK(chunks == 2 || chunks == 3 || chunks == 4 || chunks == 8, "chunks must be 2, 3, 4, or 8");
+  TORCH_CHECK(per_block == 1 || per_block == 2, "per_block must be 1 or 2");
+  auto out = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
+  quant_rowwise_1blk_kernel<<<M, 512, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+      static_cast<uint8_t*>(xq.data_ptr()), xs.data_ptr<float>(), K, kMaxK);
+#define DISPATCH_FAST(MM) \
+  if (M == MM) dispatch_fast_m<MM>(out, xq, xs, w, wscale.reshape(-1).contiguous(), N, K, chunks, per_block);
+  DISPATCH_FAST(1) DISPATCH_FAST(2) DISPATCH_FAST(3) DISPATCH_FAST(4)
+#undef DISPATCH_FAST
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fp8_gemv", &fp8_gemv_cuda, "small-M FP8 GEMV (SM120/121)");
   m.def("fp8_gemv_quant", &fp8_gemv_quant, "small-M FP8 GEMV of BF16 activations quantized per tensor in the kernel",
         pybind11::arg("x"), pybind11::arg("w"), pybind11::arg("wscale"), pybind11::arg("scale_out") = pybind11::none());
   m.def("fp8_gemv_quant_rowwise", &fp8_gemv_quant_rowwise, "small-M rowwise FP8 GEMV of BF16 activations");
+  m.def("fp8_gemv_quant_rowwise_fast", &fp8_gemv_quant_rowwise_fast, "fast small-M rowwise FP8 GEMV");
 }

@@ -64,6 +64,9 @@ class TrunkLinear:
         scale = (weight.float().abs().amax(dim=1, keepdim=True) / FP8_MAX).clamp_min(1e-12)
         scale = shard.rows(scale).contiguous()
         packed = (shard(weight).float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+        if os.environ.get("HIBANA_FP8_GEMV_FAST", "0") == "1":
+            from hibana.kernels.fp8_gemv_cuda import prewarm_fast_gemv
+            prewarm_fast_gemv(weight.device)
         return cls(packed.contiguous(), scale, shard=shard)
 
     @classmethod
@@ -189,7 +192,11 @@ class TrunkLinear:
             elif act == fk.ACT_SILU_MUL:
                 flat = fk.silu_mul(flat)
             if rowwise:
-                out = fp8_gemv_quant_rowwise_cuda(flat, self.weight, self.scale)
+                if os.environ.get("HIBANA_FP8_GEMV_FAST", "0") == "1":
+                    from hibana.kernels.fp8_gemv_cuda import fp8_gemv_quant_rowwise_fast_cuda
+                    out = fp8_gemv_quant_rowwise_fast_cuda(flat, self.weight, self.scale)
+                else:
+                    out = fp8_gemv_quant_rowwise_cuda(flat, self.weight, self.scale)
             else:
                 out = fp8_gemv_quant_cuda(flat, self.weight, self.scale)
         elif rows <= GEMV_MAX_ROWS and k % 16 == 0:  # other widths (mixers K=320/10240, shared down K=640)
