@@ -28,7 +28,7 @@ from hibana.engine.accept_graphs import AcceptGraphs
 
 
 def _parse_ngram(text: str) -> tuple[int, int]:
-    if not text:
+    if not text or text == "0":
         return 0, 0
     n, length = text.split(":", 1)
     return int(n), int(length)

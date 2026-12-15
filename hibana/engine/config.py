@@ -122,7 +122,7 @@ class EngineConfig:
     spec_depths: str | None = None            # HIBANA_SPEC_DEPTHS: verify depth per batch bucket, "8:1,16:0" (0: plain decode; unset: HIBANA_SPEC everywhere)
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
-    ngram_draft: str = ""                      # HIBANA_NGRAM_DRAFT: N:L prompt lookup drafts at one request (empty: off)
+    ngram_draft: str = ""                      # HIBANA_NGRAM_DRAFT: N:L prompt lookup drafts at one request (empty or 0: off)
     draft_dir: str | None = None              # HIBANA_DRAFT
     draft_pages: bool | None = None           # HIBANA_DRAFT_PAGES: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_DRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
     draft_budget: int = 0                     # HIBANA_DRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
@@ -196,7 +196,7 @@ class EngineConfig:
         for name, v in (("HIBANA_DRAFT_POOL_GIB", self.draft_pool_gib), ("HIBANA_DRAFT_SSD_GIB", self.draft_ssd_gib)):
             if v < 0:
                 raise ValueError(f"{name}={v}: must be non-negative")
-        if self.ngram_draft:
+        if self.ngram_draft and self.ngram_draft != "0":
             if not re.fullmatch(r"\d+:\d+", self.ngram_draft):
                 raise ValueError(f"HIBANA_NGRAM_DRAFT={self.ngram_draft}: use N:L")
             n, length = (int(v) for v in self.ngram_draft.split(":"))
