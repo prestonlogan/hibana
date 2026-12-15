@@ -71,7 +71,9 @@ def fp8_gemv_quant_rowwise_fast_cuda(x: torch.Tensor, w_q: torch.Tensor, w_scale
     xq, xs = _fast_scratch(x.device)
     if "HIBANA_FP8_GEMV_FAST_CHUNKS" in os.environ:
         chunks = int(os.environ["HIBANA_FP8_GEMV_FAST_CHUNKS"])
+    elif x.shape[0] == 1:
+        chunks = 4 if x.shape[1] == 2048 and w_q.shape[0] >= 12288 else 3
     else:
-        chunks = 3 if x.shape[0] == 1 or x.shape[1] >= 4096 else 4
+        chunks = 8 if x.shape[1] >= 4096 else 4
     per_block = int(os.environ.get("HIBANA_FP8_GEMV_FAST_PER_BLOCK", "2"))
     return _module().fp8_gemv_quant_rowwise_fast(x.contiguous(), w_q, w_scale.reshape(-1).contiguous(), xq, xs, chunks, per_block)
