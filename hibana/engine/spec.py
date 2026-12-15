@@ -177,6 +177,7 @@ class _PrefixConfPolicy:
         self.base_ms = float(os.environ.get("HIBANA_CONF_BASE_MS", "16.0"))
         self.row_ms = float(os.environ.get("HIBANA_CONF_ROW_MS", "2.0"))
         self.leaf_scale = float(os.environ.get("HIBANA_CONF_LEAF_SCALE", "0.85"))
+        self.tail_decay = float(os.environ.get("HIBANA_CONF_DECAY", "0.995"))
         self.shift = [0.0] * k
         self.chosen_depths: dict[int, int] = {}
         self.chosen_leaf_on = 0
@@ -233,7 +234,7 @@ class _PrefixConfPolicy:
             target = 1.0 if accepted > j else 0.0
             self.shift[j] = min(3.0, max(-3.0, self.shift[j] + 0.02 * (target - q_hat[j])))
         for j in range(tested, len(self.shift)):
-            self.shift[j] *= 0.995
+            self.shift[j] *= self.tail_decay
 
     def stats(self) -> dict:
         return {
