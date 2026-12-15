@@ -1356,6 +1356,50 @@ void draft_fill_1seq(torch::Tensor tokens, torch::Tensor positions, torch::Tenso
       table.data_ptr<int32_t>() + row * words, words, last_tok, mask_tok, pos0, base, end, window, static_cast<int>(s));
 }
 
+
+// BF16 silu(gate) * up with the same rounding as the eager elementwise kernels, eight output values per thread.
+__global__ void __launch_bounds__(256) silu_mul_split_bf16_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gu,
+    int64_t vectors, int I) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= vectors) return;
+  const int per_row = I / 8;
+  const int64_t row = idx / per_row;
+  const int off = static_cast<int>(idx % per_row) * 8;
+  const __nv_bfloat16* gate = gu + row * 2 * I + off;
+  const __nv_bfloat16* up = gate + I;
+  uint4 gv = *reinterpret_cast<const uint4*>(gate);
+  uint4 uv = *reinterpret_cast<const uint4*>(up);
+  const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
+  const __nv_bfloat16* upp = reinterpret_cast<const __nv_bfloat16*>(&uv);
+  __nv_bfloat16 ov[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float g = __bfloat162float(gp[i]);
+    const float silu = __bfloat162float(__float2bfloat16_rn(g / (1.0f + __expf(-g))));
+    ov[i] = __float2bfloat16_rn(silu * __bfloat162float(upp[i]));
+  }
+  *reinterpret_cast<uint4*>(out + row * I + off) = *reinterpret_cast<uint4*>(ov);
+}
+
+torch::Tensor silu_mul_split_bf16(torch::Tensor gate_up) {
+  TORCH_CHECK(gate_up.is_cuda() && gate_up.dtype() == at::kBFloat16 && gate_up.is_contiguous(), "gate_up must be contiguous BF16");
+  const int64_t width = gate_up.size(-1);
+  TORCH_CHECK(width % 16 == 0, "gate_up width must be a multiple of 16");
+  const int I = width / 2;
+  auto sizes = gate_up.sizes().vec();
+  sizes.back() = I;
+  auto out = torch::empty(sizes, gate_up.options());
+  const int64_t vectors = out.numel() / 8;
+  const int threads = 256;
+  const int64_t blocks = (vectors + threads - 1) / threads;
+  silu_mul_split_bf16_kernel<<<blocks, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(gate_up.data_ptr()), vectors, I);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_small_gemm", &bf16_small_gemm);
   m.def("route_budget_256", &route_budget_256);
@@ -1370,4 +1414,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fill_verify_1seq", &fill_verify_1seq);
   m.def("draft_fill_1seq", &draft_fill_1seq);
   m.def("fp8_kv_write", &fp8_kv_write);
+  m.def("silu_mul_split_bf16", &silu_mul_split_bf16);
 }

@@ -108,7 +108,7 @@ class SsmFormat:
 
     def __post_init__(self):
         if not any(self.kind in kinds for kinds in SSM_STATES.values()):
-            raise ValueError(f"HIBANA_SSM_STATE must be fp32, int8, int4 or fp16_sr, not {self.kind!r}")
+            raise ValueError(f"HIBANA_SSM_STATE must be fp32, fp16, int8, int4 or fp16_sr, not {self.kind!r}")
         if self.rank is None:
             object.__setattr__(self, "rank", 8 if self.kind == "int4" else 4)
         if self.window not in (8, 16, 32):
@@ -127,8 +127,8 @@ class SsmFormat:
 
     @property
     def dtype(self) -> torch.dtype | None:
-        """The pool's state dtype for an unquantized format (FP16: stochastically rounded by the kernels)."""
-        return None if self.quantized else torch.float16 if self.kind == "fp16_sr" else torch.float32
+        """The pool's state dtype for an unquantized format."""
+        return None if self.quantized else torch.float16 if self.kind in ("fp16_sr", "fp16") else torch.float32
 
     def describe(self) -> str:
         return f"{self.kind}:w{self.window}:r{self.rank}" if self.quantized else self.kind

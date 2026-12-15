@@ -103,3 +103,7 @@ def fill_verify_1seq(drafts: torch.Tensor, new_pages: torch.Tensor,
 def fp8_kv_write(k: torch.Tensor, v: torch.Tensor, pages: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> None:
     """kc[pages[t], 0] = k[t].to(float8_e4m3fn) and the same for v, in one launch (HIBANA_KV_WRITE_FUSED)."""
     module().fp8_kv_write(k, v, pages, kc, vc)
+
+
+def silu_mul_split_bf16(gate_up: torch.Tensor) -> torch.Tensor:
+    return module().silu_mul_split_bf16(gate_up.contiguous())

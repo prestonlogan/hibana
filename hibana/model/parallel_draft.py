@@ -208,31 +208,97 @@ class ParallelDraftModel:
                                     tiles.contiguous(), widths[0], sum(widths))
         return self._kv_cat
 
+    def _fp8_qkv_fused(self, layer):
+        """HIBANA_DRAFT_FP8_FUSE: one FP8 tensor-core projection for a layer's q and packed k|v weights."""
+        if os.environ.get('HIBANA_DRAFT_FP8_FUSE', '0') != '1':
+            return None
+        cache = getattr(self, '_fp8_qkv_cat', None)
+        if cache is None:
+            cache = {}
+            self._fp8_qkv_cat = cache
+        if layer in cache:
+            return cache[layer]
+        p = f'layers.{layer}.self_attn.'
+        q_lin = self.fp8_weights.get(p + 'q_proj.weight')
+        kv_lin = self.fp8_weights.get(p + 'kv')
+        out = None
+        if (q_lin is not None and kv_lin is not None and getattr(q_lin, 'w3', None) is None
+                and getattr(kv_lin, 'w3', None) is None and q_lin.nvfp4 is None and kv_lin.nvfp4 is None
+                and q_lin.weight.shape[1] == kv_lin.weight.shape[1]):
+            q_width, kv_width = q_lin.weight.shape[0], kv_lin.weight.shape[0]
+            if q_width % 16 == 0 and kv_width % 16 == 0:
+                w_cat = torch.cat([q_lin.weight, kv_lin.weight], dim=0).contiguous()
+                scales = torch.cat([q_lin.scale.float().reshape(1), kv_lin.scale.float().reshape(1)]).contiguous()
+                out = (w_cat, scales, q_width, kv_width)
+        cache[layer] = out
+        return out
+
+    def _fp8_kv_batches(self):
+        """HIBANA_DRAFT_FP8_FUSE: the five context k|v projections as three plus two stacked FP8 segments."""
+        if os.environ.get('HIBANA_DRAFT_FP8_FUSE', '0') != '1' or self.layers != 5:
+            return None
+        if hasattr(self, '_fp8_kv_cat'):
+            return self._fp8_kv_cat
+        groups = []
+        for members in ((0, 1, 2), (3, 4)):
+            lins = [self.fp8_weights.get(f'layers.{layer}.self_attn.kv') for layer in members]
+            if not all(lin is not None and lin.nvfp4 is None and getattr(lin, 'w3', None) is None for lin in lins):
+                groups = None
+                break
+            widths = [lin.weight.shape[0] for lin in lins]
+            inputs = [lin.weight.shape[1] for lin in lins]
+            if len(set(widths)) != 1 or len(set(inputs)) != 1 or widths[0] % 16:
+                groups = None
+                break
+            w_cat = torch.cat([lin.weight for lin in lins], dim=0).contiguous()
+            scales = torch.cat([lin.scale.float().reshape(1) for lin in lins]).contiguous()
+            groups.append((members, w_cat, scales, widths[0]))
+        self._fp8_kv_cat = groups
+        return groups
+
+    def _cache_context_kv(self, layer, k, v, positions, cache_pair, pages, *, fused_rope):
+        p = f'layers.{layer}.self_attn.'
+        keys, values = cache_pair
+        k = k.view(-1, self.kv_heads, self.head_dim)
+        v = v.view(-1, self.kv_heads, self.head_dim)
+        if fused_rope and os.environ.get('HIBANA_DRAFT_FUSE') == '1' and k.is_cuda and k.dtype == torch.bfloat16:
+            from hibana.kernels.draft_rope import rms_rotate_bf16
+            rms_rotate_bf16(k, self.weights[p + 'k_norm.weight'], positions, self.cos, self.sin,
+                            values=v, caches=(keys, values), pages=pages)
+        else:
+            k = rms(k, self.weights[p + 'k_norm.weight'])
+            rotate_and_cache(k, v, positions, self.cos, self.sin, (keys, values), pages)
+
     def context_kv(self, hidden, positions, caches, pages):
         cat = self._kv_batch()
         flat = hidden.reshape(-1, hidden.shape[-1])
-        if cat is not None and 1 <= flat.shape[0] <= 16 and flat.dtype == torch.bfloat16 and flat.is_cuda:
+        rows = flat.shape[0]
+        fp8_groups = self._fp8_kv_batches()
+        if fp8_groups is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and flat.shape[1] % 256 == 0:
+            from hibana.engine.config import current
+            if 5 <= rows <= current().trunk_tc_rows:
+                from hibana.kernels import inkling
+                x = flat.contiguous()
+                for members, w_cat, scales, width in fp8_groups:
+                    second = 2 * width if len(members) == 3 else None
+                    out = inkling.qkv(x, w_cat, first=width, second=second, scales=scales)
+                    for j, layer in enumerate(members):
+                        k, v = out[:, j * width:(j + 1) * width].chunk(2, dim=-1)
+                        self._cache_context_kv(layer, k, v, positions, caches[layer], pages, fused_rope=True)
+                return
+        if cat is not None and 1 <= rows <= 16 and flat.dtype == torch.bfloat16 and flat.is_cuda:
             from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc_tiles
             w_pack, sf_pack, tiles, width, total = cat
             out = nvfp4_w4a16_tc_tiles(flat, w_pack, sf_pack, tiles, total)
-            for layer, (keys, values) in enumerate(caches):
-                p = f'layers.{layer}.self_attn.'
+            for layer in range(self.layers):
                 k, v = out[:, layer * width:(layer + 1) * width].chunk(2, dim=-1)
-                k = k.view(-1, self.kv_heads, self.head_dim)
-                v = v.view(-1, self.kv_heads, self.head_dim)
-                if os.environ.get('HIBANA_DRAFT_FUSE') == '1' and k.is_cuda and k.dtype == torch.bfloat16:
-                    from hibana.kernels.draft_rope import rms_rotate_bf16
-                    rms_rotate_bf16(k, self.weights[p + 'k_norm.weight'], positions, self.cos, self.sin,
-                                    values=v, caches=(keys, values), pages=pages)
-                else:
-                    k = rms(k, self.weights[p + 'k_norm.weight'])
-                    rotate_and_cache(k, v, positions, self.cos, self.sin, (keys, values), pages)
+                self._cache_context_kv(layer, k, v, positions, caches[layer], pages, fused_rope=True)
             return
-        for layer, (keys, values) in enumerate(caches):
+        fused_rope = self.precision == 'fp8' and os.environ.get('HIBANA_DRAFT_FP8_FUSE') == '1'
+        for layer in range(self.layers):
             p = f'layers.{layer}.self_attn.'
             k, v = self._linear(hidden, p + 'kv').chunk(2, dim=-1)
-            k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'k_norm.weight'])
-            rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
+            self._cache_context_kv(layer, k, v, positions, caches[layer], pages, fused_rope=fused_rope)
 
     def _prepare_conv(self, hidden, name):
         coefficients = self._bf16_linear(hidden, self.weights[name + '.kernel_projection.weight']).view(*hidden.shape[:-1], 2, 2, self.hidden // 16)
@@ -267,8 +333,21 @@ class ParallelDraftModel:
             residual = hidden
             x, coefficients = self._prepare_conv(x, p + 'attention_conv')
             flat = x.view(-1, self.hidden)
-            q = self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim)
-            k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
+            fused_qkv = self._fp8_qkv_fused(layer)
+            if fused_qkv is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and flat.shape[1] % 256 == 0:
+                from hibana.engine.config import current
+                if 5 <= flat.shape[0] <= current().trunk_tc_rows:
+                    from hibana.kernels import inkling
+                    w_cat, scales, q_width, kv_width = fused_qkv
+                    projected_qkv = inkling.qkv(flat.contiguous(), w_cat, first=q_width, scales=scales)
+                    q = projected_qkv[:, :q_width].view(-1, self.heads, self.head_dim)
+                    k, v = projected_qkv[:, q_width:].chunk(2, dim=-1)
+                else:
+                    q = self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim)
+                    k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
+            else:
+                q = self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim)
+                k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
             k = k.view(-1, self.kv_heads, self.head_dim)
             v = v.view(-1, self.kv_heads, self.head_dim)
             if fuse and q.is_cuda and q.dtype == torch.bfloat16:
@@ -292,8 +371,15 @@ class ParallelDraftModel:
                 x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'])
             residual = hidden
             x, coefficients = self._prepare_conv(x, p + 'mlp_conv')
-            gate, up = self._linear(x, p + 'mlp.gate_up').chunk(2, dim=-1)
-            x = self._linear(F.silu(gate) * up, p + 'mlp.down_proj.weight')
+            gate_up = self._linear(x, p + 'mlp.gate_up')
+            if (os.environ.get('HIBANA_DRAFT_FP8_FUSE') == '1' and self.fp8_weights
+                    and gate_up.is_cuda and gate_up.dtype == torch.bfloat16):
+                from hibana.kernels.flashnext_fast import silu_mul_split_bf16
+                activated = silu_mul_split_bf16(gate_up)
+            else:
+                gate, up = gate_up.chunk(2, dim=-1)
+                activated = F.silu(gate) * up
+            x = self._linear(activated, p + 'mlp.down_proj.weight')
             continuing = layer + 1 < stop
             completing = stop == self.layers and layer == self.layers - 1
             if fuse and (continuing or completing) and x.is_cuda and x.dtype == torch.bfloat16:

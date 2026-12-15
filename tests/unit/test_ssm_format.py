@@ -100,7 +100,7 @@ def test_spec_decoder_requires_the_ring_for_a_quantized_pool():
         SpecDecoder(ex, proposer, "snapshots")
 
 
-def test_fp16_is_nemotrons_and_halves_its_state():
+def test_fp16_formats_half_their_state():
     t = NEMOTRON
     sr = SsmFormat("fp16_sr")
     assert not sr.quantized and sr.layout(t) is None
@@ -112,18 +112,19 @@ def test_fp16_is_nemotrons_and_halves_its_state():
     pool = StatePool(3, torch.device("cpu"), target=t, ssm_format=sr)
     assert pool.ssm_all.dtype == torch.float16 and pool.window is None and pool.bytes_per_slot == sr.state_bytes_per_slot(t)
     assert SsmFormat.from_config(EngineConfig.from_env({"HIBANA_SSM_STATE": "fp16_sr"})) == sr
-    for old in ("fp16", "fp16-rn"):  # no other spelling
-        with pytest.raises(ValueError, match="fp16_sr"):
-            SsmFormat(old)
+    gdn = SsmFormat("fp16")
+    assert gdn.dtype == torch.float16 and gdn.state_bytes_per_slot(DEFAULT_TARGET) < FP32.state_bytes_per_slot(DEFAULT_TARGET)
+    assert StatePool(2, torch.device("cpu"), target=DEFAULT_TARGET, ssm_format=gdn).ssm_all.dtype == torch.float16
+    with pytest.raises(ValueError):
+        SsmFormat("fp16-rn")
 
 
 def test_formats_stay_on_their_recurrence():
-    """FP16 is Mamba-2's (the GDN targets keep their FP32 pools, bit-identical); the windows run on both
-    (`Target.recurrence`, the launcher's table of the same name)."""
+    """FP16 with stochastic rounding is Mamba-2's; plain FP16 and the windows run on both recurrences."""
     from hibana.launch.settings import TARGET_SETTINGS
     from hibana.target import TARGETS
     for gdn in (DEFAULT_TARGET, FLASHNEXT):
-        with pytest.raises(ValueError, match="gdn state is stored as fp32, int8 or int4"):
+        with pytest.raises(ValueError, match="gdn state is stored as fp32, fp16, int8 or int4"):
             SsmFormat("fp16_sr").state_bytes_per_slot(gdn)
         with pytest.raises(ValueError, match="gdn state"):
             StatePool(2, torch.device("cpu"), target=gdn, ssm_format=SsmFormat("fp16_sr"))
