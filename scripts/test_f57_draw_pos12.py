@@ -7,8 +7,22 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
+import triton
+import triton.language as tl
 
 from hibana.kernels import leaf_alts
+
+
+@triton.jit(do_not_specialize=["seed", "offset"])
+def _uniforms(out, seed, offset, W, BLOCK_W: tl.constexpr):
+    w = tl.arange(0, BLOCK_W)
+    tl.store(out + w, tl.rand(seed, offset + w), mask=w < W)
+
+
+def uniforms(seed, offset, width, device):
+    out = torch.empty((1, width), dtype=torch.float32, device=device)
+    _uniforms[(1,)](out.view(-1), seed, offset, width, triton.next_power_of_2(width), num_warps=1)
+    return out
 
 
 def draw_reference(probs, support, tokens, seed, rounds, pos, leaves):
@@ -38,9 +52,17 @@ def check_exact(device):
                     leaf_alts.draw_pos12(probs, support, tokens, seed, rounds, l1, l2, out)
                     want0 = draw_reference(probs, support, tokens, seed, rounds, 0, l1)
                     assert torch.equal(out[:, :l1], want0), (l1, l2, depth, seed, rounds, out, want0)
+                    seed_x0 = (int(seed) ^ leaf_alts.SEED_XOR_POS1) & ((1 << 63) - 1)
+                    u0 = uniforms(seed_x0, leaf_alts.DRAW_STRIDE * int(rounds), width, device)
+                    ref0 = leaf_alts.reference(probs[:, 0].contiguous(), support[:, 0].contiguous(), tokens[:, 0].contiguous(), u0, l1)
+                    assert torch.equal(out[:, :l1], ref0), (l1, l2, depth, seed, rounds, out, ref0)
                     if l2:
                         want1 = draw_reference(probs, support, tokens, seed, rounds, 1, l2)
                         assert torch.equal(out[:, l1:], want1), (l1, l2, depth, seed, rounds, out, want1)
+                        seed_x1 = (int(seed) ^ leaf_alts.SEED_XOR_POS2) & ((1 << 63) - 1)
+                        u1 = uniforms(seed_x1, leaf_alts.DRAW_STRIDE * int(rounds), width, device)
+                        ref1 = leaf_alts.reference(probs[:, 1].contiguous(), support[:, 1].contiguous(), tokens[:, 1].contiguous(), u1, l2)
+                        assert torch.equal(out[:, l1:], ref1), (l1, l2, depth, seed, rounds, out, ref1)
                     cases += 1
     return cases
 
