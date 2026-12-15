@@ -189,6 +189,9 @@ class LeafVerifyGraphs(VerifyGraphs):
         leaf_alts.draw_pos12(probs, support, tokens, 1, 0, self.leaves1, self.leaves2, out)
 
     def capture(self, log=None) -> None:
+        if os.environ.get("HIBANA_QSA_TOPK_CUDA", "0") == "1" and "selecting" in self.variants:
+            from hibana.kernels.qsa.selection import prewarm_cuda_topk
+            prewarm_cuda_topk(self.device)
         self._prewarm_draw_pos12()
         st = self._static(1)
         self._st[1] = st

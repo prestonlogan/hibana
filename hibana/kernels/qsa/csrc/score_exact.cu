@@ -255,13 +255,14 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
   const int t = threadIdx.x, lane = t % 32, warp = t / 32;
   const int64_t row = blockIdx.x;
   const float* srow = scores + row * stride;
+  const int n_vis = min(cols, max(0, static_cast<int>((positions[row] + 1) / RATIO)));
   for (int i = t; i < BINS; i += LT) hist[i] = 0;
   for (int i = t; i < TOP; i += LT) winners[i] = 0;
   for (int i = t; i < WIDTH; i += LT) pages[row * WIDTH + i] = -1;
   if (t == 0) { valid_count = 0; cursor = 0; n_cand = 0; ties_seen = 0; threshold_ties = 0; }
   __syncthreads();
   int mine = 0;
-  for_keys(srow, cols, [&](int, uint32_t key) {
+  for_keys(srow, n_vis, [&](int, uint32_t key) {
     if (key) { ++mine; atomicAdd(hist + (key >> 21), 1u); }
   });
   atomicAdd(&valid_count, mine);
@@ -271,7 +272,7 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
     winners[atomicAdd(&cursor, 1)] = (static_cast<uint64_t>(key) << 32) | (0xffffffffu - g);
   };
   if (valid <= TOP) {
-    for_keys(srow, cols, [&](int g, uint32_t key) { if (key) take(key, g); });
+    for_keys(srow, n_vis, [&](int g, uint32_t key) { if (key) take(key, g); });
   } else {
     // the bin of the 512th key: thread t owns bins 4t..4t+3; suffix sums over threads from the top
     uint32_t own = 0;
@@ -297,7 +298,7 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
     __syncthreads();
     const uint32_t bin = top_bin;
     const bool staged = hist[bin] <= CAP;
-    for_keys(srow, cols, [&](int g, uint32_t key) {
+    for_keys(srow, n_vis, [&](int g, uint32_t key) {
       if (!key) return;
       if ((key >> 21) > bin) take(key, g);
       else if (staged && (key >> 21) == bin) { const int i = atomicAdd(&n_cand, 1); cand[i] = key; cand_index[i] = g; }
@@ -314,7 +315,7 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
         for (int i = t; i < n; i += LT)
           if ((cand[i] & m) == p) atomicAdd(hist + ((cand[i] >> shift) & 255), 1u);
       } else {
-        for_keys(srow, cols, [&](int, uint32_t key) {
+        for_keys(srow, n_vis, [&](int, uint32_t key) {
           if (key && (key & m) == p) atomicAdd(hist + ((key >> shift) & 255), 1u);
         });
       }
@@ -340,16 +341,16 @@ __global__ __launch_bounds__(LT) void topk_long_kernel(
       for (int i = t; i < n; i += LT)
         if (cand[i] > threshold || (!cut && cand[i] == threshold)) take(cand[i], cand_index[i]);
     } else {
-      for_keys(srow, cols, [&](int g, uint32_t key) {
+      for_keys(srow, n_vis, [&](int g, uint32_t key) {
         if ((key >> 21) == bin && (key > threshold || (!cut && key == threshold))) take(key, g);
       });
     }
     if (cut) {
       // the first `remaining` ties in group order
       const int need = remaining;
-      for (int first = 0; first < cols; first += LT) {
+      for (int first = 0; first < n_vis; first += LT) {
         const int g = first + t;
-        const bool equal = g < cols && score_key(srow[g]) == threshold;
+        const bool equal = g < n_vis && score_key(srow[g]) == threshold;
         const uint32_t ballot = __ballot_sync(0xffffffff, equal);
         if (lane == 0) warp_sum[warp] = __popc(ballot);
         __syncthreads();

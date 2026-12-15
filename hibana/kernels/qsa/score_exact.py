@@ -8,6 +8,7 @@ length: the 512 largest by score, then ascending group index, which is the order
 `_assemble_kernel` does. The kernels and their design: README.md.
 """
 from functools import lru_cache
+import hashlib
 from pathlib import Path
 
 import torch
@@ -21,8 +22,9 @@ TILE = 64  # query rows per score block
 def load_exact_scorer():
     """Compiled for SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
     import tvm_ffi.cpp
-    return tvm_ffi.cpp.load('qsa_score_exact', sources=str(Path(__file__).parent / 'csrc/score_exact.cu'),
-                            extra_cuda_cflags=CUDA_FLAGS)
+    src = Path(__file__).parent / 'csrc/score_exact.cu'
+    revision = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    return tvm_ffi.cpp.load(f'qsa_score_exact_{revision}', sources=str(src), extra_cuda_cflags=CUDA_FLAGS)
 
 
 def supported(q: torch.Tensor, aux: torch.Tensor, ratio: int, budget: int) -> bool:

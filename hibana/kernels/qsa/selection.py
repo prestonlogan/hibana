@@ -13,6 +13,8 @@ entries first, as `FlashNextIndexer.select`
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -40,10 +42,14 @@ def _fold(x, G: tl.constexpr, N: tl.constexpr):
 
 @triton.jit
 def _score_kernel(Q, Aux, Table, Base, Pos, Out, stride_qr, stride_qh, stride_page, key_offset, stride_or, gcap, scale,
-                  RATIO: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, BLOCK_G: tl.constexpr):
+                  RATIO: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, BLOCK_G: tl.constexpr,
+                  SKIP_TAIL: tl.constexpr):
     row = tl.program_id(0)
     g = tl.program_id(1) * BLOCK_G + tl.arange(0, BLOCK_G)
     visible = (tl.load(Pos + row).to(tl.int32) + 1) // RATIO
+    if SKIP_TAIL:
+        if tl.program_id(1) * BLOCK_G >= visible:
+            return
     live = g < visible
     out = tl.full((BLOCK_G,), float("-inf"), tl.float32)
     if tl.program_id(1) * BLOCK_G < visible:
@@ -77,7 +83,7 @@ def _score_kernel(Q, Aux, Table, Base, Pos, Out, stride_qr, stride_qh, stride_pa
 
 
 def score_groups(q: torch.Tensor, aux: torch.Tensor, table: torch.Tensor, base: torch.Tensor, positions: torch.Tensor,
-                 ratio: int, gcap: int, scale: float) -> torch.Tensor:
+                 ratio: int, gcap: int, scale: float, skip_tail: bool = False) -> torch.Tensor:
     """q [R, H, D] (normed, rotated); aux [pages, 2, D] (row 1: compressed keys); table flat int32
     page ids; base [R] offsets of each row's sequence in `table`; positions [R]. Returns [R, gcap] fp32."""
     rows, heads, dim = q.shape
@@ -87,8 +93,19 @@ def score_groups(q: torch.Tensor, aux: torch.Tensor, table: torch.Tensor, base: 
     block = 64
     _score_kernel[(rows, triton.cdiv(gcap, block))](
         q, aux, table, base, positions, out, q.stride(0), q.stride(1), aux.stride(0), aux.stride(1), out.stride(0), gcap, scale,
-        RATIO=ratio, HEADS=heads, DIM=dim, BLOCK_G=block, num_warps=4)
+        RATIO=ratio, HEADS=heads, DIM=dim, BLOCK_G=block, SKIP_TAIL=skip_tail, num_warps=4)
     return out
+
+
+def cuda_topk_enabled(q: torch.Tensor, ratio: int, budget: int) -> bool:
+    return (os.environ.get("HIBANA_QSA_TOPK_CUDA", "0") == "1" and (ratio, budget) == (4, 2048)
+            and q.is_cuda and torch.cuda.get_device_capability(q.device) == (12, 1))
+
+
+def prewarm_cuda_topk(device: torch.device) -> None:
+    if os.environ.get("HIBANA_QSA_TOPK_CUDA", "0") == "1" and torch.cuda.get_device_capability(device) == (12, 1):
+        from hibana.kernels.qsa.score_exact import load_exact_scorer
+        load_exact_scorer()
 
 
 @triton.jit
@@ -136,6 +153,18 @@ kernel (`_assemble_kernel`). `chunk`: rows scored and ranked per
     width = budget + ratio - 1
     top = min(budget // ratio, gcap)
     positions = positions.long()
+    if cuda_topk_enabled(q, ratio, budget):
+        from hibana.kernels.qsa.score_exact import load_exact_scorer
+        module = load_exact_scorer()
+        table32 = table.to(torch.int32).contiguous()
+        base64 = base.to(torch.int64).contiguous()
+        positions64 = positions.to(torch.int64).contiguous()
+        scores = score_groups(q, aux, table32, base64, positions64, ratio, gcap, scale, skip_tail=True)
+        pages = torch.empty((rows, width), dtype=torch.int32, device=device)
+        counts = torch.empty((rows,), dtype=torch.int32, device=device)
+        if rows:
+            module.topk_pages_long(scores, table32, base64, positions64, pages, counts)
+        return pages, counts
     if top:
         step = rows if chunk is None else chunk
         if step >= rows:

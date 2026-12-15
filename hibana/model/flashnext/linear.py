@@ -9,6 +9,7 @@ module's quantization moves the logits, `profiling/flashnext_quant.py`)."""
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -171,7 +172,16 @@ class TrunkLinear:
             return out.reshape(*x.shape[:-1], self.out_features)
         flat = flat.contiguous()
         rowwise = self.scale.ndim == 2 and self.scale.shape[0] > 1
-        if rows <= GEMV_MAX_ROWS and k % 512 == 0 and k <= 8192:  # the CUDA GEMV kernel's shape rule
+        if (os.environ.get("HIBANA_TRUNK_INKLING_GEMV", "0") == "1" and 1 <= rows <= GEMV_MAX_ROWS
+                and self.scale is not None and self.weight.dtype == torch.float8_e4m3fn and k % 256 == 0 and k <= 24576
+                and self.out_features % 16 == 0 and flat.is_cuda and flat.dtype == torch.bfloat16):
+            if act == fk.ACT_SILU:
+                flat = torch.nn.functional.silu(flat)
+            elif act == fk.ACT_SILU_MUL:
+                flat = fk.silu_mul(flat)
+            from hibana.kernels import inkling
+            out = inkling.gemv(flat.contiguous(), self.weight, scales=self.scale.reshape(-1))
+        elif rows <= GEMV_MAX_ROWS and k % 512 == 0 and k <= 8192:  # the CUDA GEMV kernel's shape rule
             # decode rows: the GEMV quantizes its input itself (one launch; the bits of quant_fp8_small + fp8_gemv_cuda)
             from hibana.kernels.fp8_gemv_cuda import fp8_gemv_quant_cuda, fp8_gemv_quant_rowwise_cuda
             if act == fk.ACT_SILU:

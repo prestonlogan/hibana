@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import os
 import torch
 
 from hibana.engine import graph_set
@@ -112,6 +113,9 @@ class VerifyGraphs:
                                         st["host_last_page_len"], causal=True, guard=False, page_size=1)  # graph-bound buffers
 
     def capture(self, log=None) -> None:
+        if os.environ.get("HIBANA_QSA_TOPK_CUDA", "0") == "1" and "selecting" in self.variants:
+            from hibana.kernels.qsa.selection import prewarm_cuda_topk
+            prewarm_cuda_topk(self.device)
         for b in self.sizes:
             st = self._static(b)
             self._st[b] = st

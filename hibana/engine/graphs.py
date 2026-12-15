@@ -12,6 +12,7 @@ replay (host side) and run() is inside the graph.
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -100,6 +101,9 @@ class DecodeGraphs:
 
     def capture(self, log=print) -> None:
         import flashinfer
+        if os.environ.get("HIBANA_QSA_TOPK_CUDA", "0") == "1" and "selecting" in self.variants:
+            from hibana.kernels.qsa.selection import prewarm_cuda_topk
+            prewarm_cuda_topk(self.device)
         for b in self.sizes:
             st = self._make_static(b)
             self._static[b] = st

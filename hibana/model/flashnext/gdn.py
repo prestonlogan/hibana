@@ -4,9 +4,11 @@ and a sigmoid output gate (`output_gate_type`)."""
 
 from __future__ import annotations
 
+import os
+
 import torch
 
-_SIDE_FIX = __import__("os").environ.get("HIBANA_GDN_SIDE_FIX", "0") == "1"
+_SIDE_FIX = os.environ.get("HIBANA_GDN_SIDE_FIX", "0") == "1"
 
 from hibana.kernels.fla.layernorm_gated import rms_norm_gated
 from hibana.model.flashnext.linear import TrunkLinear
@@ -33,7 +35,7 @@ class FlashNextGdn(GatedDeltaNet):
         # a), whole heads of each, so a value head stays with its key head; out_proj is row-parallel.
         qkv_heads = ColumnParallel((self.key_dim, self.key_dim, self.value_dim))
         v_heads = ColumnParallel((self.num_v_heads,))
-        if precision == "nvfp4":
+        if precision == "nvfp4" or (precision == "fp8" and os.environ.get("HIBANA_GDN_FUSE_QKVZ", "0") == "1"):
             self.in_qkvz = TrunkLinear.load(w, [f"{prefix}.in_proj_qkv.weight", f"{prefix}.in_proj_z.weight"], device, precision,
                                             ColumnParallel((self.key_dim, self.key_dim, self.value_dim, self.value_dim)))
             self.in_qkv = None
