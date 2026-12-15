@@ -177,7 +177,19 @@ class LeafVerifyGraphs(VerifyGraphs):
                 side.qsa_members[s + l1:, -1].copy_(st["leaf_pages"][l1:])
                 side.qsa_writes[s + l1:].copy_(torch.where(side.qsa_writes[2:3] != 0, st["leaf_pages"][l1:], zero[l1:]))
 
+    def _prewarm_draw_pos12(self) -> None:
+        from hibana.kernels import leaf_alts
+        width = int(getattr(self.spec.proposer, "sample_width", 0))
+        if width <= 0:
+            return
+        probs = ((torch.arange(width, dtype=torch.float32, device=self.device) + 1) / (width + 1)).view(1, 1, width).expand(1, 2, width).contiguous()
+        support = torch.arange(width, dtype=torch.int64, device=self.device).view(1, 1, width).expand(1, 2, width).contiguous()
+        tokens = torch.zeros((1, max(2, self.s_len)), dtype=torch.int64, device=self.device)
+        out = torch.zeros((1, self.leaves), dtype=torch.int64, device=self.device)
+        leaf_alts.draw_pos12(probs, support, tokens, 1, 0, self.leaves1, self.leaves2, out)
+
     def capture(self, log=None) -> None:
+        self._prewarm_draw_pos12()
         st = self._static(1)
         self._st[1] = st
         self._plan(st, [torch.zeros(self.s_len + 1, dtype=torch.int32, device=self.device)])

@@ -27,7 +27,7 @@ SEED_XOR_POS2 = 0x4C45414632323232  # disjoint Philox keys for position-two leaf
 DRAW_STRIDE = 32  # leaf draws never overlap the draft/verify stream's ROUND_STRIDE = 64 offsets
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["QS0", "SS0", "YS0"])
 def _draw(q, support, drafts, rng, out, QS0, SS0, YS0, W, L: tl.constexpr, BLOCK_W: tl.constexpr):
     row = tl.program_id(0)
     w = tl.arange(0, BLOCK_W)
@@ -62,7 +62,7 @@ def draw(q0: torch.Tensor, support0: torch.Tensor, drafts0: torch.Tensor, rng: t
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seed1", "seed2", "offset", "QS1", "SS1", "YS0"])
 def _draw_pos12(q, support, drafts, seed1, seed2, offset, out, QS1, SS1, YS0, W,
                 L1: tl.constexpr, L2: tl.constexpr, BLOCK_W: tl.constexpr):
     pos = tl.program_id(0)
