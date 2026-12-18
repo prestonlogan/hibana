@@ -328,11 +328,12 @@ class StateManager:
         pending = req.reservation
         if pending is None or not 1 <= count <= len(pending.ids):
             raise ValueError("commit outside reservation")
-        if (ssm is None) != (conv is None):
-            raise ValueError("recurrent commit needs both SSM and conv state")
+        if ssm is not None and conv is None:
+            raise ValueError("recurrent commit needs conv state when ssm is provided")
         pages = pending.full_pages if count == len(pending.ids) and pending.full_pages is not None else torch.cat([req.pages, pending.pages[:count]])
         if ssm is not None:
             self.recurrent.ssm_all[:, req.slot].copy_(ssm)
+        if conv is not None:
             self.recurrent.conv_all[:, req.slot].copy_(conv)
             for name, value in (aux or {}).items():
                 self.recurrent.aux[name][req.slot].copy_(value)

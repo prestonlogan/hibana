@@ -216,8 +216,7 @@ class Bf16Linear:
         self.shard = shard
         self.w3 = None
         use_nf11 = (os.environ.get("HIBANA_NEMOCHONK_NF11", "0") == "1"
-                    and use_nf12 and self.weight.is_cuda and self.weight.shape[1] % 1024 == 0
-                    and self.weight.shape[0] <= 65536)
+                    and use_nf12 and self.weight.is_cuda and self.weight.shape[1] % 1024 == 0)
         if use_nf11:
             from hibana.kernels import nf11 as nf11_mod
             self.nf11 = nf11_mod.pack(self.weight)

@@ -197,11 +197,14 @@ class Nemochonk:
             from hibana.model.nemochonk.gdp import gated_rms_norm_after_gate
             for blk in self.layers:
                 if hasattr(blk.mixer, "conv_weight"):
-                    _cm = torch.zeros((blk.mixer.conv_dim, 64), dtype=torch.bfloat16, device=self.device)
                     _cs = torch.zeros((1, blk.mixer.conv_dim, 3), dtype=torch.bfloat16, device=self.device)
                     _ci = torch.tensor([0], dtype=torch.int32, device=self.device)
-                    _cu = torch.tensor([0, 64], dtype=torch.int32, device=self.device)
-                    _ = causal_conv1d_fn(_cm, blk.mixer.conv_weight, activation="silu", conv_states=_cs, has_initial_state=torch.tensor([False], device=self.device), cache_indices=_ci, query_start_loc=_cu, seq_lens_cpu=[64])
+                    for _tc in (64, 3584):
+                        _cm = torch.zeros((blk.mixer.conv_dim, _tc), dtype=torch.bfloat16, device=self.device)
+                        _cu = torch.tensor([0, _tc], dtype=torch.int32, device=self.device)
+                        _ = causal_conv1d_fn(_cm, blk.mixer.conv_weight, activation="silu", conv_states=_cs, has_initial_state=torch.tensor([False], device=self.device), cache_indices=_ci, query_start_loc=_cu, seq_lens_cpu=[_tc])
+                        del _cm, _cu
+                    _cm = _cu = None
                     _ = gated_rms_norm_after_gate(torch.zeros((64, 24, 64), dtype=torch.bfloat16, device=self.device).reshape(-1, 64), torch.zeros((64 * 24, 64), dtype=torch.bfloat16, device=self.device), blk.mixer.o_norm_w[:64], 1e-5, 64)
                     del _cm, _cs, _ci, _cu
                     break

@@ -304,10 +304,188 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> nf11_pack(torch::Tensor 
   return {packed, esc, seg_esc};
 }
 
+// Zero-spill NF11 for large N (e.g. lm_head at M=4): decodes 8 weights into float wj[8], then streams X from L1.
+template <int M, int SPLIT, int RPB>
+__global__ __launch_bounds__(SPLIT * RPB * 32) void nf11_nospill_sp3_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ esc,
+    const uint32_t* __restrict__ seg_esc,
+    uint16_t* __restrict__ out,
+    int N, int K, int n_segs, uint32_t e_base) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int local_row = warp / SPLIT;
+  const int part = warp % SPLIT;
+  const int row = blockIdx.x * RPB + local_row;
+  const int safe_row = row < N ? row : (N - 1);
+  const uint32_t lane_mask = (1u << lane) - 1u;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  for (int seg = part; seg < n_segs; seg += SPLIT) {
+    const uint8_t* sp = packed + (static_cast<int64_t>(safe_row) * n_segs + seg) * SEG_BYTES;
+    const uint8_t* esc_p = esc + seg_esc[static_cast<int64_t>(safe_row) * n_segs + seg];
+    const uint4 sm0 = __ldcs(reinterpret_cast<const uint4*>(sp) + lane);
+    const uint4 sm1 = __ldcs(reinterpret_cast<const uint4*>(sp + 512) + lane);
+    const uint32_t e0 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1024) + lane);
+    const uint32_t e1 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1152) + lane);
+    const uint32_t e2 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1280) + lane);
+    const uint32_t e24[4] = {
+      e0 & 0xFFFFFFu,
+      (e0 >> 24) | ((e1 & 0xFFFFu) << 8),
+      (e1 >> 16) | ((e2 & 0xFFu) << 16),
+      e2 >> 8,
+    };
+    const uint32_t sm_w[8] = {sm0.x, sm0.y, sm0.z, sm0.w, sm1.x, sm1.y, sm1.z, sm1.w};
+#pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      const int col_base = seg * SEG_VALS + (ch << 8) + (lane << 3);
+      if (col_base >= K) break;
+      const uint32_t ec = e24[ch];
+      float wj[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t c = (ec >> (3 * j)) & 7u;
+        const uint32_t mask = __ballot_sync(0xffffffffu, c == 7u);
+        uint32_t exp8 = e_base + c;
+        if (mask) {
+          if (c == 7u) exp8 = __ldg(esc_p + __popc(mask & lane_mask));
+          esc_p += __popc(mask);
+        }
+        const uint32_t sw = sm_w[ch * 2 + (j >> 2)];
+        const uint32_t sm_j = (sw >> (8 * (j & 3))) & 0xFFu;
+        wj[j] = bf16_bits_to_float(((sm_j & 0x80u) << 8) | (exp8 << 7) | (sm_j & 0x7Fu));
+      }
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K + col_base));
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const float2 f0 = __bfloat1622float2(x2[0]);
+        const float2 f1 = __bfloat1622float2(x2[1]);
+        const float2 f2 = __bfloat1622float2(x2[2]);
+        const float2 f3 = __bfloat1622float2(x2[3]);
+        acc[m] = fmaf(wj[0], f0.x, fmaf(wj[1], f0.y, acc[m]));
+        acc[m] = fmaf(wj[2], f1.x, fmaf(wj[3], f1.y, acc[m]));
+        acc[m] = fmaf(wj[4], f2.x, fmaf(wj[5], f2.y, acc[m]));
+        acc[m] = fmaf(wj[6], f3.x, fmaf(wj[7], f3.y, acc[m]));
+      }
+    }
+  }
+  __shared__ float partial[RPB][SPLIT][M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    float v = acc[m];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) partial[local_row][part][m] = v;
+  }
+  __syncthreads();
+  if (part == 0 && lane < M && row < N) {
+    float v = 0.f;
+#pragma unroll
+    for (int p = 0; p < SPLIT; ++p) v += partial[local_row][p][lane];
+    out[static_cast<int64_t>(lane) * N + row] = __bfloat16_as_ushort(__float2bfloat16(v));
+  }
+}
+
+// Zero-spill SPLIT=1 NF11 for M = 5..8 (zero __syncthreads(), zero smem; -1.84ms on GDP M=8 and -0.54ms on lm_head M=8!)
+template <int M, int RPB>
+__global__ __launch_bounds__(RPB * 32) void nf11_sp1_nospill_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ esc,
+    const uint32_t* __restrict__ seg_esc,
+    uint16_t* __restrict__ out,
+    int N, int K, int n_segs, uint32_t e_base) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * RPB + warp;
+  if (row >= N) return;
+  const uint32_t lane_mask = (1u << lane) - 1u;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  for (int seg = 0; seg < n_segs; ++seg) {
+    const uint8_t* sp = packed + (static_cast<int64_t>(row) * n_segs + seg) * SEG_BYTES;
+    const uint8_t* esc_p = esc + seg_esc[static_cast<int64_t>(row) * n_segs + seg];
+    const uint4 sm0 = __ldcs(reinterpret_cast<const uint4*>(sp) + lane);
+    const uint4 sm1 = __ldcs(reinterpret_cast<const uint4*>(sp + 512) + lane);
+    const uint32_t e0 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1024) + lane);
+    const uint32_t e1 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1152) + lane);
+    const uint32_t e2 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1280) + lane);
+    const uint32_t e24[4] = {
+      e0 & 0xFFFFFFu,
+      (e0 >> 24) | ((e1 & 0xFFFFu) << 8),
+      (e1 >> 16) | ((e2 & 0xFFu) << 16),
+      e2 >> 8,
+    };
+    const uint32_t sm_w[8] = {sm0.x, sm0.y, sm0.z, sm0.w, sm1.x, sm1.y, sm1.z, sm1.w};
+#pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      const int col_base = seg * SEG_VALS + (ch << 8) + (lane << 3);
+      if (col_base >= K) break;
+      const uint32_t ec = e24[ch];
+      float wj[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t c = (ec >> (3 * j)) & 7u;
+        const uint32_t mask = __ballot_sync(0xffffffffu, c == 7u);
+        uint32_t exp8 = e_base + c;
+        if (mask) {
+          if (c == 7u) exp8 = __ldg(esc_p + __popc(mask & lane_mask));
+          esc_p += __popc(mask);
+        }
+        const uint32_t sw = sm_w[ch * 2 + (j >> 2)];
+        const uint32_t sm_j = (sw >> (8 * (j & 3))) & 0xFFu;
+        wj[j] = bf16_bits_to_float(((sm_j & 0x80u) << 8) | (exp8 << 7) | (sm_j & 0x7Fu));
+      }
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K + col_base));
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const float2 f0 = __bfloat1622float2(x2[0]);
+        const float2 f1 = __bfloat1622float2(x2[1]);
+        const float2 f2 = __bfloat1622float2(x2[2]);
+        const float2 f3 = __bfloat1622float2(x2[3]);
+        acc[m] = fmaf(wj[0], f0.x, fmaf(wj[1], f0.y, acc[m]));
+        acc[m] = fmaf(wj[2], f1.x, fmaf(wj[3], f1.y, acc[m]));
+        acc[m] = fmaf(wj[4], f2.x, fmaf(wj[5], f2.y, acc[m]));
+        acc[m] = fmaf(wj[6], f3.x, fmaf(wj[7], f3.y, acc[m]));
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    float v = acc[m];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) out[static_cast<int64_t>(m) * N + row] = __bfloat16_as_ushort(__float2bfloat16(v));
+  }
+}
+
 template <int M>
 void launch_split(
     const uint16_t* xp, const uint8_t* pp, const uint8_t* ep, const uint32_t* rp, uint16_t* op,
     int N, int K, int n_segs, uint32_t eb, cudaStream_t stream) {
+  if constexpr (M >= 5) {
+    if (N >= 8192) {
+      dim3 grid((N + 3) / 4);
+      nf11_sp1_nospill_kernel<M, 4><<<grid, 128, 0, stream>>>(xp, pp, ep, rp, op, N, K, n_segs, eb);
+      return;
+    }
+  }
+  if constexpr (M == 4) {
+    if (N >= 65536 && n_segs == 3) {
+      dim3 grid((N + 1) / 2);
+      nf11_nospill_sp3_kernel<4, 3, 2><<<grid, 3 * 2 * 32, 0, stream>>>(xp, pp, ep, rp, op, N, K, n_segs, eb);
+      return;
+    }
+  }
   dim3 grid((N + ROWS_PER_BLK - 1) / ROWS_PER_BLK);
   if (n_segs == 3) {
     nf11_v3_gemv_kernel<M, 3><<<grid, 3 * ROWS_PER_BLK * 32, 0, stream>>>(xp, pp, ep, rp, op, N, K, n_segs, eb);

@@ -766,7 +766,10 @@ class SpecDecoder:
             # The last emitted token is still unprocessed. Commit exactly the
             # inputs that produced the visible outputs, including early stops.
             if replay is None:
-                ex.state.commit(r, count, ssm=self.inter_ssm_all[:, i, count - 1],
+                # NemoChonk GDP verify writes step (s_len - 1) directly into state_pool[slot] -> skip copy when count == s_len!
+                _skip_ssm = (count == s_len and getattr(ex.target, "recurrence", "") == "gdp")
+                ex.state.commit(r, count,
+                                ssm=None if _skip_ssm else self.inter_ssm_all[:, i, count - 1],
                                 conv=self.conv_windows_all[:, i, count - 1],
                                 aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
             for j, tok in enumerate(emitted):

@@ -188,9 +188,14 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
     }
 
     if (inter_ssm && scratch >= 0) {
-      const int step_idx = t - t0;
-      const int64_t irow = ((((int64_t)scratch * inter_steps + step_idx) * heads) + head) * V + v_idx;
-      store_row_coal(inter_ssm + irow * K, h, sl);
+      if (t + 1 < t1) {
+        const int step_idx = t - t0;
+        const int64_t irow = ((((int64_t)scratch * inter_steps + step_idx) * heads) + head) * V + v_idx;
+        store_row_coal(inter_ssm + irow * K, h, sl);
+      } else {
+        // Final verify step (count == s_len) written directly into committed state_pool[slot] -> zero-copy commit!
+        store_row_coal(state + state_row * K, h, sl);
+      }
     }
     __syncthreads();
   }
