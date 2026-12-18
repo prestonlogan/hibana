@@ -185,12 +185,17 @@ class Nemochonk:
                                 _ = lin(torch.zeros((wm, lin.in_features), dtype=torch.bfloat16, device=self.device))
             for blk in self.layers:
                 if isinstance(blk.mlp, NemochonkMoe):
-                    for wm in (64, 257):
+                    for wm in (64, 257, 3584):
                         _w_x = torch.zeros((wm, blk.mlp.experts.latent), dtype=torch.bfloat16, device=self.device)
                         _w_id = torch.zeros((wm, blk.mlp.topk), dtype=torch.int32, device=self.device)
                         _w_wt = torch.zeros((wm, blk.mlp.topk), dtype=torch.float32, device=self.device)
                         _ = blk.mlp.experts._prefill_grouped(_w_x, _w_id, _w_wt)
                         del _w_x, _w_id, _w_wt
+                    break
+            for blk in self.layers:
+                if hasattr(blk.mixer, "wqkv_gate_db"):
+                    _ = blk.mixer.wqkv_gate_db(torch.zeros((3584, 3072), dtype=torch.bfloat16, device=self.device))
+                    _ = blk.mixer.wo(torch.zeros((3584, 1536), dtype=torch.bfloat16, device=self.device))
                     break
             # Warm causal_conv1d_fn prefill path + gated_rms_norm_after_gate
             from hibana.kernels.conv1d import causal_conv1d_fn

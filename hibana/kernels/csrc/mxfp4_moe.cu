@@ -203,6 +203,33 @@ __device__ __forceinline__ void dot32_dense2(const uint4 w4, float scale, const 
   a0 += s0 * scale; a1 += s1 * scale;
 }
 
+__device__ __forceinline__ void dot32_dense3(const uint4 w4, float scale, const uint4* xp0, const uint4* xp1, const uint4* xp2, float& a0, float& a1, float& a2) {
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+  const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const Unpacked8 u = unpack8_e2m1(ws[j]);
+    s0 += dot8_unpacked(u, xp0[j]);
+    s1 += dot8_unpacked(u, xp1[j]);
+    s2 += dot8_unpacked(u, xp2[j]);
+  }
+  a0 += s0 * scale; a1 += s1 * scale; a2 += s2 * scale;
+}
+
+__device__ __forceinline__ void dot32_dense4(const uint4 w4, float scale, const uint4* xp0, const uint4* xp1, const uint4* xp2, const uint4* xp3, float& a0, float& a1, float& a2, float& a3) {
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const Unpacked8 u = unpack8_e2m1(ws[j]);
+    s0 += dot8_unpacked(u, xp0[j]);
+    s1 += dot8_unpacked(u, xp1[j]);
+    s2 += dot8_unpacked(u, xp2[j]);
+    s3 += dot8_unpacked(u, xp3[j]);
+  }
+  a0 += s0 * scale; a1 += s1 * scale; a2 += s2 * scale; a3 += s3 * scale;
+}
+
 __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x,          // [M, 768]
     const int32_t* __restrict__ uniq_experts,     // [pairs]
@@ -278,13 +305,9 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const uint4* x1 = reinterpret_cast<const uint4*>(x + (int64_t)(p1 / topk) * 768);
     const uint4* x2 = reinterpret_cast<const uint4*>(x + (int64_t)(p2 / topk) * 768);
     float a0 = 0.f, a1 = 0.f, a2 = 0.f;
-#pragma unroll
-    for (int step = 0; step < 3; ++step) {
-      const int blk = sub_lane + step * 8;
-      const uint4 w4 = __ldcs(w_row + blk);
-      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
-      dot32_multi3(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, a0, a1, a2);
-    }
+    dot32_dense3(w0, sc0, x0 + sub_lane * 4, x1 + sub_lane * 4, x2 + sub_lane * 4, a0, a1, a2);
+    dot32_dense3(w1v, sc1, x0 + (sub_lane + 8) * 4, x1 + (sub_lane + 8) * 4, x2 + (sub_lane + 8) * 4, a0, a1, a2);
+    dot32_dense3(w2v, sc2, x0 + (sub_lane + 16) * 4, x1 + (sub_lane + 16) * 4, x2 + (sub_lane + 16) * 4, a0, a1, a2);
     a0 += __shfl_down_sync(0xffffffffu, a0, 4, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 2, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 1, 8);
     a1 += __shfl_down_sync(0xffffffffu, a1, 4, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 2, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 1, 8);
     a2 += __shfl_down_sync(0xffffffffu, a2, 4, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 2, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 1, 8);
@@ -303,13 +326,9 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const uint4* x2 = reinterpret_cast<const uint4*>(x + (int64_t)(p2 / topk) * 768);
     const uint4* x3 = reinterpret_cast<const uint4*>(x + (int64_t)(p3 / topk) * 768);
     float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-#pragma unroll
-    for (int step = 0; step < 3; ++step) {
-      const int blk = sub_lane + step * 8;
-      const uint4 w4 = __ldcs(w_row + blk);
-      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
-      dot32_multi4_exact(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, x3 + blk * 4, a0, a1, a2, a3);
-    }
+    dot32_dense4(w0, sc0, x0 + sub_lane * 4, x1 + sub_lane * 4, x2 + sub_lane * 4, x3 + sub_lane * 4, a0, a1, a2, a3);
+    dot32_dense4(w1v, sc1, x0 + (sub_lane + 8) * 4, x1 + (sub_lane + 8) * 4, x2 + (sub_lane + 8) * 4, x3 + (sub_lane + 8) * 4, a0, a1, a2, a3);
+    dot32_dense4(w2v, sc2, x0 + (sub_lane + 16) * 4, x1 + (sub_lane + 16) * 4, x2 + (sub_lane + 16) * 4, x3 + (sub_lane + 16) * 4, a0, a1, a2, a3);
     a0 += __shfl_down_sync(0xffffffffu, a0, 4, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 2, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 1, 8);
     a1 += __shfl_down_sync(0xffffffffu, a1, 4, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 2, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 1, 8);
     a2 += __shfl_down_sync(0xffffffffu, a2, 4, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 2, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 1, 8);
@@ -323,7 +342,7 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     return;
   }
 
-  // General case cnt >= 5: process 4 pairs at a time in registers
+  // General case cnt >= 5: reuse prefetched w0, w1v, w2v & sc0, sc1, sc2 in registers (ZERO duplicate HBM reads!)
   for (int c0 = 0; c0 < cnt; c0 += 4) {
     const int valid = (cnt - c0) < 4 ? (cnt - c0) : 4;
     const int p0 = up_base[c0];
@@ -335,13 +354,9 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const uint4* x2 = reinterpret_cast<const uint4*>(x + (int64_t)(p2 / topk) * 768);
     const uint4* x3 = reinterpret_cast<const uint4*>(x + (int64_t)(p3 / topk) * 768);
     float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-#pragma unroll
-    for (int step = 0; step < 3; ++step) {
-      const int blk = sub_lane + step * 8;
-      const uint4 w4 = __ldg(w_row + blk);
-      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
-      dot32_multi4(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, x3 + blk * 4, valid, a0, a1, a2, a3);
-    }
+    dot32_multi4(w0, sc0, x0 + sub_lane * 4, x1 + sub_lane * 4, x2 + sub_lane * 4, x3 + sub_lane * 4, valid, a0, a1, a2, a3);
+    dot32_multi4(w1v, sc1, x0 + (sub_lane + 8) * 4, x1 + (sub_lane + 8) * 4, x2 + (sub_lane + 8) * 4, x3 + (sub_lane + 8) * 4, valid, a0, a1, a2, a3);
+    dot32_multi4(w2v, sc2, x0 + (sub_lane + 16) * 4, x1 + (sub_lane + 16) * 4, x2 + (sub_lane + 16) * 4, x3 + (sub_lane + 16) * 4, valid, a0, a1, a2, a3);
     a0 += __shfl_down_sync(0xffffffffu, a0, 4, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 2, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 1, 8);
     a1 += __shfl_down_sync(0xffffffffu, a1, 4, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 2, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 1, 8);
     a2 += __shfl_down_sync(0xffffffffu, a2, 4, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 2, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 1, 8);
