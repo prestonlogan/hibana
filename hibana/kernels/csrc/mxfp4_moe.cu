@@ -1,7 +1,7 @@
 // Native SM121 MXFP4 (E2M1 + UE8M0/32) distinct-expert MoE kernel for NemoChonk-Nano.
-// Exact published MXFP4 weights, fused clamped_relu2(16.0), CUDA-graph safe for M <= 32.
-// O(pairs) shared-memory expert grouping; reads each distinct expert ONCE across all tokens in the batch
-// using streaming uint4 loads and hardware PTX cvt.rn.f16x2.e2m1x2.
+// Exact published MXFP4 weights, exact BF16-rounded clamped_relu2(16.0), CUDA-graph safe for M <= 32.
+// Zero-spill register-tiled fast paths for cnt==1, cnt==2, cnt<=4 (and 4-at-a-time chunking for cnt>4),
+// pre-dequantized E2M1 weights reused across all tokens sharing an expert, 128-bit coalesced loads on x.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,47 +12,101 @@
 
 namespace {
 
-constexpr int MAX_PAIRS_PER_EXPERT = 32;  // M <= 32 (up to batch 8 x 4 verify rows)
+constexpr int MAX_PAIRS_PER_EXPERT = 32;
 constexpr int NUM_EXPERTS_MAX = 512;
 
-__device__ __forceinline__ float dot8_e2m1_bf16(
-    uint32_t word, const __nv_bfloat162* __restrict__ x2) {
+// Unpack 8 E2M1 weights (one uint32_t) into 4 float2 pairs ONCE, then dot against any number of x vectors.
+struct Unpacked8 {
+  float2 w0, w1, w2, w3;
+};
+
+__device__ __forceinline__ Unpacked8 unpack8_e2m1(uint32_t word) {
   uint32_t r0, r1, r2, r3;
   asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %4;\n"
       " cvt.rn.f16x2.e2m1x2 %0, b0;\n cvt.rn.f16x2.e2m1x2 %1, b1;\n"
       " cvt.rn.f16x2.e2m1x2 %2, b2;\n cvt.rn.f16x2.e2m1x2 %3, b3;\n}\n"
       : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(word));
-  const float2 w0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
-  const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
-  const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&r2));
-  const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&r3));
+  Unpacked8 u;
+  u.w0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+  u.w1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+  u.w2 = __half22float2(*reinterpret_cast<const __half2*>(&r2));
+  u.w3 = __half22float2(*reinterpret_cast<const __half2*>(&r3));
+  return u;
+}
+
+__device__ __forceinline__ float dot8_unpacked(const Unpacked8& u, uint4 x128) {
+  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x128);
   const float2 x0 = __bfloat1622float2(x2[0]);
   const float2 x1 = __bfloat1622float2(x2[1]);
   const float2 x2v = __bfloat1622float2(x2[2]);
   const float2 x3 = __bfloat1622float2(x2[3]);
-  float a0 = fmaf(w0.x, x0.x, w0.y * x0.y);
-  float a1 = fmaf(w1.x, x1.x, w1.y * x1.y);
-  a0 = fmaf(w2.x, x2v.x, fmaf(w2.y, x2v.y, a0));
-  a1 = fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, a1));
+  float a0 = fmaf(u.w0.x, x0.x, u.w0.y * x0.y);
+  float a1 = fmaf(u.w1.x, x1.x, u.w1.y * x1.y);
+  a0 = fmaf(u.w2.x, x2v.x, fmaf(u.w2.y, x2v.y, a0));
+  a1 = fmaf(u.w3.x, x3.x, fmaf(u.w3.y, x3.y, a1));
   return a0 + a1;
 }
 
-__device__ __forceinline__ float dot32_mxfp4_bf16(
-    const uint4 w4, uint8_t sf_u8, const __nv_bfloat162* __restrict__ x2_ptr) {
-  float s = dot8_e2m1_bf16(w4.x, x2_ptr + 0)
-          + dot8_e2m1_bf16(w4.y, x2_ptr + 4)
-          + dot8_e2m1_bf16(w4.z, x2_ptr + 8)
-          + dot8_e2m1_bf16(w4.w, x2_ptr + 12);
-  const float scale = __int_as_float(static_cast<int32_t>(sf_u8) << 23);
+__device__ __forceinline__ float dot32_single(
+    const uint4 w4, float scale, const uint4* __restrict__ x128_ptr) {
+  const uint4 xv0 = x128_ptr[0];
+  const uint4 xv1 = x128_ptr[1];
+  const uint4 xv2 = x128_ptr[2];
+  const uint4 xv3 = x128_ptr[3];
+  float s = 0.f;
+  if ((xv0.x | xv0.y | xv0.z | xv0.w) != 0u) s += dot8_unpacked(unpack8_e2m1(w4.x), xv0);
+  if ((xv1.x | xv1.y | xv1.z | xv1.w) != 0u) s += dot8_unpacked(unpack8_e2m1(w4.y), xv1);
+  if ((xv2.x | xv2.y | xv2.z | xv2.w) != 0u) s += dot8_unpacked(unpack8_e2m1(w4.z), xv2);
+  if ((xv3.x | xv3.y | xv3.z | xv3.w) != 0u) s += dot8_unpacked(unpack8_e2m1(w4.w), xv3);
   return s * scale;
 }
 
-// O(pairs) distinct-expert grouping using a 512-entry shared-memory map.
+__device__ __forceinline__ void dot32_multi2(
+    const uint4 w4, float scale,
+    const uint4* __restrict__ xp0, const uint4* __restrict__ xp1,
+    float& a0, float& a1) {
+  const Unpacked8 u0 = unpack8_e2m1(w4.x);
+  float s0 = dot8_unpacked(u0, xp0[0]);
+  float s1 = dot8_unpacked(u0, xp1[0]);
+  const Unpacked8 u1 = unpack8_e2m1(w4.y);
+  s0 += dot8_unpacked(u1, xp0[1]);
+  s1 += dot8_unpacked(u1, xp1[1]);
+  const Unpacked8 u2 = unpack8_e2m1(w4.z);
+  s0 += dot8_unpacked(u2, xp0[2]);
+  s1 += dot8_unpacked(u2, xp1[2]);
+  const Unpacked8 u3 = unpack8_e2m1(w4.w);
+  s0 += dot8_unpacked(u3, xp0[3]);
+  s1 += dot8_unpacked(u3, xp1[3]);
+  a0 += s0 * scale;
+  a1 += s1 * scale;
+}
+
+__device__ __forceinline__ void dot32_multi4(
+    const uint4 w4, float scale,
+    const uint4* __restrict__ xp0, const uint4* __restrict__ xp1,
+    const uint4* __restrict__ xp2, const uint4* __restrict__ xp3,
+    int valid, float& a0, float& a1, float& a2, float& a3) {
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const Unpacked8 u = unpack8_e2m1(ws[j]);
+    s0 += dot8_unpacked(u, xp0[j]);
+    if (valid > 1) s1 += dot8_unpacked(u, xp1[j]);
+    if (valid > 2) s2 += dot8_unpacked(u, xp2[j]);
+    if (valid > 3) s3 += dot8_unpacked(u, xp3[j]);
+  }
+  a0 += s0 * scale;
+  if (valid > 1) a1 += s1 * scale;
+  if (valid > 2) a2 += s2 * scale;
+  if (valid > 3) a3 += s3 * scale;
+}
+
 __global__ void group_experts_kernel(
     const int32_t* __restrict__ flat_ids,
     int32_t* __restrict__ uniq_experts,
     int32_t* __restrict__ uniq_counts,
-    int32_t* __restrict__ uniq_pairs,  // [pairs, MAX_PAIRS_PER_EXPERT]
+    int32_t* __restrict__ uniq_pairs,
     int pairs) {
   __shared__ int16_t slot_of[NUM_EXPERTS_MAX];
   for (int i = threadIdx.x; i < NUM_EXPERTS_MAX; i += blockDim.x) slot_of[i] = -1;
@@ -82,9 +136,17 @@ __global__ void group_experts_kernel(
   }
 }
 
+__device__ __forceinline__ __nv_bfloat16 apply_clamped_relu2(float v, float clamp_scale, float inv_clamp) {
+  const float v_bf = __bfloat162float(__float2bfloat16(v));
+  const float clamped_f = clamp_scale * tanhf(v_bf * inv_clamp);
+  const float rounded = __bfloat162float(__float2bfloat16(clamped_f));
+  const float r = rounded > 0.f ? rounded : 0.f;
+  return __float2bfloat16(r * r);
+}
+
 // Up projection: K=768 (24 uint4 blocks/row), N=4096.
-// 8 lanes/row (each reads 3 uint4 blocks), 4 rows/warp, 4 warps/block = 16 rows/block.
-__global__ void mxfp4_up_kernel(
+// 8 lanes/row, 32 rows/block (256 threads), ZERO local-memory arrays!
+__global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x,          // [M, 768]
     const int32_t* __restrict__ uniq_experts,     // [pairs]
     const int32_t* __restrict__ uniq_counts,      // [pairs]
@@ -102,52 +164,93 @@ __global__ void mxfp4_up_kernel(
   const int tid = threadIdx.x;
   const int sub_row = tid >> 3;
   const int sub_lane = tid & 7;
-  const int row = blockIdx.y * 16 + sub_row;
+  const int row = blockIdx.y * 32 + sub_row;
   if (row >= N) return;
-
-  int pair_idx[MAX_PAIRS_PER_EXPERT];
-  int src_row[MAX_PAIRS_PER_EXPERT];
-  float acc[MAX_PAIRS_PER_EXPERT];
-  for (int c = 0; c < cnt; ++c) {
-    const int p = uniq_pairs[u * MAX_PAIRS_PER_EXPERT + c];
-    pair_idx[c] = p;
-    src_row[c] = p / topk;
-    acc[c] = 0.f;
-  }
 
   const uint4* w_row = reinterpret_cast<const uint4*>(w1 + ((int64_t)e * N + row) * 384);
   const uint8_t* s_row = s1 + ((int64_t)e * N + row) * 24;
+  const int32_t* up_base = uniq_pairs + u * MAX_PAIRS_PER_EXPERT;
 
+  if (cnt == 1) {
+    const int p0 = up_base[0];
+    const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
+    float acc0 = 0.f;
 #pragma unroll
-  for (int step = 0; step < 3; ++step) {
-    const int blk = sub_lane + step * 8;
-    const uint4 w4 = __ldcs(w_row + blk);
-    const uint8_t sf = __ldg(s_row + blk);
-    const int x_off = blk * 16;
-    for (int c = 0; c < cnt; ++c) {
-      const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x + (int64_t)src_row[c] * 768) + x_off;
-      acc[c] += dot32_mxfp4_bf16(w4, sf, x2);
+    for (int step = 0; step < 3; ++step) {
+      const int blk = sub_lane + step * 8;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      acc0 += dot32_single(w4, scale, x0 + blk * 4);
     }
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, 4, 8);
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, 2, 8);
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, 1, 8);
+    if (sub_lane == 0) {
+      inter[(int64_t)p0 * N + row] = apply_clamped_relu2(acc0, clamp_scale, inv_clamp);
+    }
+    return;
   }
 
-  for (int c = 0; c < cnt; ++c) {
-    float v = acc[c];
-    v += __shfl_down_sync(0xffffffffu, v, 4, 8);
-    v += __shfl_down_sync(0xffffffffu, v, 2, 8);
-    v += __shfl_down_sync(0xffffffffu, v, 1, 8);
+  if (cnt == 2) {
+    const int p0 = up_base[0], p1 = up_base[1];
+    const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
+    const uint4* x1 = reinterpret_cast<const uint4*>(x + (int64_t)(p1 / topk) * 768);
+    float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 3; ++step) {
+      const int blk = sub_lane + step * 8;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi2(w4, scale, x0 + blk * 4, x1 + blk * 4, acc0, acc1);
+    }
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, 4, 8);
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, 2, 8);
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, 1, 8);
+    acc1 += __shfl_down_sync(0xffffffffu, acc1, 4, 8);
+    acc1 += __shfl_down_sync(0xffffffffu, acc1, 2, 8);
+    acc1 += __shfl_down_sync(0xffffffffu, acc1, 1, 8);
     if (sub_lane == 0) {
-      const float v_bf = __bfloat162float(__float2bfloat16(v));
-      const float clamped_f = clamp_scale * tanhf(v_bf * inv_clamp);
-      const float rounded = __bfloat162float(__float2bfloat16(clamped_f));
-      const float r = rounded > 0.f ? rounded : 0.f;
-      inter[(int64_t)pair_idx[c] * N + row] = __float2bfloat16(r * r);
+      inter[(int64_t)p0 * N + row] = apply_clamped_relu2(acc0, clamp_scale, inv_clamp);
+      inter[(int64_t)p1 * N + row] = apply_clamped_relu2(acc1, clamp_scale, inv_clamp);
+    }
+    return;
+  }
+
+  // General case cnt >= 3: process 4 pairs at a time in registers (zero local memory spill!)
+  for (int c0 = 0; c0 < cnt; c0 += 4) {
+    const int valid = (cnt - c0) < 4 ? (cnt - c0) : 4;
+    const int p0 = up_base[c0];
+    const int p1 = valid > 1 ? up_base[c0 + 1] : p0;
+    const int p2 = valid > 2 ? up_base[c0 + 2] : p0;
+    const int p3 = valid > 3 ? up_base[c0 + 3] : p0;
+    const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
+    const uint4* x1 = reinterpret_cast<const uint4*>(x + (int64_t)(p1 / topk) * 768);
+    const uint4* x2 = reinterpret_cast<const uint4*>(x + (int64_t)(p2 / topk) * 768);
+    const uint4* x3 = reinterpret_cast<const uint4*>(x + (int64_t)(p3 / topk) * 768);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 3; ++step) {
+      const int blk = sub_lane + step * 8;
+      const uint4 w4 = __ldg(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi4(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, x3 + blk * 4, valid, a0, a1, a2, a3);
+    }
+    a0 += __shfl_down_sync(0xffffffffu, a0, 4, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 2, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 1, 8);
+    a1 += __shfl_down_sync(0xffffffffu, a1, 4, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 2, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 1, 8);
+    a2 += __shfl_down_sync(0xffffffffu, a2, 4, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 2, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 1, 8);
+    a3 += __shfl_down_sync(0xffffffffu, a3, 4, 8); a3 += __shfl_down_sync(0xffffffffu, a3, 2, 8); a3 += __shfl_down_sync(0xffffffffu, a3, 1, 8);
+    if (sub_lane == 0) {
+      inter[(int64_t)p0 * N + row] = apply_clamped_relu2(a0, clamp_scale, inv_clamp);
+      if (valid > 1) inter[(int64_t)p1 * N + row] = apply_clamped_relu2(a1, clamp_scale, inv_clamp);
+      if (valid > 2) inter[(int64_t)p2 * N + row] = apply_clamped_relu2(a2, clamp_scale, inv_clamp);
+      if (valid > 3) inter[(int64_t)p3 * N + row] = apply_clamped_relu2(a3, clamp_scale, inv_clamp);
     }
   }
 }
 
 // Down projection: K=4096 (128 uint4 blocks/row), N=768.
-// 32 lanes/row (each reads 4 uint4 blocks), 4 warps/block = 4 rows/block.
-__global__ void mxfp4_down_kernel(
+// 32 lanes/row, 8 warps/block = 8 rows/block (256 threads), ZERO local-memory arrays!
+__global__ __launch_bounds__(256) void mxfp4_down_kernel(
     const __nv_bfloat16* __restrict__ inter,      // [pairs, 4096]
     const float* __restrict__ flat_w,             // [pairs]
     const int32_t* __restrict__ uniq_experts,     // [pairs]
@@ -166,46 +269,94 @@ __global__ void mxfp4_down_kernel(
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int row = blockIdx.y * 4 + warp;
+  const int row = blockIdx.y * 8 + warp;
   if (row >= N) return;
-
-  int pair_idx[MAX_PAIRS_PER_EXPERT];
-  float acc[MAX_PAIRS_PER_EXPERT];
-  for (int c = 0; c < cnt; ++c) {
-    pair_idx[c] = uniq_pairs[u * MAX_PAIRS_PER_EXPERT + c];
-    acc[c] = 0.f;
-  }
 
   const uint4* w_row = reinterpret_cast<const uint4*>(w2 + ((int64_t)e * N + row) * 2048);
   const uint8_t* s_row = s2 + ((int64_t)e * N + row) * 128;
+  const int32_t* up_base = uniq_pairs + u * MAX_PAIRS_PER_EXPERT;
 
+  if (cnt == 1) {
+    const int p0 = up_base[0];
+    const uint4* x0 = reinterpret_cast<const uint4*>(inter + (int64_t)p0 * 4096);
+    float acc0 = 0.f;
 #pragma unroll
-  for (int step = 0; step < 4; ++step) {
-    const int blk = lane + step * 32;
-    const uint4 w4 = __ldcs(w_row + blk);
-    const uint8_t sf = __ldg(s_row + blk);
-    const int x_off = blk * 16;
-    for (int c = 0; c < cnt; ++c) {
-      const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(inter + (int64_t)pair_idx[c] * 4096) + x_off;
-      acc[c] += dot32_mxfp4_bf16(w4, sf, x2);
+    for (int step = 0; step < 4; ++step) {
+      const int blk = lane + step * 32;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      acc0 += dot32_single(w4, scale, x0 + blk * 4);
     }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+    if (lane == 0) {
+      pair_out[(int64_t)p0 * N + row] = acc0 * flat_w[p0];
+    }
+    return;
   }
 
-  for (int c = 0; c < cnt; ++c) {
-    float v = acc[c];
+  if (cnt == 2) {
+    const int p0 = up_base[0], p1 = up_base[1];
+    const uint4* x0 = reinterpret_cast<const uint4*>(inter + (int64_t)p0 * 4096);
+    const uint4* x1 = reinterpret_cast<const uint4*>(inter + (int64_t)p1 * 4096);
+    float acc0 = 0.f, acc1 = 0.f;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    for (int step = 0; step < 4; ++step) {
+      const int blk = lane + step * 32;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi2(w4, scale, x0 + blk * 4, x1 + blk * 4, acc0, acc1);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+      acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
+    }
     if (lane == 0) {
-      const int p = pair_idx[c];
-      pair_out[(int64_t)p * N + row] = v * flat_w[p];
+      pair_out[(int64_t)p0 * N + row] = acc0 * flat_w[p0];
+      pair_out[(int64_t)p1 * N + row] = acc1 * flat_w[p1];
+    }
+    return;
+  }
+
+  for (int c0 = 0; c0 < cnt; c0 += 4) {
+    const int valid = (cnt - c0) < 4 ? (cnt - c0) : 4;
+    const int p0 = up_base[c0];
+    const int p1 = valid > 1 ? up_base[c0 + 1] : p0;
+    const int p2 = valid > 2 ? up_base[c0 + 2] : p0;
+    const int p3 = valid > 3 ? up_base[c0 + 3] : p0;
+    const uint4* x0 = reinterpret_cast<const uint4*>(inter + (int64_t)p0 * 4096);
+    const uint4* x1 = reinterpret_cast<const uint4*>(inter + (int64_t)p1 * 4096);
+    const uint4* x2 = reinterpret_cast<const uint4*>(inter + (int64_t)p2 * 4096);
+    const uint4* x3 = reinterpret_cast<const uint4*>(inter + (int64_t)p3 * 4096);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int blk = lane + step * 32;
+      const uint4 w4 = __ldg(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi4(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, x3 + blk * 4, valid, a0, a1, a2, a3);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      a0 += __shfl_down_sync(0xffffffffu, a0, o);
+      a1 += __shfl_down_sync(0xffffffffu, a1, o);
+      a2 += __shfl_down_sync(0xffffffffu, a2, o);
+      a3 += __shfl_down_sync(0xffffffffu, a3, o);
+    }
+    if (lane == 0) {
+      pair_out[(int64_t)p0 * N + row] = a0 * flat_w[p0];
+      if (valid > 1) pair_out[(int64_t)p1 * N + row] = a1 * flat_w[p1];
+      if (valid > 2) pair_out[(int64_t)p2 * N + row] = a2 * flat_w[p2];
+      if (valid > 3) pair_out[(int64_t)p3 * N + row] = a3 * flat_w[p3];
     }
   }
 }
 
 __global__ void reduce_pairs_kernel(
-    const float* __restrict__ pair_out,  // [M, K, N]
-    const int32_t* __restrict__ ids,     // [M, K]
-    __nv_bfloat16* __restrict__ out,     // [M, N]
+    const float* __restrict__ pair_out,
+    const int32_t* __restrict__ ids,
+    __nv_bfloat16* __restrict__ out,
     int K, int N) {
   const int m = blockIdx.x;
   const int col = blockIdx.y * blockDim.x + threadIdx.x;
@@ -220,13 +371,13 @@ __global__ void reduce_pairs_kernel(
 }
 
 torch::Tensor mxfp4_moe_small(
-    torch::Tensor x,            // [M, 768] bf16
-    torch::Tensor topk_ids,     // [M, K] int32
-    torch::Tensor topk_weights, // [M, K] fp32
-    torch::Tensor w1,           // [E, 4096, 384] uint8
-    torch::Tensor s1,           // [E, 4096, 24] uint8
-    torch::Tensor w2,           // [E, 768, 2048] uint8
-    torch::Tensor s2,           // [E, 768, 128] uint8
+    torch::Tensor x,
+    torch::Tensor topk_ids,
+    torch::Tensor topk_weights,
+    torch::Tensor w1,
+    torch::Tensor s1,
+    torch::Tensor w2,
+    torch::Tensor s2,
     double clamp_scale) {
   const int M = x.size(0);
   const int L = x.size(1);
@@ -251,8 +402,8 @@ torch::Tensor mxfp4_moe_small(
       uniq_pairs.data_ptr<int32_t>(),
       pairs);
 
-  dim3 grid1(pairs, (I + 15) / 16);
-  mxfp4_up_kernel<<<grid1, 128, 0, stream>>>(
+  dim3 grid1(pairs, (I + 31) / 32);
+  mxfp4_up_kernel<<<grid1, 256, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
       uniq_experts.data_ptr<int32_t>(),
       uniq_counts.data_ptr<int32_t>(),
@@ -262,8 +413,8 @@ torch::Tensor mxfp4_moe_small(
       reinterpret_cast<__nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       I, K, static_cast<float>(clamp_scale), static_cast<float>(1.0 / clamp_scale));
 
-  dim3 grid2(pairs, (L + 3) / 4);
-  mxfp4_down_kernel<<<grid2, 128, 0, stream>>>(
+  dim3 grid2(pairs, (L + 7) / 8);
+  mxfp4_down_kernel<<<grid2, 256, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       topk_weights.data_ptr<float>(),
       uniq_experts.data_ptr<int32_t>(),

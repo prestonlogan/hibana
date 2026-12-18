@@ -6,6 +6,8 @@ drive it directly, including `ShortlistHead` (`HIBANA_DRAFT_HEAD=w2`/`w3`) for z
 
 from __future__ import annotations
 
+import os
+
 import flashinfer
 import torch
 
@@ -15,6 +17,33 @@ from hibana.model.mtp_layer import MtpLayer
 from hibana.model.nemochonk.linear import MxFp8Linear
 from hibana.model.nemochonk.moe import NemochonkMoe
 from hibana.model.nemotron.norm import RMSNorm
+
+
+
+class _W3DraftLinear:
+    """3-bit (w3) decode linear for MTP drafter weights only (100% lossless under exact target verification)."""
+
+    def __init__(self, inner):
+        from hibana.proposers.draft_head import pack_rows
+        self.inner = inner
+        self.out_features = inner.out_features
+        self.in_features = inner.in_features
+        if hasattr(inner, "dequantize_rows"):
+            read = inner.dequantize_rows
+        else:
+            read = lambda r0, r1: inner.weight[r0:r1].float()
+        self.w3 = pack_rows(read, self.out_features, self.in_features, "w3")
+
+    @property
+    def bytes(self) -> int:
+        return self.w3.bytes + self.inner.bytes
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from hibana.kernels import w3
+        flat = x.reshape(-1, x.shape[-1])
+        if flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < flat.shape[0] <= w3.MAX_ROWS:
+            return w3.w3_linear(flat.contiguous(), self.w3).reshape(*x.shape[:-1], self.out_features)
+        return self.inner(x)
 
 
 class NemochonkMtpHead(MtpLayer):
@@ -47,8 +76,17 @@ class NemochonkMtpHead(MtpLayer):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.qkv = MxFp8Linear.load(w, [f"{p}.attention.wq", f"{p}.attention.wk", f"{p}.attention.wv"], device)
         self.o = MxFp8Linear.load(w, [f"{p}.attention.wo"], device)
-        self.moe = NemochonkMoe(w, p, device, t, has_wide_reader=False, use_nf12=False)
+        use_nf12 = os.environ.get("HIBANA_NEMOCHONK_NF12", "0") == "1"
+        self.moe = NemochonkMoe(w, p, device, t, has_wide_reader=False, use_nf12=use_nf12)
         self.shortcut_norm = RMSNorm(self.moe.shortcut_norm, eps)
+        if os.environ.get("HIBANA_NEMOCHONK_MTP_W3", "0") == "1":
+            self.eh = _W3DraftLinear(self.eh)
+            self.qkv = _W3DraftLinear(self.qkv)
+            self.o = _W3DraftLinear(self.o)
+            self.moe.shared.w1 = _W3DraftLinear(self.moe.shared.w1)
+            self.moe.shared.w2 = _W3DraftLinear(self.moe.shared.w2)
+            self.moe.down_proj = _W3DraftLinear(self.moe.down_proj)
+            self.moe.up_proj = _W3DraftLinear(self.moe.up_proj)
 
         from hibana.kernels.attention_plan import AttentionGeometry, AttentionPlanner
         self.ragged = ops.RaggedAttention(device, self.num_heads, self.num_kv_heads, self.head_dim)
