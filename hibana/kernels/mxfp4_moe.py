@@ -18,8 +18,8 @@ def module():
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     rev = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]
-    return load(name=f"hibana_mxfp4_moe_{rev}", sources=[str(_SRC)],
-                extra_cuda_cflags=["-O3"], verbose=False)
+    return load(name=f"hibana_mxfp4_moe_r64_{rev}", sources=[str(_SRC)],
+                extra_cuda_cflags=["-O3", "--maxrregcount=64"], verbose=False)
 
 
 def run_small(x, topk_ids, topk_weights, w1, s1, w2, s2, clamp_scale: float = 16.0) -> torch.Tensor:

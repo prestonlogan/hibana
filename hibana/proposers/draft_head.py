@@ -174,9 +174,13 @@ class ShortlistHead:
         return ids.view(*x.shape[:-1], r), values.view(*x.shape[:-1], r)
 
     def _shortlist(self, x: torch.Tensor, logits: torch.Tensor, r: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """The shortlist's global ids [M, r] and their logits by the target head's FP8 rows, without the
+        """The shortlist's global ids [M, r] and their logits by the target head's rows, without the
         common weight scale [M, r]."""
         cand = self._global(logits.topk(r, dim=-1).indices)
+        w = getattr(self.source, "weight", None)
+        if w is not None and w.is_cuda and w.dtype == torch.bfloat16 and x.is_cuda and x.dtype == torch.bfloat16 and (w.shape[1] % 8 == 0):
+            from hibana.kernels import nemochonk_ops
+            return cand, nemochonk_ops.bf16_gather_dot(x, w, cand)
         rows = self.source.gather_fp32_rows(cand) if hasattr(self.source, "gather_fp32_rows") else self.source.weight[cand].float()
         return cand, torch.bmm(rows, x.float().unsqueeze(-1)).squeeze(-1)
 

@@ -258,6 +258,7 @@ class MtpProposer:
             self._upload_done.synchronize()
         if not 0 < len(requests) == len(emitted) <= self.context.max_batch:
             raise ValueError("invalid MTP feedback batch")
+        skip_zero = (getattr(self.head, "rope", None) is None and getattr(self.head, "target", None) is not None and getattr(self.head.target, "recurrence", "") == "gdp")
         offset = 0
         for row, (req, tokens) in enumerate(zip(requests, emitted)):
             state = self._state(req)
@@ -268,18 +269,46 @@ class MtpProposer:
                     or features.norm is None or features.norm.shape[0] <= row
                     or features.norm.shape[1] < count):
                 raise ValueError("MTP feedback does not follow the pending input")
-            self._host_tokens[offset] = state.pending_token
-            for j, token in enumerate(tokens[:-1], 1):
-                self._host_tokens[offset + j] = token
-            offset += count
-        device_tokens = self._host_tokens[:offset].to(self.context.device, non_blocking=True)
-        if self._upload_done is not None:
-            self._upload_done.record()
-            self._upload_pending = True
-        offset = 0
-        for row, (req, tokens) in enumerate(zip(requests, emitted)):
-            self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
-            offset += len(tokens)
+            if skip_zero:
+                # Step 0 of propose() already wrote (pending_token, pending_hidden) into req.pages[start]!
+                for j, token in enumerate(tokens[:-1]):
+                    self._host_tokens[offset + j] = token
+                offset += count - 1
+            else:
+                self._host_tokens[offset] = state.pending_token
+                for j, token in enumerate(tokens[:-1], 1):
+                    self._host_tokens[offset + j] = token
+                offset += count
+        if skip_zero:
+            h_list, pos_list, pg_list = [], [], []
+            for row, (req, tokens) in enumerate(zip(requests, emitted)):
+                state = self._state(req)
+                count = len(tokens)
+                start, end = req.committed_len - count, req.committed_len
+                norm = features.norm[row, :count]
+                if count > 1:
+                    h_list.append(norm[:count - 1])
+                    pos_list.append(torch.arange(start + 1, end, dtype=torch.int64, device=self.context.device))
+                    pg_list.append(req.pages[start + 1:end])
+                state.last_hidden = norm[-1].clone()
+                state.pending_token = None if req.finished else int(tokens[-1])
+                state.pending_hidden = None if req.finished else features.norm[row, count - 1:count]
+                state.draft_pos = req.committed_len
+            if offset > 0:
+                device_tokens = self._host_tokens[:offset].to(self.context.device, non_blocking=True)
+                if self._upload_done is not None:
+                    self._upload_done.record()
+                    self._upload_pending = True
+                self.head.write_kv(device_tokens, torch.cat(h_list, dim=0), torch.cat(pos_list, dim=0), torch.cat(pg_list, dim=0))
+        else:
+            device_tokens = self._host_tokens[:offset].to(self.context.device, non_blocking=True)
+            if self._upload_done is not None:
+                self._upload_done.record()
+                self._upload_pending = True
+            offset = 0
+            for row, (req, tokens) in enumerate(zip(requests, emitted)):
+                self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
+                offset += len(tokens)
 
     def _accepted(self, req, emitted, features, row, inputs):
         state = self._state(req)

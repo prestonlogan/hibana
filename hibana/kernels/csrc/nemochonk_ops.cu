@@ -289,9 +289,55 @@ torch::Tensor clamped_relu2_cuda(torch::Tensor x, double scale) {
   return out;
 }
 
+
+__global__ __launch_bounds__(32) void bf16_gather_dot_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    const int64_t* __restrict__ ids,
+    float* __restrict__ out,
+    int K, int R) {
+  const int r = blockIdx.x;
+  const int b = blockIdx.y;
+  const int lane = threadIdx.x;
+  const int64_t row = ids[(int64_t)b * R + r];
+  const uint4* xp = reinterpret_cast<const uint4*>(x + (int64_t)b * K);
+  const uint4* wp = reinterpret_cast<const uint4*>(w + row * K);
+  const int n_vec8 = K >> 3;
+  float acc = 0.f;
+  for (int i = lane; i < n_vec8; i += 32) {
+    const uint4 xv = __ldg(xp + i);
+    const uint4 wv = __ldcs(wp + i);
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 xf = __bfloat1622float2(x2[j]);
+      const float2 wf = __bfloat1622float2(w2[j]);
+      acc = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, acc));
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+  if (lane == 0) out[(int64_t)b * R + r] = acc;
+}
+
+torch::Tensor bf16_gather_dot(torch::Tensor x, torch::Tensor w, torch::Tensor ids) {
+  const int B = x.size(0), K = x.size(1), R = ids.size(1);
+  TORCH_CHECK((K % 8) == 0, "bf16_gather_dot requires K % 8 == 0");
+  auto out = torch::empty({B, R}, x.options().dtype(torch::kFloat32));
+  auto st = at::cuda::getCurrentCUDAStream();
+  bf16_gather_dot_kernel<<<dim3(R, B), 32, 0, st>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(w.data_ptr<at::BFloat16>()),
+      ids.data_ptr<int64_t>(), out.data_ptr<float>(), K, R);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("bf16_gather_dot", &bf16_gather_dot);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
   m.def("gated_rms_norm_64", &gated_rms_norm_64_cuda);
   m.def("clamped_relu2", &clamped_relu2_cuda);

@@ -32,3 +32,7 @@ def gated_rms_norm_64(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: fl
 
 def clamped_relu2(x: torch.Tensor, scale: float) -> torch.Tensor:
     return module().clamped_relu2(x, float(scale))
+
+
+def bf16_gather_dot(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    return module().bf16_gather_dot(x.contiguous(), w, ids.contiguous())
