@@ -221,8 +221,28 @@ def dequant_mxfp4(w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype = torch.b
 
 
 @triton.jit
+def _bf16_router_fp32_kernel(
+    x_ptr, w_ptr, out_ptr,
+    sx_m, sw_n, so_m,
+    N: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Read BF16 router weight [N, K] (half the bytes of FP32) and output exact FP32 logits [M, N]."""
+    m = tl.program_id(0).to(tl.int64)
+    n0 = tl.program_id(1).to(tl.int64) * BLOCK_N
+    offs_n = n0 + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        xv = tl.load(x_ptr + m * sx_m + k0 + offs_k).to(tl.float32)
+        wv = tl.load(w_ptr + offs_n[:, None] * sw_n + (k0 + offs_k)[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        acc += tl.sum(wv * xv[None, :], axis=1)
+    tl.store(out_ptr + m * so_m + offs_n, acc, mask=mask_n)
+
+
+@triton.jit
 def _mxfp4_grouped_gemm_kernel(
-    x_ptr, src_idx_ptr, dst_idx_ptr, weight_ptr,
+    xe_ptr, xo_ptr, src_idx_ptr, dst_idx_ptr, weight_ptr,
     tile_expert_ptr, tile_start_ptr, tile_len_ptr,
     w_ptr, s_ptr, out_ptr,
     sx_m, sw_e, sw_n, ss_e, ss_n, so_m,
@@ -231,7 +251,7 @@ def _mxfp4_grouped_gemm_kernel(
     APPLY_ACT: tl.constexpr, APPLY_WEIGHT: tl.constexpr,
     CLAMP_SCALE: tl.constexpr,
 ):
-    """Single-launch grouped MXFP4 tensor-core GEMM for all active experts in a prefill chunk."""
+    """Single-launch coalesced grouped MXFP4 tensor-core GEMM across all active experts."""
     tile = tl.program_id(0).to(tl.int64)
     n_blk = tl.program_id(1).to(tl.int64)
     e = tl.load(tile_expert_ptr + tile).to(tl.int64)
@@ -256,8 +276,8 @@ def _mxfp4_grouped_gemm_kernel(
 
     for k0 in range(0, K_HALF, BLOCK_KH):
         kh = k0 + offs_kh
-        xe = tl.load(x_ptr + src_rows[:, None] * sx_m + (2 * kh)[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
-        xo = tl.load(x_ptr + src_rows[:, None] * sx_m + (2 * kh + 1)[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        xe = tl.load(xe_ptr + src_rows[:, None] * sx_m + kh[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        xo = tl.load(xo_ptr + src_rows[:, None] * sx_m + kh[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
         codes = tl.load(w_base + kh[None, :], mask=mask_n[:, None], other=0)
         sf_u8 = tl.load(s_base + (k0 // 16 + offs_g)[None, :], mask=mask_n[:, None], other=0)
         sf = (sf_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
@@ -356,6 +376,8 @@ class MxFp4Experts:
         starts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=device)
         starts[1:] = counts.cumsum(0, dtype=torch.int32)
         block_m = 16 if m <= 256 else 32
+        block_n = 64
+        warps = 4
         n_tiles = ((counts + block_m - 1) // block_m).to(torch.int64)
         total_tiles = int(n_tiles.sum().item())
         tile_expert = torch.repeat_interleave(
@@ -372,28 +394,32 @@ class MxFp4Experts:
         tok_idx = (order // topk).to(torch.int32).contiguous()
         pairs_total = m * topk
 
+        x_even = x[:, 0::2].contiguous()
+        x_odd = x[:, 1::2].contiguous()
         inter = torch.empty((pairs_total, self.inter), dtype=x.dtype, device=device)
-        _mxfp4_grouped_gemm_kernel[(total_tiles, triton.cdiv(self.inter, 64))](
-            x, tok_idx, pair_idx, flat_w,
+        _mxfp4_grouped_gemm_kernel[(total_tiles, triton.cdiv(self.inter, block_n))](
+            x_even, x_odd, tok_idx, pair_idx, flat_w,
             tile_expert, tile_start, tile_len,
             self.w1, self.s1, inter,
-            x.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1), inter.stride(0),
+            x_even.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1), inter.stride(0),
             K_HALF=self.latent // 2, N=self.inter,
-            BLOCK_M=block_m, BLOCK_N=64, BLOCK_KH=64,
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=64,
             APPLY_ACT=True, APPLY_WEIGHT=False, CLAMP_SCALE=self.clamp_scale,
-            num_warps=4, num_stages=2,
+            num_warps=warps, num_stages=2,
         )
 
+        i_even = inter[:, 0::2].contiguous()
+        i_odd = inter[:, 1::2].contiguous()
         pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
-        _mxfp4_grouped_gemm_kernel[(total_tiles, triton.cdiv(self.latent, 64))](
-            inter, pair_idx, pair_idx, flat_w,
+        _mxfp4_grouped_gemm_kernel[(total_tiles, triton.cdiv(self.latent, block_n))](
+            i_even, i_odd, pair_idx, pair_idx, flat_w,
             tile_expert, tile_start, tile_len,
             self.w2, self.s2, pair_out,
-            inter.stride(0), self.w2.stride(0), self.w2.stride(1), self.s2.stride(0), self.s2.stride(1), pair_out.stride(0),
+            i_even.stride(0), self.w2.stride(0), self.w2.stride(1), self.s2.stride(0), self.s2.stride(1), pair_out.stride(0),
             K_HALF=self.inter // 2, N=self.latent,
-            BLOCK_M=block_m, BLOCK_N=64, BLOCK_KH=64,
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=128,
             APPLY_ACT=False, APPLY_WEIGHT=True, CLAMP_SCALE=self.clamp_scale,
-            num_warps=4, num_stages=2,
+            num_warps=warps, num_stages=2,
         )
         return pair_out.view(m, topk, self.latent).sum(dim=1).to(x.dtype)
 
@@ -423,7 +449,7 @@ class NemochonkMoe:
         self.routed_scale = target.routed_scaling_factor
         self.eps = target.rms_norm_eps
 
-        self.gate_weight = w.get(f"{prefix}.gate.weight").to(device=device, dtype=torch.float32).contiguous()
+        self.gate_weight = w.get(f"{prefix}.gate.weight").to(device=device, dtype=torch.bfloat16).contiguous()
         self.router_biases = w.get(f"{prefix}.router_biases").to(device=device, dtype=torch.float32).contiguous()
         self.down_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_down_proj.weight"], device, use_nf12=use_nf12)
         self.routed_norm = RMSNorm(w.get(f"{prefix}.routed_expert_norm.weight").to(device), self.eps)
@@ -440,7 +466,7 @@ class NemochonkMoe:
 
     @property
     def bytes(self) -> int:
-        return (self.gate_weight.numel() * 4 + self.router_biases.numel() * 4 + self.down_proj.bytes
+        return (self.gate_weight.numel() * 2 + self.router_biases.numel() * 4 + self.down_proj.bytes
                 + self.up_proj.bytes + self.shared.bytes + self.experts.bytes)
 
     def linears(self, prefix: str):
@@ -451,7 +477,16 @@ class NemochonkMoe:
     def forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (routed_out, shared_out), both BF16 [T, H]."""
         shared_out = self.shared(ffn_in)
-        router_logits = F.linear(shortcut_in.float(), self.gate_weight)
+        if shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16 and 0 < shortcut_in.shape[0] <= 32:
+            sc = shortcut_in.contiguous()
+            n_exp, k_dim = self.gate_weight.shape
+            router_logits = torch.empty((sc.shape[0], n_exp), dtype=torch.float32, device=shortcut_in.device)
+            _bf16_router_fp32_kernel[(sc.shape[0], triton.cdiv(n_exp, 32))](
+                sc, self.gate_weight, router_logits, sc.stride(0), self.gate_weight.stride(0), router_logits.stride(0),
+                N=n_exp, K=k_dim, BLOCK_N=32, BLOCK_K=256, num_warps=4,
+            )
+        else:
+            router_logits = F.linear(shortcut_in.float(), self.gate_weight.float())
         topk_weights, topk_ids = sigmoid_bias_topk(router_logits, self.router_biases, self.topk, self.routed_scale)
         latent = self.down_proj(shortcut_in)
         routed_latent = self.experts(latent, topk_ids, topk_weights)

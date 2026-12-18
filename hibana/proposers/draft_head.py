@@ -78,14 +78,17 @@ class ShortlistHead:
             raise ValueError(f"draft head format must be fp8, w3 or w2, not {fmt!r}")
         if not hasattr(lm_head, "weight") or lm_head.weight.dim() != 2 or lm_head.weight.dtype == torch.uint8:
             raise ValueError("a shortlist draft head reads rows of an FP8 lm_head (Flash-Next, Nemotron); the 27B's NVFP4 head is not supported yet")
-        if ids is not None and not isinstance(lm_head, TrunkLinear):
-            raise ValueError("a reduced draft vocabulary reads rows of a TrunkLinear lm_head (Flash-Next)")
         self.fmt = fmt
         self.ids = None if ids is None else ids.to(lm_head.weight.device, torch.int64).unique(sorted=True)
         self.real_rows = None if self.ids is None else self.ids.numel()  # rows past it repeat the last id (_pad_rows)
         if fmt != "fp8" and self.ids is not None:
             self.ids = _pad_rows(self.ids, 128)
-        rows = lm_head if self.ids is None else TrunkLinear(lm_head.weight[self.ids].contiguous(), lm_head.scale)
+        if self.ids is None:
+            rows = lm_head
+        elif isinstance(lm_head, TrunkLinear):
+            rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), lm_head.scale)
+        else:
+            rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), _weight_scale(lm_head))
         self.head, self.w3 = (None, pack_head(rows, fmt)) if fmt != "fp8" else (rows, None)
         # Shortlist: the low-bit logits pick `rescore` candidates and the target head's own FP8 rows
         # (already resident) choose among them, so the pick is the full head's whenever its
