@@ -24,7 +24,9 @@ def module():
 
 def recurrent(q, k, v, decay, beta, A_log, dt_bias, state, state_indices,
               cu_seqlens=None, inter_ssm=None, inter_indices=None, inplace_state: bool = True) -> torch.Tensor:
+    def _row_contig(t):
+        return t if (t.stride(-1) == 1 and t.view(t.shape[0], -1).stride(1) == 1) else t.contiguous()
     return module().gdp_recurrent(
-        q.contiguous(), k.contiguous(), v.contiguous(), decay.contiguous(), beta.contiguous(),
+        _row_contig(q), _row_contig(k), _row_contig(v), _row_contig(decay), _row_contig(beta),
         A_log, dt_bias, state, state_indices, cu_seqlens, inter_ssm, inter_indices, inplace_state,
     )

@@ -133,10 +133,10 @@ class NemochonkGDP:
         c_end = self.conv_dim
         g_end = c_end + self.out_dim
         d_end = g_end + self.num_v_heads
-        mixed_qkv = qkvg[:, :c_end].contiguous()
+        mixed_qkv = qkvg[:, :c_end]
         gate = qkvg[:, c_end:g_end]
-        decay = qkvg[:, g_end:d_end].contiguous()
-        beta = qkvg[:, d_end:].contiguous().view(-1, self.num_v_heads, self.num_h)
+        decay = qkvg[:, g_end:d_end]
+        beta = qkvg[:, d_end:].view(-1, self.num_v_heads, self.num_h)
         return mixed_qkv, gate, decay, beta
 
     def _finish(self, core: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -145,6 +145,7 @@ class NemochonkGDP:
 
     def _prefill(self, x: torch.Tensor, ctx: ForwardContext | None) -> torch.Tensor:
         mixed_qkv, gate, decay, beta = self._project(x)
+        mixed_qkv = mixed_qkv.contiguous()
         t = mixed_qkv.shape[0]
         conv_states, ssm_states = self._states(ctx)
         plan = prepare_gdn_prefill(ctx, t, x.device)
@@ -206,6 +207,7 @@ class NemochonkGDP:
 
     def _decode(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         mixed_qkv, gate, decay, beta = self._project(x)
+        mixed_qkv = mixed_qkv.contiguous()
         conv_states, ssm_states = self._states(ctx)
         mixed_qkv = causal_conv1d_update(
             mixed_qkv, conv_states, self.conv_weight, "silu",

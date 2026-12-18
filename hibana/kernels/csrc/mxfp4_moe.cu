@@ -631,6 +631,62 @@ __global__ __launch_bounds__(256) void router_logits512_kernel(
   }
 }
 
+
+// Multi-token router_logits512: loads gate_weight [512, 3072] ONCE for ALL M tokens (4x-8x less weight traffic!)
+template <int M>
+__global__ __launch_bounds__(256) void router_logits512_mt_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    const float* __restrict__ bias,
+    float* __restrict__ biased_out,
+    float* __restrict__ raw_sig_out,
+    int K) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int e = blockIdx.x * 8 + warp;
+  if (e >= 512) return;
+
+  const uint4* we = reinterpret_cast<const uint4*>(w + (int64_t)e * K);
+  const int n_vec = K >> 3;
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  for (int v = lane; v < n_vec; v += 32) {
+    const uint4 wv = __ldcs(we + v);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const float2 f0 = __bfloat1622float2(w2[0]);
+    const float2 f1 = __bfloat1622float2(w2[1]);
+    const float2 f2 = __bfloat1622float2(w2[2]);
+    const float2 f3 = __bfloat1622float2(w2[3]);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)m * K) + v);
+      const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+      const float2 x0 = __bfloat1622float2(x2[0]);
+      const float2 x1 = __bfloat1622float2(x2[1]);
+      const float2 x2v = __bfloat1622float2(x2[2]);
+      const float2 x3 = __bfloat1622float2(x2[3]);
+      acc[m] = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, acc[m]));
+      acc[m] = fmaf(f1.x, x1.x, fmaf(f1.y, x1.y, acc[m]));
+      acc[m] = fmaf(f2.x, x2v.x, fmaf(f2.y, x2v.y, acc[m]));
+      acc[m] = fmaf(f3.x, x3.x, fmaf(f3.y, x3.y, acc[m]));
+    }
+  }
+  const float be = bias[e];
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    float a = acc[m];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+    if (lane == 0) {
+      const float sig = 1.0f / (1.0f + expf(-a));
+      raw_sig_out[(int64_t)m * 512 + e] = sig;
+      biased_out[(int64_t)m * 512 + e] = sig + be;
+    }
+  }
+}
+
 __global__ __launch_bounds__(256) void router_topk512_kernel(
     const float* __restrict__ biased,   // [M, 512]
     const float* __restrict__ raw_sig,  // [M, 512]
@@ -715,13 +771,16 @@ std::tuple<torch::Tensor, torch::Tensor> router_topk512(
   auto biased = torch::empty({M, 512}, x.options().dtype(torch::kFloat32));
   auto raw_sig = torch::empty({M, 512}, x.options().dtype(torch::kFloat32));
   auto stream = at::cuda::getCurrentCUDAStream();
-  router_logits512_kernel<<<dim3(M, 16), 256, K * sizeof(float), stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(w.data_ptr<at::BFloat16>()),
-      bias.data_ptr<float>(),
-      biased.data_ptr<float>(),
-      raw_sig.data_ptr<float>(),
-      K);
+  const auto* xp_r = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  const auto* wp_r = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr<at::BFloat16>());
+  if (M == 1) router_logits512_mt_kernel<1><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else if (M == 2) router_logits512_mt_kernel<2><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else if (M == 3) router_logits512_mt_kernel<3><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else if (M == 4) router_logits512_mt_kernel<4><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else if (M == 5) router_logits512_mt_kernel<5><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else if (M == 6) router_logits512_mt_kernel<6><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else if (M == 8) router_logits512_mt_kernel<8><<<64, 256, 0, stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
+  else router_logits512_kernel<<<dim3(M, 16), 256, K * sizeof(float), stream>>>(xp_r, wp_r, bias.data_ptr<float>(), biased.data_ptr<float>(), raw_sig.data_ptr<float>(), K);
   router_topk512_kernel<<<M, 256, 0, stream>>>(
       biased.data_ptr<float>(),
       raw_sig.data_ptr<float>(),
@@ -803,7 +862,14 @@ __global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
       t4 = fmaf(v, uw.w2.x, t4); t5 = fmaf(v, uw.w2.y, t5);
       t6 = fmaf(v, uw.w3.x, t6); t7 = fmaf(v, uw.w3.y, t7);
     };
-    while (m) {
+    if constexpr (SPLIT_K == 4) {
+      while (m) {
+        const int b0 = __ffs(m) - 1; m &= m - 1;
+        const float v0 = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b0));
+        const uint32_t w0 = __ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b0) * N_half));
+        fma8_inline(v0, w0);
+      }
+    } else while (m) {
       const int b0 = __ffs(m) - 1; m &= m - 1;
       const float v0 = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b0));
       const uint32_t w0 = __ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b0) * N_half));

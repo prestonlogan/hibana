@@ -181,7 +181,7 @@ class Nemochonk:
                         key = (lin.in_features, lin.out_features)
                         if key not in seen_mxfp8:
                             seen_mxfp8.add(key)
-                            for wm in (512, 2048):
+                            for wm in (512, 2048, 4096):
                                 _ = lin(torch.zeros((wm, lin.in_features), dtype=torch.bfloat16, device=self.device))
             for blk in self.layers:
                 if isinstance(blk.mlp, NemochonkMoe):

@@ -426,37 +426,31 @@ def _mxfp4_grouped_down_col_kernel(
     BN_HALF: tl.constexpr = BLOCK_N // 2
     offs_nh = n_blk * BN_HALF + tl.arange(0, BN_HALF)
     mask_nh = offs_nh < (N // 2)
-    offs_ne = offs_nh * 2
-    offs_no = offs_ne + 1
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
     offs_k = tl.arange(0, BLOCK_K)
     GROUPS: tl.constexpr = BLOCK_K // 32
     offs_g = tl.arange(0, GROUPS)
 
     wc_base = wc_ptr + e * sw_e
     sc_base = sc_ptr + e * ss_e
-    acc_e = tl.zeros((BLOCK_M, BN_HALF), dtype=tl.float32)
-    acc_o = tl.zeros((BLOCK_M, BN_HALF), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     for k0 in range(0, K, BLOCK_K):
         kk = k0 + offs_k
         x_t = tl.load(inter_ptr + pos[:, None] * si_m + kk[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
         codes = tl.load(wc_base + kk[:, None] * sw_k + offs_nh[None, :], mask=mask_nh[None, :], other=0)
         g_idx = (k0 // 32) + offs_g
-        se_u8 = tl.load(sc_base + g_idx[:, None] * ss_g + offs_ne[None, :], mask=mask_nh[None, :], other=0)
-        so_u8 = tl.load(sc_base + g_idx[:, None] * ss_g + offs_no[None, :], mask=mask_nh[None, :], other=0)
-        se = (se_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        so = (so_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        s_u8 = tl.load(sc_base + g_idx[:, None] * ss_g + offs_n[None, :], mask=mask_n[None, :], other=0)
+        sf = (s_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
         we, wo = _e2m1x2(codes)
-        we_b = tl.reshape(tl.reshape(we.to(tl.float32), (GROUPS, 32, BN_HALF)) * se[:, None, :], (BLOCK_K, BN_HALF)).to(tl.bfloat16)
-        wo_b = tl.reshape(tl.reshape(wo.to(tl.float32), (GROUPS, 32, BN_HALF)) * so[:, None, :], (BLOCK_K, BN_HALF)).to(tl.bfloat16)
-        acc_e = tl.dot(x_t, we_b, acc_e)
-        acc_o = tl.dot(x_t, wo_b, acc_o)
+        w_full = tl.reshape(tl.join(we, wo), (BLOCK_K, BLOCK_N))
+        w_b = tl.reshape(tl.reshape(w_full.to(tl.float32), (GROUPS, 32, BLOCK_N)) * sf[:, None, :], (BLOCK_K, BLOCK_N)).to(tl.bfloat16)
+        acc = tl.dot(x_t, w_b, acc)
 
     wt = tl.load(weight_ptr + dst_rows, mask=mask_m, other=0.0).to(tl.float32)
-    acc_e = acc_e * wt[:, None]
-    acc_o = acc_o * wt[:, None]
-    tl.store(out_ptr + dst_rows[:, None] * so_m + offs_ne[None, :], acc_e, mask=mask_m[:, None] & mask_nh[None, :])
-    tl.store(out_ptr + dst_rows[:, None] * so_m + offs_no[None, :], acc_o, mask=mask_m[:, None] & mask_nh[None, :])
+    acc = acc * wt[:, None]
+    tl.store(out_ptr + dst_rows[:, None] * so_m + offs_n[None, :], acc, mask=mask_m[:, None] & mask_n[None, :])
 
 
 class MxFp4Experts:
@@ -671,12 +665,12 @@ class NemochonkMoe:
         """Returns (routed_out, shared_out), both BF16 [T, H]."""
         shared_out = self.shared(ffn_in)
         if (shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
-                and 0 < shortcut_in.shape[0] <= 4 and self.num_experts == 512 and self.topk <= 16):
+                and 0 < shortcut_in.shape[0] <= 8 and self.num_experts == 512 and self.topk <= 16):
             from hibana.kernels import mxfp4_moe
             topk_weights, topk_ids = mxfp4_moe.route_512(
                 shortcut_in, self.gate_weight, self.router_biases, self.topk, self.routed_scale,
             )
-        elif shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16 and 4 < shortcut_in.shape[0] <= 32:
+        elif shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16 and 8 < shortcut_in.shape[0] <= 32:
             sc = shortcut_in.contiguous()
             n_exp, k_dim = self.gate_weight.shape
             router_logits = torch.empty((sc.shape[0], n_exp), dtype=torch.float32, device=shortcut_in.device)
