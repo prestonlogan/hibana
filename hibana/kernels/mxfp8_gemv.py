@@ -1,4 +1,4 @@
-"""Native streaming Blackwell sm_121a MXFP8 GEMV for decode & speculative verify (M = 1..8)."""
+"""Native streaming Blackwell sm_121a MXFP8 GEMV, fused clamped_relu2, and sparse column-major GEMV (M = 1..8)."""
 
 from __future__ import annotations
 
@@ -25,3 +25,11 @@ def module():
 
 def gemv(x: torch.Tensor, qweight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return module().mxfp8_gemv(x.contiguous(), qweight.view(torch.uint8), scale)
+
+
+def gemv_relu2(x: torch.Tensor, qweight: torch.Tensor, scale: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    return module().mxfp8_gemv_relu2(x.contiguous(), qweight.view(torch.uint8), scale, float(clamp_scale))
+
+
+def sparse_col(x: torch.Tensor, w_col: torch.Tensor, s_col: torch.Tensor) -> torch.Tensor:
+    return module().mxfp8_sparse_col(x.contiguous(), w_col, s_col)

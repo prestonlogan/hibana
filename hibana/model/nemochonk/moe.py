@@ -46,6 +46,8 @@ class ClampedReLU2MLP:
         self.clamp_scale = clamp_scale
         self.w1 = MxFp8Linear.load(w, [f"{prefix}.w1"], device)
         self.w2 = MxFp8Linear.load(w, [f"{prefix}.w2"], device)
+        if self.w2.in_features == 4096 and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1":
+            self.w2.enable_sparse_col()
 
     @property
     def bytes(self) -> int:
@@ -56,6 +58,8 @@ class ClampedReLU2MLP:
         yield f"{prefix}.w2", self.w2
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.w1, "forward_relu2"):
+            return self.w2(self.w1.forward_relu2(x, self.clamp_scale))
         return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
 
 

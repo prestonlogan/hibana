@@ -105,6 +105,10 @@ class MxFp8Linear:
         self.plan, self.tuned = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
         self.shard = shard
         self.w3 = None
+        self.w_col: torch.Tensor | None = None
+        self.s_col: torch.Tensor | None = None
+        self._out_features = qweight.shape[0]
+        self._in_features = qweight.shape[1]
 
     @classmethod
     def from_bf16(cls, w_bf: torch.Tensor, shard: Shard = REPLICATED) -> "MxFp8Linear":
@@ -135,15 +139,26 @@ class MxFp8Linear:
 
     @property
     def out_features(self) -> int:
-        return self.qweight.shape[0]
+        return self._out_features
 
     @property
     def in_features(self) -> int:
-        return self.qweight.shape[1]
+        return self._in_features
 
     @property
     def bytes(self) -> int:
+        if self.w_col is not None:
+            return self.w_col.numel() + self.s_col.numel()
         return self.qweight.numel() + self.scale.numel()
+
+    def enable_sparse_col(self) -> None:
+        """Convert decode weights in-place to column-major [K, N] for inline-ballot zero-skipping (0 extra RAM!)."""
+        if self.w_col is not None or self.qweight is None:
+            return
+        self.w_col = self.qweight.view(torch.uint8).t().contiguous()
+        self.s_col = self.scale.t().contiguous()
+        self.qweight = None
+        self.scale = None
 
     def dequantize_rows(self, r0: int, r1: int) -> torch.Tensor:
         s = (self.scale[r0:r1].to(torch.int32) << 23).view(torch.float32)
@@ -168,7 +183,10 @@ class MxFp8Linear:
         if (m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
                 and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
             from hibana.kernels import mxfp8_gemv
-            out = mxfp8_gemv.gemv(flat, self.qweight, self.scale)
+            if self.w_col is not None:
+                out = mxfp8_gemv.sparse_col(flat, self.w_col, self.s_col)
+            else:
+                out = mxfp8_gemv.gemv(flat, self.qweight, self.scale)
             return out.reshape(*x.shape[:-1], self.out_features)
         if m <= _CAPACITY:
             out = blockscaled.mm(flat, self.packed, plan=self.tuned.get(m, self.plan))
@@ -176,6 +194,16 @@ class MxFp8Linear:
             out = torch.cat([blockscaled.mm(flat[i:i + _CAPACITY], self.packed, plan=self.plan)
                              for i in range(0, m, _CAPACITY)], dim=0)
         return out.reshape(*x.shape[:-1], self.out_features)
+
+    def forward_relu2(self, x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+        flat = x.reshape(-1, x.shape[-1]).contiguous()
+        m = flat.shape[0]
+        if (0 < m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
+                and self.qweight is not None and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
+            from hibana.kernels import mxfp8_gemv
+            return mxfp8_gemv.gemv_relu2(flat, self.qweight, self.scale, clamp_scale).reshape(*x.shape[:-1], self.out_features)
+        from hibana.model.nemochonk.moe import clamped_relu2
+        return clamped_relu2(self(x), clamp_scale)
 
 
 class Bf16Linear:
