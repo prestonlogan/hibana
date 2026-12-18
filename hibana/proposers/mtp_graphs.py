@@ -31,9 +31,10 @@ class _ZeroPlanMqaWrapper:
     def run(self, q: torch.Tensor, kv_cache) -> torch.Tensor:
         from hibana.kernels import nemochonk_ops
         k_c, v_c = kv_cache
+        lens = getattr(self, "_active_lens", None)
         return nemochonk_ops.mqa_decode_sk8(
             q, k_c.view(-1, 256), v_c.view(-1, 256),
-            self.pages, self.lens, self.part_o, self.part_m, self.part_l, self.scale,
+            self.pages, self.lens if lens is None else lens, self.part_o, self.part_m, self.part_l, self.scale,
         )
 
 
@@ -53,6 +54,8 @@ class DraftGraphs:
         self._st: dict[int, dict] = {}
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._mqa_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._mqa_multi_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self._mqa_multi_st: dict[tuple[int, int], dict] = {}
         self._use_mqa = (
             getattr(self.mtp, "num_kv_heads", 0) == 1
             and getattr(self.mtp, "head_dim", 0) == 256
@@ -129,9 +132,98 @@ class DraftGraphs:
                     finally:
                         st["wrapper"] = saved
                 self._mqa_graphs[b] = graph_set.capture(self._pool, body_mqa, warmup=body_mqa)
+                if self.proposer.sample and self.k > 1 and not self.proposer.with_confidence and b <= 2:
+                    self._capture_multi(b, st)
             self._st[b] = st
             if log:
                 log(f"  captured draft graph for batch {b}")
+
+
+    def _capture_multi(self, b: int, st: dict) -> None:
+        """Capture ONE single CUDA graph that executes all depth steps + Philox draft sampling back-to-back with ZERO host gap!"""
+        from hibana.kernels.draft_selection import sampled_lattice
+        d = self.device
+        w = self.proposer.sample_width
+        mqa = st["mqa"]
+        for depth in range(2, self.k + 1):
+            ms = {
+                "tok0": torch.zeros(b, dtype=torch.int64, device=d),
+                "hid0": torch.zeros(b, self.mtp.hidden_width, dtype=torch.bfloat16, device=d),
+                "pos": torch.zeros((depth, b), dtype=torch.int64, device=d),
+                "pages": torch.zeros((depth, b), dtype=torch.int32, device=d),
+                "lens": torch.ones((depth, b), dtype=torch.int32, device=d),
+                "lens_host": torch.ones((depth, b), dtype=torch.int32, pin_memory=True),
+                "params": torch.tensor([[1.0, 0.0, 1.0, 1.0, 0.0]] * b, dtype=torch.float32, device=d),
+                "rng": torch.zeros((depth, b, 2), dtype=torch.int64, device=d),
+                "out_drafts": torch.zeros((b, depth), dtype=torch.int64, device=d),
+                "out_laws": torch.zeros((b, depth, w), dtype=torch.float32, device=d),
+                "out_supports": torch.zeros((b, depth, w), dtype=torch.int64, device=d),
+            }
+            def body_multi(ms=ms, depth=depth, mqa=mqa, b=b, w=w):
+                saved = self.mtp._attn
+                self.mtp._attn = mqa
+                try:
+                    tok = ms["tok0"]
+                    hid = ms["hid0"]
+                    for j in range(depth):
+                        mqa._active_lens = ms["lens"][j]
+                        hid = self.mtp.forward_static(tok, hid, ms["pos"][j], ms["pages"][j])
+                        _, _, cand = draft_outputs(self.mtp, hid, False, w)
+                        ids, vals = cand
+                        t_j, l_j = sampled_lattice(
+                            ids.view(b, 1, w),
+                            vals.float().contiguous().view(b, 1, 1, w).expand(b, 1, w, w),
+                            ms["params"],
+                            ms["rng"][j],
+                        )
+                        tok = t_j[:, 0]
+                        ms["out_drafts"][:, j].copy_(tok)
+                        ms["out_laws"][:, j].copy_(l_j[:, 0])
+                        ms["out_supports"][:, j].copy_(ids)
+                finally:
+                    mqa._active_lens = None
+                    self.mtp._attn = saved
+            self._mqa_multi_graphs[(b, depth)] = graph_set.capture(self._pool, body_multi, warmup=body_multi)
+            self._mqa_multi_st[(b, depth)] = ms
+
+    def run_multi(self, depth: int, tok0: torch.Tensor, hid0: torch.Tensor, positions: torch.Tensor,
+                  step_pages: torch.Tensor, kv_full: list[torch.Tensor], base_lens: list[int],
+                  params: torch.Tensor, rng: torch.Tensor):
+        """Execute all `depth` MTP steps + sampling in ONE single CUDA graph replay!"""
+        b = tok0.shape[0]
+        size = self.pick(b)
+        key = (size, depth)
+        if key not in self._mqa_multi_graphs:
+            return None
+        if any(f.shape[0] > _MQA_FAST_MAX_CTX for f in kv_full):
+            return None
+        st = self._st[size]
+        mqa = st["mqa"]
+        ms = self._mqa_multi_st[key]
+        ms["tok0"][:b].copy_(tok0)
+        ms["hid0"][:b].copy_(hid0)
+        ms["pos"][:, :b].copy_(positions)
+        ms["pages"][:, :b].copy_(step_pages)
+        ms["params"][:b].copy_(params)
+        ms["rng"][:, :b].copy_(rng)
+        if size > b:
+            ms["tok0"][b:].zero_()
+            ms["pos"][:, b:].zero_()
+            pad_pg = self.mtp.kv.pad_pages(size - b)
+            for j in range(depth):
+                ms["pages"][j, b:].copy_(pad_pg)
+            ms["params"][b:, 3] = 1.0  # greedy for pad rows
+        for i, f in enumerate(kv_full):
+            mqa.pages[i, :f.shape[0]].copy_(f, non_blocking=True)
+            L0 = base_lens[i]
+            for j in range(depth):
+                ms["lens_host"][j, i] = L0 + j
+        for i in range(b, size):
+            for j in range(depth):
+                ms["lens_host"][j, i] = 1
+        ms["lens"].copy_(ms["lens_host"], non_blocking=True)
+        self._mqa_multi_graphs[key].replay()
+        return ms["out_drafts"][:b], ms["out_laws"][:b], ms["out_supports"][:b]
 
     def pick(self, b: int) -> int:
         return graph_set.pick(self.sizes, b)

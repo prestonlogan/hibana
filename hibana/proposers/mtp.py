@@ -204,8 +204,19 @@ class MtpProposer:
         laws, supports = [], []
         if sampled and self.context.device.type == "cuda":
             self._rows = draft_rows(requests, depth, self.sample_width, self.context.device)
-        drafts, confs = [], []
         hidden, token = torch.cat(hids), inputs.tokens
+        if (graphs and self.graphs is not None and depth > 1 and self.sample
+                and not self.with_confidence and self._draft_events is None
+                and self.context.device.type == "cuda"):
+            params, rng = self._rows if sampled else draft_rows(requests, depth, self.sample_width, self.context.device)
+            base_lens = [r.context_len - 1 for r in requests]
+            res = self.graphs.run_multi(depth, token, hidden, positions, step_pages, full, base_lens, params, rng)
+            if res is not None:
+                d_out, l_out, s_out = res
+                if sampled:
+                    return Proposal(d_out.clone(), l_out.clone(), s_out.clone(), confidence=None, columns=None)
+                return Proposal(d_out.clone(), confidence=None, columns=None)
+        drafts, confs = [], []
         for j in range(1, depth + 1):
             kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
