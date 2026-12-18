@@ -159,7 +159,33 @@ class NemochonkIndexer:
         cache_s = kv_pool.page_aux[self.ks_name]
         out_pages = torch.full((t, self.topk), -1, dtype=torch.int32, device=x.device)
         k_sel = min(self.topk, cap)
-        block_k = 64
+        # Fast tensor-core path for prefill chunks (t >= 32 and single contiguous sequence base)
+        use_tc = (t >= 32 and not torch.cuda.is_current_stream_capturing() and bool((base == base[0]).all()))
+        if use_tc:
+            b0 = int(base[0].item())
+            k_len = min(cap, table.numel() - b0)
+            seq_pages = table[b0:b0 + k_len].long()
+            k_bf = cache_k.index_select(0, seq_pages).to(torch.bfloat16)  # [k_len, 128]
+            ks_f = cache_s.index_select(0, seq_pages)  # [k_len]
+            q_bf = q_fp8.to(torch.bfloat16)  # [t, H, 128]
+            k_pos = torch.arange(k_len, device=x.device, dtype=positions.dtype)
+            k_sel_eff = min(k_sel, k_len)
+            tc_chunk = 256
+            for a in range(0, t, tc_chunk):
+                b = min(t, a + tc_chunk)
+                # [H, rows, 128] @ [1, 128, k_len] -> [H, rows, k_len] on BF16 tensor cores
+                dots = torch.matmul(q_bf[a:b].transpose(0, 1), k_bf.transpose(0, 1)).float()
+                dots = F.relu(dots) * w_scaled[a:b].transpose(0, 1).unsqueeze(-1)
+                scores = dots.sum(dim=0) * ks_f.unsqueeze(0)
+                mask = k_pos.unsqueeze(0) > positions[a:b].unsqueeze(1)
+                scores = scores.masked_fill(mask, float("-inf"))
+                top_vals, top_pos = scores.topk(k_sel_eff, dim=-1)
+                valid = top_vals > float("-inf")
+                pages = seq_pages.index_select(0, top_pos.reshape(-1)).view(b - a, k_sel_eff).to(torch.int32)
+                out_pages[a:b, :k_sel_eff] = torch.where(valid, pages, torch.full_like(pages, -1))
+            return out_pages
+
+        block_k = 128
         for a in range(0, t, chunk):
             b = min(t, a + chunk)
             rows = b - a

@@ -19,7 +19,7 @@ def module():
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     rev = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]
     return load(name=f"hibana_mxfp4_moe_{rev}", sources=[str(_SRC)],
-                extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
+                extra_cuda_cflags=["-O3"], verbose=False)
 
 
 def run_small(x, topk_ids, topk_weights, w1, s1, w2, s2, clamp_scale: float = 16.0) -> torch.Tensor:

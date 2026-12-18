@@ -115,6 +115,110 @@ def _mqa_fp8_attn_kernel(
     tl.store(out_ptr + row * so_t + offs_h[:, None] * so_h + (GROUP + offs_g)[None, :], (acc1 * inv_sum[:, None]).to(tl.bfloat16))
 
 
+
+@triton.jit
+def _mqa_fp8_splitk_kernel(
+    q_ptr, cache_k_ptr, cache_v_ptr, scales_ptr,
+    indices_ptr, table_ptr, base_ptr, pos_ptr,
+    part_out_ptr, part_lse_ptr,
+    sq_t, sq_h, sc_p, ss_p, si_t, spo_t, spo_s, spo_h, spl_t, spl_s,
+    sm_scale_log2, topk_limit,
+    N_HEADS: tl.constexpr, GROUP: tl.constexpr, BLOCK_N: tl.constexpr,
+    SPLITS: tl.constexpr, SPARSE: tl.constexpr,
+):
+    """Split-K FP8 block-scaled MQA partial reduction across SPLITS parallel blocks per query row."""
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1).to(tl.int64)
+    offs_h = tl.arange(0, N_HEADS)
+    offs_g = tl.arange(0, GROUP)
+    q0 = tl.load(q_ptr + row * sq_t + offs_h[:, None] * sq_h + offs_g[None, :]).to(tl.bfloat16)
+    q1 = tl.load(q_ptr + row * sq_t + offs_h[:, None] * sq_h + (GROUP + offs_g)[None, :]).to(tl.bfloat16)
+
+    if SPARSE:
+        loop_end = topk_limit
+        idx_row = indices_ptr + row * si_t
+    else:
+        loop_end = tl.load(pos_ptr + row).to(tl.int32) + 1
+        base = tl.load(base_ptr + row).to(tl.int64)
+        idx_row = table_ptr + base
+
+    total_tiles = (loop_end + BLOCK_N - 1) // BLOCK_N
+    tiles_per = (total_tiles + SPLITS - 1) // SPLITS
+    tile_start = split * tiles_per
+    tile_end = tl.minimum(tile_start + tiles_per, total_tiles)
+
+    e_max = tl.full([N_HEADS], -float("inf"), dtype=tl.float32)
+    e_sum = tl.zeros([N_HEADS], dtype=tl.float32)
+    acc0 = tl.zeros([N_HEADS, GROUP], dtype=tl.float32)
+    acc1 = tl.zeros([N_HEADS, GROUP], dtype=tl.float32)
+
+    offs_n = tl.arange(0, BLOCK_N)
+    for t_idx in range(tile_start, tile_end):
+        cur = t_idx * BLOCK_N + offs_n
+        in_range = cur < loop_end
+        raw_page = tl.load(idx_row + cur, mask=in_range, other=-1)
+        valid = in_range & (raw_page >= 0)
+        page = tl.where(valid, raw_page, 0).to(tl.int64)
+
+        ks0 = tl.load(scales_ptr + page * ss_p + 0, mask=valid, other=0.0)
+        ks1 = tl.load(scales_ptr + page * ss_p + 1, mask=valid, other=0.0)
+        vs0 = tl.load(scales_ptr + page * ss_p + 2, mask=valid, other=0.0)
+        vs1 = tl.load(scales_ptr + page * ss_p + 3, mask=valid, other=0.0)
+
+        k0 = tl.load(cache_k_ptr + page[None, :] * sc_p + offs_g[:, None], mask=valid[None, :], other=0.0).to(tl.bfloat16)
+        k1 = tl.load(cache_k_ptr + page[None, :] * sc_p + (GROUP + offs_g)[:, None], mask=valid[None, :], other=0.0).to(tl.bfloat16)
+        qk = (tl.dot(q0, k0) * ks0[None, :] + tl.dot(q1, k1) * ks1[None, :]) * sm_scale_log2
+        qk = tl.where(valid[None, :], qk, -float("inf"))
+
+        tile_max = tl.max(qk, axis=1)
+        n_max = tl.maximum(e_max, tile_max)
+        safe_max = tl.where(n_max == -float("inf"), 0.0, n_max)
+        re_scale = tl.exp2(e_max - safe_max)
+        p = tl.where(valid[None, :], tl.exp2(qk - safe_max[:, None]), 0.0)
+        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
+
+        v0 = tl.load(cache_v_ptr + page[:, None] * sc_p + offs_g[None, :], mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        v1 = tl.load(cache_v_ptr + page[:, None] * sc_p + (GROUP + offs_g)[None, :], mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        p0 = (p * vs0[None, :]).to(tl.bfloat16)
+        p1 = (p * vs1[None, :]).to(tl.bfloat16)
+        acc0 = acc0 * re_scale[:, None] + tl.dot(p0, v0)
+        acc1 = acc1 * re_scale[:, None] + tl.dot(p1, v1)
+        e_max = n_max
+
+    inv_sum = tl.where(e_sum > 0.0, 1.0 / e_sum, 0.0)
+    lse = tl.where(e_sum > 0.0, e_max + tl.log2(e_sum), -float("inf"))
+    base_po = part_out_ptr + row * spo_t + split * spo_s
+    tl.store(base_po + offs_h[:, None] * spo_h + offs_g[None, :], acc0 * inv_sum[:, None])
+    tl.store(base_po + offs_h[:, None] * spo_h + (GROUP + offs_g)[None, :], acc1 * inv_sum[:, None])
+    tl.store(part_lse_ptr + row * spl_t + split * spl_s + offs_h, lse)
+
+
+@triton.jit
+def _mqa_fp8_combine_kernel(
+    part_out_ptr, part_lse_ptr, out_ptr,
+    spo_t, spo_s, spo_h, spl_t, spl_s, so_t, so_h,
+    N_HEADS: tl.constexpr, GROUP: tl.constexpr, SPLITS: tl.constexpr,
+):
+    """Exact log2-space online-softmax merge across SPLITS partial attention outputs."""
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    offs_s = tl.arange(0, SPLITS)
+    offs_g = tl.arange(0, GROUP)
+    lses = tl.load(part_lse_ptr + row * spl_t + offs_s * spl_s + head)
+    m = tl.max(lses, axis=0)
+    safe_m = tl.where(m == -float("inf"), 0.0, m)
+    w = tl.where(lses > -float("inf"), tl.exp2(lses - safe_m), 0.0)
+    w_sum = tl.sum(w, axis=0)
+    inv = tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
+    wn = w * inv
+
+    base_po = part_out_ptr + row * spo_t + offs_s[:, None] * spo_s + head * spo_h
+    o0 = tl.sum(tl.load(base_po + offs_g[None, :]) * wn[:, None], axis=0)
+    o1 = tl.sum(tl.load(base_po + (GROUP + offs_g)[None, :]) * wn[:, None], axis=0)
+    tl.store(out_ptr + row * so_t + head * so_h + offs_g, o0.to(tl.bfloat16))
+    tl.store(out_ptr + row * so_t + head * so_h + GROUP + offs_g, o1.to(tl.bfloat16))
+
+
 class NemochonkAttention:
     """DSA Sparse MQA full-attention block (8 trunk layers)."""
 
@@ -200,7 +304,38 @@ class NemochonkAttention:
         scales = ctx.kv_pool.page_aux[self.scale_aux_name]
         out = torch.empty((t, self.num_heads, self.head_dim), dtype=torch.bfloat16, device=x.device)
 
-        if selected is not None:
+        splits = 8 if t <= 8 else (4 if t <= 32 else 1)
+        if splits > 1:
+            part_out = torch.empty((t, splits, self.num_heads, self.head_dim), dtype=torch.float32, device=x.device)
+            part_lse = torch.empty((t, splits, self.num_heads), dtype=torch.float32, device=x.device)
+            if selected is not None:
+                _mqa_fp8_splitk_kernel[(t, splits)](
+                    q, cache_k, cache_v, scales,
+                    selected, selected, ctx.positions, ctx.positions, part_out, part_lse,
+                    q.stride(0), q.stride(1), cache_k.stride(0), scales.stride(0),
+                    selected.stride(0), part_out.stride(0), part_out.stride(1), part_out.stride(2),
+                    part_lse.stride(0), part_lse.stride(1),
+                    self.sm_scale_log2, selected.shape[1],
+                    N_HEADS=self.num_heads, GROUP=_GROUP, BLOCK_N=64, SPLITS=splits, SPARSE=True, num_warps=4,
+                )
+            else:
+                table, base = self._dense_table_and_base(ctx, x.device)
+                _mqa_fp8_splitk_kernel[(t, splits)](
+                    q, cache_k, cache_v, scales,
+                    table, table, base, ctx.positions, part_out, part_lse,
+                    q.stride(0), q.stride(1), cache_k.stride(0), scales.stride(0),
+                    0, part_out.stride(0), part_out.stride(1), part_out.stride(2),
+                    part_lse.stride(0), part_lse.stride(1),
+                    self.sm_scale_log2, 0,
+                    N_HEADS=self.num_heads, GROUP=_GROUP, BLOCK_N=64, SPLITS=splits, SPARSE=False, num_warps=4,
+                )
+            _mqa_fp8_combine_kernel[(t, self.num_heads)](
+                part_out, part_lse, out,
+                part_out.stride(0), part_out.stride(1), part_out.stride(2),
+                part_lse.stride(0), part_lse.stride(1), out.stride(0), out.stride(1),
+                N_HEADS=self.num_heads, GROUP=_GROUP, SPLITS=splits, num_warps=2,
+            )
+        elif selected is not None:
             _mqa_fp8_attn_kernel[(t,)](
                 q, cache_k, cache_v, scales,
                 selected, selected, ctx.positions, ctx.positions, out,

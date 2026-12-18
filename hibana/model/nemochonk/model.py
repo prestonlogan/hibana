@@ -167,6 +167,19 @@ class Nemochonk:
             w.close()
 
         _drop_page_cache(snap)
+        if self.device.type == "cuda":
+            if use_nf12:
+                _ = self.lm_head(torch.zeros((5, self.lm_head.in_features), dtype=torch.bfloat16, device=self.device))
+            for blk in self.layers:
+                if isinstance(blk.mlp, NemochonkMoe):
+                    for wm in (64, 257):
+                        _w_x = torch.zeros((wm, blk.mlp.experts.latent), dtype=torch.bfloat16, device=self.device)
+                        _w_id = torch.zeros((wm, blk.mlp.topk), dtype=torch.int32, device=self.device)
+                        _w_wt = torch.zeros((wm, blk.mlp.topk), dtype=torch.float32, device=self.device)
+                        _ = blk.mlp.experts._prefill_grouped(_w_x, _w_id, _w_wt)
+                        del _w_x, _w_id, _w_wt
+                    break
+            torch.cuda.synchronize()
         if log:
             log(f"NemoChonk-Nano loaded in {time.perf_counter() - started:.1f}s ({self.bytes / 2**30:.2f} GiB weights)")
 

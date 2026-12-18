@@ -37,25 +37,56 @@ def quantize_weight_to_mxfp8(weight: torch.Tensor, scale: torch.Tensor) -> tuple
     return qweight, e8m0
 
 
-_PLAN_CACHE: dict[tuple[int, int, str], object] = {}
+_PLAN_CACHE: dict[tuple[int, int, str], tuple[object, dict[int, object]]] = {}
 _CAPACITY = 4096
+
+# Measured GB10 SM121 b12x MXFP8 tile winners (cold L2 sweep): (N, K) -> (mode, tile_n, tile_k, split_k)
+_TUNED_MXFP8: dict[tuple[int, int], tuple[str, int, int, int]] = {
+    (4096, 3072): ("a16", 64, 64, 8),     # shared_w1
+    (3072, 4096): ("a16", 64, 128, 1),    # shared_w2 & dsa_o
+    (12288, 3072): ("a16", 64, 128, 8),   # dense_w1
+    (3072, 12288): ("a16", 64, 128, 8),   # dense_w2
+    (4608, 3072): ("a16", 64, 128, 8),    # dsa_qkv
+    (3072, 6144): ("a16", 64, 128, 1),    # mtp_linear
+}
 
 
 def _get_mxfp8_plan(in_features: int, out_features: int, device: torch.device):
     key = (in_features, out_features, str(device))
-    plan = _PLAN_CACHE.get(key)
-    if plan is not None:
-        return plan
+    cached = _PLAN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    import logging
     from b12x.gemm import blockscaled
     from b12x.preparation.types import require_prepared
-    query = blockscaled.BlockscaledQuery(
-        recipe="mxfp8", num_tokens=_CAPACITY, in_features=in_features,
-        padded_in_features=in_features, out_features=out_features, activation_mode="auto",
-    )
-    plan = blockscaled.plan_regimes(query, exact_m=(1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64))
-    require_prepared(plan, "gemm.blockscaled_precision", device)
-    _PLAN_CACHE[key] = plan
-    return plan
+    log = logging.getLogger("b12x.preparation")
+    prev = log.level
+    log.setLevel(logging.ERROR)
+    try:
+        query = blockscaled.BlockscaledQuery(
+            recipe="mxfp8", num_tokens=_CAPACITY, in_features=in_features,
+            padded_in_features=in_features, out_features=out_features, activation_mode="auto",
+        )
+        tuned: dict[int, object] = {}
+        cfg_t = _TUNED_MXFP8.get((out_features, in_features))
+        if cfg_t is not None:
+            mode, tn, tk, sk = cfg_t
+            bcfg = blockscaled.BlockscaledConfig(mode=mode, tile_m=None, tile_n=tn, tile_k=tk, split_k=sk)
+            for m in (1, 2, 3, 4, 5, 6, 8, 12, 16):
+                q_m = blockscaled.BlockscaledQuery(
+                    recipe="mxfp8", num_tokens=m, expected_m=m, in_features=in_features,
+                    padded_in_features=in_features, out_features=out_features, activation_mode=mode,
+                )
+                pm = blockscaled.plan(q_m, override=bcfg)
+                require_prepared(pm, "gemm.blockscaled_precision", device)
+                tuned[m] = pm
+        exact = tuple(m for m in (1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 64) if m not in tuned)
+        plan = blockscaled.plan_regimes(query, exact_m=exact)
+        require_prepared(plan, "gemm.blockscaled_precision", device)
+    finally:
+        log.setLevel(prev)
+    _PLAN_CACHE[key] = (plan, tuned)
+    return plan, tuned
 
 
 class MxFp8Linear:
@@ -66,7 +97,7 @@ class MxFp8Linear:
         self.qweight = qweight.contiguous()
         self.scale = e8m0_scale.contiguous()
         self.packed = pack_weight(self.qweight, self.scale, recipe="mxfp8")
-        self.plan = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
+        self.plan, self.tuned = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
         self.shard = shard
         self.w3 = None
 
@@ -107,7 +138,7 @@ class MxFp8Linear:
         if m == 0:
             return torch.empty((*x.shape[:-1], self.out_features), dtype=x.dtype, device=x.device)
         if m <= _CAPACITY:
-            out = blockscaled.mm(flat, self.packed, plan=self.plan)
+            out = blockscaled.mm(flat, self.packed, plan=self.tuned.get(m, self.plan))
         else:
             out = torch.cat([blockscaled.mm(flat[i:i + _CAPACITY], self.packed, plan=self.plan)
                              for i in range(0, m, _CAPACITY)], dim=0)
