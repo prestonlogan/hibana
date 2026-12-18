@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -180,7 +182,16 @@ class Bf16Linear:
         self.scale = None
         self.shard = shard
         self.w3 = None
-        self.nf12 = nf12_mod.copy(self.weight, parts=parts) if (use_nf12 and self.weight.shape[1] % nf12_mod.CHUNK == 0) else None
+        use_nf11 = (os.environ.get("HIBANA_NEMOCHONK_NF11", "0") == "1"
+                    and use_nf12 and self.weight.is_cuda and self.weight.shape[1] % nf12_mod.CHUNK == 0
+                    and self.weight.shape[0] <= 65536)
+        if use_nf11:
+            from hibana.kernels import nf11 as nf11_mod
+            self.nf11 = nf11_mod.pack(self.weight)
+            self.nf12 = None
+        else:
+            self.nf11 = None
+            self.nf12 = nf12_mod.copy(self.weight, parts=parts) if (use_nf12 and self.weight.shape[1] % nf12_mod.CHUNK == 0) else None
 
     @classmethod
     def load(cls, w, names: list[str], device: torch.device, *, use_nf12: bool = False,
@@ -200,7 +211,7 @@ class Bf16Linear:
 
     @property
     def bytes(self) -> int:
-        return self.weight.numel() * 2 + (self.nf12.bytes if self.nf12 is not None else 0)
+        return self.weight.numel() * 2 + (self.nf11.bytes if self.nf11 is not None else 0) + (self.nf12.bytes if self.nf12 is not None else 0)
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float()
@@ -208,6 +219,9 @@ class Bf16Linear:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
         rows = flat.shape[0]
+        if self.nf11 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
+            from hibana.kernels import nf11 as nf11_mod
+            return nf11_mod.gemv(flat, self.nf11).reshape(*x.shape[:-1], self.out_features)
         if self.nf12 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and flat.is_contiguous() and flat.data_ptr() % 16 == 0:
             from hibana.kernels import inkling
             if 0 < rows <= inkling.GEMV_ROWS:
