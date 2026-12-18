@@ -25,7 +25,7 @@ _builds: list[threading.Thread] = []
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, gdp_verify, inkling, iq2_moe, kv_copy, nemotron_moe, nvfp4_moe,
+    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, gdp_verify, inkling, mxfp4_moe, iq2_moe, kv_copy, nemotron_moe, nvfp4_moe,
                                 verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
@@ -54,7 +54,7 @@ def needed(target, cfg, tp_size: int = 1) -> list:
     if target.family == "qwen38" and cfg.kv_format == "nvfp4" and cfg.verify_attention == "auto":
         loaders.append(verify_attn_cuda.module)
     if target.family == "nemochonk":
-        loaders.append(gdp_verify.module)
+        loaders.extend([gdp_verify.module, mxfp4_moe.module])
     if cfg.ssd:
         loaders.append(kv_copy.module)
     return loaders

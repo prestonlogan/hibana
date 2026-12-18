@@ -151,8 +151,11 @@ class Bf16Linear:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
         rows = flat.shape[0]
-        if self.nf12 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and flat.is_contiguous():
+        if self.nf12 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and flat.is_contiguous() and flat.data_ptr() % 16 == 0:
             from hibana.kernels import inkling
-            if 0 < rows <= inkling.GEMV_ROWS and flat.data_ptr() % 16 == 0:
-                return inkling.gemv_nf12(flat, self.nf12).reshape(*x.shape[:-1], self.out_features)
+            if 0 < rows <= inkling.GEMV_ROWS:
+                return inkling.gemv(flat, self.nf12).reshape(*x.shape[:-1], self.out_features)
+            if inkling.GEMV_ROWS < rows <= inkling.QKV_ROWS:
+                splits = inkling.qkv_splits(self.out_features, self.in_features, flat.device) if len(self.nf12.parts) == 1 else 1
+                return inkling.qkv(flat, self.nf12, splits=splits).reshape(*x.shape[:-1], self.out_features)
         return F.linear(flat, self.weight).reshape(*x.shape[:-1], self.out_features)

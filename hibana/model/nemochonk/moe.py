@@ -219,6 +219,65 @@ def dequant_mxfp4(w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype = torch.b
     return out
 
 
+
+@triton.jit
+def _mxfp4_grouped_gemm_kernel(
+    x_ptr, src_idx_ptr, dst_idx_ptr, weight_ptr,
+    tile_expert_ptr, tile_start_ptr, tile_len_ptr,
+    w_ptr, s_ptr, out_ptr,
+    sx_m, sw_e, sw_n, ss_e, ss_n, so_m,
+    K_HALF: tl.constexpr, N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_KH: tl.constexpr,
+    APPLY_ACT: tl.constexpr, APPLY_WEIGHT: tl.constexpr,
+    CLAMP_SCALE: tl.constexpr,
+):
+    """Single-launch grouped MXFP4 tensor-core GEMM for all active experts in a prefill chunk."""
+    tile = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    e = tl.load(tile_expert_ptr + tile).to(tl.int64)
+    t_start = tl.load(tile_start_ptr + tile).to(tl.int64)
+    t_len = tl.load(tile_len_ptr + tile).to(tl.int64)
+
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < t_len
+    pos = t_start + offs_m
+    src_rows = tl.load(src_idx_ptr + pos, mask=mask_m, other=0).to(tl.int64)
+    dst_rows = tl.load(dst_idx_ptr + pos, mask=mask_m, other=0).to(tl.int64)
+
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_kh = tl.arange(0, BLOCK_KH)
+    GROUPS: tl.constexpr = BLOCK_KH // 16
+    offs_g = tl.arange(0, GROUPS)
+
+    w_base = w_ptr + e * sw_e + offs_n[:, None] * sw_n
+    s_base = s_ptr + e * ss_e + offs_n[:, None] * ss_n
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, K_HALF, BLOCK_KH):
+        kh = k0 + offs_kh
+        xe = tl.load(x_ptr + src_rows[:, None] * sx_m + (2 * kh)[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        xo = tl.load(x_ptr + src_rows[:, None] * sx_m + (2 * kh + 1)[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        codes = tl.load(w_base + kh[None, :], mask=mask_n[:, None], other=0)
+        sf_u8 = tl.load(s_base + (k0 // 16 + offs_g)[None, :], mask=mask_n[:, None], other=0)
+        sf = (sf_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        we, wo = _e2m1x2(codes)
+        we_b = tl.reshape(tl.reshape(we.to(tl.float32), (BLOCK_N, GROUPS, 16)) * sf[:, :, None], (BLOCK_N, BLOCK_KH)).to(tl.bfloat16)
+        wo_b = tl.reshape(tl.reshape(wo.to(tl.float32), (BLOCK_N, GROUPS, 16)) * sf[:, :, None], (BLOCK_N, BLOCK_KH)).to(tl.bfloat16)
+        acc = tl.dot(xe, tl.trans(we_b), acc)
+        acc = tl.dot(xo, tl.trans(wo_b), acc)
+
+    if APPLY_ACT:
+        c = (CLAMP_SCALE * tldevice.tanh(acc * (1.0 / CLAMP_SCALE))).to(tl.bfloat16).to(tl.float32)
+        r = tl.maximum(0.0, c)
+        acc = r * r
+    if APPLY_WEIGHT:
+        wt = tl.load(weight_ptr + dst_rows, mask=mask_m, other=0.0).to(tl.float32)
+        acc = acc * wt[:, None]
+    tl.store(out_ptr + dst_rows[:, None] * so_m + offs_n[None, :], acc.to(out_ptr.dtype.element_ty),
+             mask=mask_m[:, None] & mask_n[None, :])
+
+
 class MxFp4Experts:
     """512 packed MXFP4 routed experts (E2M1 + UE8M0/32) with clamped_relu2(16.0)."""
 
@@ -239,9 +298,9 @@ class MxFp4Experts:
         m, topk = topk_ids.shape
         if m == 0:
             return torch.empty((0, self.latent), dtype=x.dtype, device=x.device)
-        if m > 16 and not torch.cuda.is_current_stream_capturing():
+        if m > 32 and not torch.cuda.is_current_stream_capturing():
             return self._prefill_grouped(x, topk_ids, topk_weights)
-        if self.use_cuda_moe and m <= 16:
+        if self.use_cuda_moe and m <= 32:
             from hibana.kernels import mxfp4_moe
             return mxfp4_moe.run_small(x, topk_ids, topk_weights, self.w1, self.s1, self.w2, self.s2, self.clamp_scale)
         x = x.contiguous()
@@ -277,38 +336,66 @@ class MxFp4Experts:
 
 
     def _prefill_grouped(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
-        """Grouped prefill path: dequantize each active MXFP4 expert once for all tokens routed to it."""
+        """Single-launch Triton grouped MXFP4 tensor-core GEMM across all active experts."""
         m, topk = topk_ids.shape
+        device = x.device
+        x = x.contiguous()
         flat_ids = topk_ids.reshape(-1)
-        flat_w = topk_weights.reshape(-1)
-        valid = flat_ids >= 0
-        if not bool(valid.any()):
-            return torch.zeros((m, self.latent), dtype=x.dtype, device=x.device)
+        flat_w = topk_weights.reshape(-1).contiguous()
         order = torch.argsort(flat_ids)
         sorted_ids = flat_ids[order]
         neg_cnt = int((sorted_ids < 0).sum().item())
         if neg_cnt:
             order = order[neg_cnt:]
             sorted_ids = sorted_ids[neg_cnt:]
+        total_pairs = order.numel()
+        if total_pairs == 0:
+            return torch.zeros((m, self.latent), dtype=x.dtype, device=device)
+
         counts = torch.bincount(sorted_ids, minlength=self.num_experts)
-        starts = torch.zeros(self.num_experts + 1, dtype=torch.int64, device=x.device)
-        starts[1:] = counts.cumsum(0)
-        active = counts.nonzero(as_tuple=False).squeeze(-1).tolist()
-        starts_cpu = starts.tolist()
-        tok_idx = order // topk
-        x_sorted = x.index_select(0, tok_idx)
-        w_sorted = flat_w.index_select(0, order).unsqueeze(-1)
-        out_sorted = torch.empty((order.numel(), self.latent), dtype=torch.float32, device=x.device)
-        for e in active:
-            a, b = starts_cpu[e], starts_cpu[e + 1]
-            xe = x_sorted[a:b]
-            w1_bf16 = dequant_mxfp4(self.w1[e], self.s1[e], x.dtype)
-            h = clamped_relu2(F.linear(xe, w1_bf16), self.clamp_scale)
-            w2_bf16 = dequant_mxfp4(self.w2[e], self.s2[e], x.dtype)
-            out_sorted[a:b] = F.linear(h, w2_bf16).float() * w_sorted[a:b]
-        out = torch.zeros((m, self.latent), dtype=torch.float32, device=x.device)
-        out.index_add_(0, tok_idx, out_sorted)
-        return out.to(x.dtype)
+        starts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=device)
+        starts[1:] = counts.cumsum(0, dtype=torch.int32)
+        block_m = 16 if m <= 256 else 32
+        n_tiles = ((counts + block_m - 1) // block_m).to(torch.int64)
+        total_tiles = int(n_tiles.sum().item())
+        tile_expert = torch.repeat_interleave(
+            torch.arange(self.num_experts, dtype=torch.int32, device=device), n_tiles, output_size=total_tiles
+        )
+        tile_offsets = torch.zeros(self.num_experts, dtype=torch.int32, device=device)
+        if self.num_experts > 1:
+            tile_offsets[1:] = n_tiles[:-1].cumsum(0, dtype=torch.int32)
+        local_tile = torch.arange(total_tiles, dtype=torch.int32, device=device) - tile_offsets[tile_expert]
+        tile_start = starts[tile_expert] + local_tile * block_m
+        tile_len = (starts[tile_expert + 1] - tile_start).clamp(max=block_m)
+
+        pair_idx = order.to(torch.int32).contiguous()
+        tok_idx = (order // topk).to(torch.int32).contiguous()
+        pairs_total = m * topk
+
+        inter = torch.empty((pairs_total, self.inter), dtype=x.dtype, device=device)
+        _mxfp4_grouped_gemm_kernel[(total_tiles, triton.cdiv(self.inter, 64))](
+            x, tok_idx, pair_idx, flat_w,
+            tile_expert, tile_start, tile_len,
+            self.w1, self.s1, inter,
+            x.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1), inter.stride(0),
+            K_HALF=self.latent // 2, N=self.inter,
+            BLOCK_M=block_m, BLOCK_N=64, BLOCK_KH=64,
+            APPLY_ACT=True, APPLY_WEIGHT=False, CLAMP_SCALE=self.clamp_scale,
+            num_warps=4, num_stages=2,
+        )
+
+        pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
+        _mxfp4_grouped_gemm_kernel[(total_tiles, triton.cdiv(self.latent, 64))](
+            inter, pair_idx, pair_idx, flat_w,
+            tile_expert, tile_start, tile_len,
+            self.w2, self.s2, pair_out,
+            inter.stride(0), self.w2.stride(0), self.w2.stride(1), self.s2.stride(0), self.s2.stride(1), pair_out.stride(0),
+            K_HALF=self.inter // 2, N=self.latent,
+            BLOCK_M=block_m, BLOCK_N=64, BLOCK_KH=64,
+            APPLY_ACT=False, APPLY_WEIGHT=True, CLAMP_SCALE=self.clamp_scale,
+            num_warps=4, num_stages=2,
+        )
+        return pair_out.view(m, topk, self.latent).sum(dim=1).to(x.dtype)
 
 
 def load_mxfp4_experts(w, prefix: str, num_experts: int, inter: int, latent: int, device: torch.device,

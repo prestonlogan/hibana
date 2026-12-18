@@ -1,7 +1,7 @@
 // Native SM121 MXFP4 (E2M1 + UE8M0/32) distinct-expert MoE kernel for NemoChonk-Nano.
-// Exact published MXFP4 weights, fused clamped_relu2(16.0), CUDA-graph safe for M <= 16.
-// Reads each distinct active expert ONCE across all tokens in the batch using streaming uint4 loads
-// and hardware PTX cvt.rn.f16x2.e2m1x2, multiplying each 32-element block dot by its UE8M0 scale once.
+// Exact published MXFP4 weights, fused clamped_relu2(16.0), CUDA-graph safe for M <= 32.
+// O(pairs) shared-memory expert grouping; reads each distinct expert ONCE across all tokens in the batch
+// using streaming uint4 loads and hardware PTX cvt.rn.f16x2.e2m1x2.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,7 +12,8 @@
 
 namespace {
 
-constexpr int MAX_PAIRS_PER_EXPERT = 16;  // M <= 16 (at most 1 pair per token per expert)
+constexpr int MAX_PAIRS_PER_EXPERT = 32;  // M <= 32 (up to batch 8 x 4 verify rows)
+constexpr int NUM_EXPERTS_MAX = 512;
 
 __device__ __forceinline__ float dot8_e2m1_bf16(
     uint32_t word, const __nv_bfloat162* __restrict__ x2) {
@@ -36,7 +37,6 @@ __device__ __forceinline__ float dot8_e2m1_bf16(
   return a0 + a1;
 }
 
-// Dot product of 32 packed E2M1 weights (one uint4 = 16 bytes) against 32 BF16 activations.
 __device__ __forceinline__ float dot32_mxfp4_bf16(
     const uint4 w4, uint8_t sf_u8, const __nv_bfloat162* __restrict__ x2_ptr) {
   float s = dot8_e2m1_bf16(w4.x, x2_ptr + 0)
@@ -47,44 +47,43 @@ __device__ __forceinline__ float dot32_mxfp4_bf16(
   return s * scale;
 }
 
-// Build distinct-expert table for small-M batches (pairs <= 256) in a single thread.
+// O(pairs) distinct-expert grouping using a 512-entry shared-memory map.
 __global__ void group_experts_kernel(
     const int32_t* __restrict__ flat_ids,
     int32_t* __restrict__ uniq_experts,
     int32_t* __restrict__ uniq_counts,
-    int32_t* __restrict__ uniq_pairs,  // [max_uniq, MAX_PAIRS_PER_EXPERT]
+    int32_t* __restrict__ uniq_pairs,  // [pairs, MAX_PAIRS_PER_EXPERT]
     int pairs) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) return;
-  int n_uniq = 0;
-  for (int p = 0; p < pairs; ++p) {
-    const int e = flat_ids[p];
-    if (e < 0) continue;
-    int found = -1;
-    for (int u = 0; u < n_uniq; ++u) {
-      if (uniq_experts[u] == e) {
-        found = u;
-        break;
+  __shared__ int16_t slot_of[NUM_EXPERTS_MAX];
+  for (int i = threadIdx.x; i < NUM_EXPERTS_MAX; i += blockDim.x) slot_of[i] = -1;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int n_uniq = 0;
+    for (int p = 0; p < pairs; ++p) {
+      const int e = flat_ids[p];
+      if (e < 0 || e >= NUM_EXPERTS_MAX) continue;
+      int slot = slot_of[e];
+      if (slot < 0) {
+        slot = n_uniq++;
+        slot_of[e] = static_cast<int16_t>(slot);
+        uniq_experts[slot] = e;
+        uniq_counts[slot] = 0;
+      }
+      const int c = uniq_counts[slot];
+      if (c < MAX_PAIRS_PER_EXPERT) {
+        uniq_pairs[slot * MAX_PAIRS_PER_EXPERT + c] = p;
+        uniq_counts[slot] = c + 1;
       }
     }
-    if (found < 0) {
-      found = n_uniq++;
-      uniq_experts[found] = e;
-      uniq_counts[found] = 0;
+    for (int u = n_uniq; u < pairs; ++u) {
+      uniq_experts[u] = -1;
+      uniq_counts[u] = 0;
     }
-    const int c = uniq_counts[found];
-    if (c < MAX_PAIRS_PER_EXPERT) {
-      uniq_pairs[found * MAX_PAIRS_PER_EXPERT + c] = p;
-      uniq_counts[found] = c + 1;
-    }
-  }
-  for (int u = n_uniq; u < pairs; ++u) {
-    uniq_experts[u] = -1;
-    uniq_counts[u] = 0;
   }
 }
 
 // Up projection: K=768 (24 uint4 blocks/row), N=4096.
-// 8 lanes/row (each reads 3 uint4 blocks = 96 elements), 4 rows/warp, 4 warps/block = 16 rows/block.
+// 8 lanes/row (each reads 3 uint4 blocks), 4 rows/warp, 4 warps/block = 16 rows/block.
 __global__ void mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x,          // [M, 768]
     const int32_t* __restrict__ uniq_experts,     // [pairs]
@@ -100,23 +99,20 @@ __global__ void mxfp4_up_kernel(
   const int cnt = uniq_counts[u];
   if (cnt <= 0) return;
 
-  const int tid = threadIdx.x;  // 0..127 (4 warps)
-  const int sub_row = tid >> 3; // 0..15
-  const int sub_lane = tid & 7; // 0..7
+  const int tid = threadIdx.x;
+  const int sub_row = tid >> 3;
+  const int sub_lane = tid & 7;
   const int row = blockIdx.y * 16 + sub_row;
   if (row >= N) return;
 
   int pair_idx[MAX_PAIRS_PER_EXPERT];
   int src_row[MAX_PAIRS_PER_EXPERT];
   float acc[MAX_PAIRS_PER_EXPERT];
-#pragma unroll
-  for (int c = 0; c < MAX_PAIRS_PER_EXPERT; ++c) {
-    if (c < cnt) {
-      const int p = uniq_pairs[u * MAX_PAIRS_PER_EXPERT + c];
-      pair_idx[c] = p;
-      src_row[c] = p / topk;
-      acc[c] = 0.f;
-    }
+  for (int c = 0; c < cnt; ++c) {
+    const int p = uniq_pairs[u * MAX_PAIRS_PER_EXPERT + c];
+    pair_idx[c] = p;
+    src_row[c] = p / topk;
+    acc[c] = 0.f;
   }
 
   const uint4* w_row = reinterpret_cast<const uint4*>(w1 + ((int64_t)e * N + row) * 384);
@@ -124,24 +120,22 @@ __global__ void mxfp4_up_kernel(
 
 #pragma unroll
   for (int step = 0; step < 3; ++step) {
-    const int blk = sub_lane + step * 8;  // 0..23
+    const int blk = sub_lane + step * 8;
     const uint4 w4 = __ldcs(w_row + blk);
     const uint8_t sf = __ldg(s_row + blk);
-    const int x_off = blk * 16;  // in __nv_bfloat162 units (32 bf16 = 16 bf162)
+    const int x_off = blk * 16;
     for (int c = 0; c < cnt; ++c) {
       const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x + (int64_t)src_row[c] * 768) + x_off;
       acc[c] += dot32_mxfp4_bf16(w4, sf, x2);
     }
   }
 
-  // Reduce across 8 sub-lanes
   for (int c = 0; c < cnt; ++c) {
     float v = acc[c];
     v += __shfl_down_sync(0xffffffffu, v, 4, 8);
     v += __shfl_down_sync(0xffffffffu, v, 2, 8);
     v += __shfl_down_sync(0xffffffffu, v, 1, 8);
     if (sub_lane == 0) {
-      // Exact clamped_relu2(16.0): round clamp to BF16 before relu^2
       const float clamped_f = clamp_scale * tanhf(v * inv_clamp);
       const float rounded = __bfloat162float(__float2bfloat16(clamped_f));
       const float r = rounded > 0.f ? rounded : 0.f;
@@ -151,7 +145,7 @@ __global__ void mxfp4_up_kernel(
 }
 
 // Down projection: K=4096 (128 uint4 blocks/row), N=768.
-// 32 lanes/row (each reads 4 uint4 blocks = 128 elements), 4 warps/block = 4 rows/block.
+// 32 lanes/row (each reads 4 uint4 blocks), 4 warps/block = 4 rows/block.
 __global__ void mxfp4_down_kernel(
     const __nv_bfloat16* __restrict__ inter,      // [pairs, 4096]
     const float* __restrict__ flat_w,             // [pairs]
@@ -176,12 +170,9 @@ __global__ void mxfp4_down_kernel(
 
   int pair_idx[MAX_PAIRS_PER_EXPERT];
   float acc[MAX_PAIRS_PER_EXPERT];
-#pragma unroll
-  for (int c = 0; c < MAX_PAIRS_PER_EXPERT; ++c) {
-    if (c < cnt) {
-      pair_idx[c] = uniq_pairs[u * MAX_PAIRS_PER_EXPERT + c];
-      acc[c] = 0.f;
-    }
+  for (int c = 0; c < cnt; ++c) {
+    pair_idx[c] = uniq_pairs[u * MAX_PAIRS_PER_EXPERT + c];
+    acc[c] = 0.f;
   }
 
   const uint4* w_row = reinterpret_cast<const uint4*>(w2 + ((int64_t)e * N + row) * 2048);
@@ -189,7 +180,7 @@ __global__ void mxfp4_down_kernel(
 
 #pragma unroll
   for (int step = 0; step < 4; ++step) {
-    const int blk = lane + step * 32;  // 0..127
+    const int blk = lane + step * 32;
     const uint4 w4 = __ldcs(w_row + blk);
     const uint8_t sf = __ldg(s_row + blk);
     const int x_off = blk * 16;
@@ -252,7 +243,7 @@ torch::Tensor mxfp4_moe_small(
   auto pair_out = torch::empty({pairs, L}, x.options().dtype(torch::kFloat32));
 
   auto stream = at::cuda::getCurrentCUDAStream();
-  group_experts_kernel<<<1, 1, 0, stream>>>(
+  group_experts_kernel<<<1, 128, 0, stream>>>(
       topk_ids.data_ptr<int32_t>(),
       uniq_experts.data_ptr<int32_t>(),
       uniq_counts.data_ptr<int32_t>(),
@@ -296,5 +287,5 @@ torch::Tensor mxfp4_moe_small(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("mxfp4_moe_small", &mxfp4_moe_small, "Native SM121 MXFP4 distinct-expert MoE for small M");
+  m.def("mxfp4_moe_small", &mxfp4_moe_small, "Native SM121 MXFP4 distinct-expert MoE for small M <= 32");
 }
