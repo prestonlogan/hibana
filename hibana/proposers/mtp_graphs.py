@@ -12,6 +12,31 @@ from hibana.engine.graphs import capture_sizes, check_context_capacity
 from hibana.engine.spec_graphs import _prefill_wrapper
 
 
+
+_MQA_FAST_MAX_CTX = 8192
+
+
+class _ZeroPlanMqaWrapper:
+    """Zero-CPU-plan Split-KV=8 MQA decode wrapper for NemoChonk MTP (H=16, KV_H=1, D=256, L <= 8192)."""
+
+    def __init__(self, b: int, num_heads: int, head_dim: int, device: torch.device):
+        self.pages = torch.zeros((b, _MQA_FAST_MAX_CTX), dtype=torch.int32, device=device)
+        self.lens = torch.ones((b,), dtype=torch.int32, device=device)
+        self.lens_host = torch.ones((b,), dtype=torch.int32, pin_memory=True)
+        self.part_o = torch.empty((b, num_heads, 8, head_dim), dtype=torch.float32, device=device)
+        self.part_m = torch.empty((b, num_heads, 8), dtype=torch.float32, device=device)
+        self.part_l = torch.empty((b, num_heads, 8), dtype=torch.float32, device=device)
+        self.scale = head_dim ** -0.5
+
+    def run(self, q: torch.Tensor, kv_cache) -> torch.Tensor:
+        from hibana.kernels import nemochonk_ops
+        k_c, v_c = kv_cache
+        return nemochonk_ops.mqa_decode_sk8(
+            q, k_c.view(-1, 256), v_c.view(-1, 256),
+            self.pages, self.lens, self.part_o, self.part_m, self.part_l, self.scale,
+        )
+
+
 class DraftGraphs:
     """One-row-per-request graphs for every step, including the pending input."""
 
@@ -27,6 +52,13 @@ class DraftGraphs:
         self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
         self._st: dict[int, dict] = {}
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._mqa_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._use_mqa = (
+            getattr(self.mtp, "num_kv_heads", 0) == 1
+            and getattr(self.mtp, "head_dim", 0) == 256
+            and getattr(self.mtp, "rope", True) is None
+            and self.device.type == "cuda"
+        )
         # plan() writes its schedule into the wrapper's pinned buffer and queues the copy to the device behind the
         # previous step's replay; the host plans every step of a round before the GPU reaches those copies, so with one
         # buffer a step could read a later step's schedule (it changes with the attended length). One pinned buffer per
@@ -85,6 +117,18 @@ class DraftGraphs:
                 if cand is not None:  # one graph for both: greedy batches leave the candidates unread
                     st["out_ids"], st["out_values"] = cand
             self._graphs[b] = graph_set.capture(self._pool, body, warmup=lambda: self._forward(st))
+            if self._use_mqa:
+                st["mqa"] = _ZeroPlanMqaWrapper(b, self.mtp.num_heads, self.mtp.head_dim, self.device)
+                def body_mqa(st=st):
+                    saved = st["wrapper"]
+                    st["wrapper"] = st["mqa"]
+                    try:
+                        st["out_hidden"], st["out_argmax"], st["out_confidence"], cand = self._forward(st)
+                        if cand is not None:
+                            st["out_ids"], st["out_values"] = cand
+                    finally:
+                        st["wrapper"] = saved
+                self._mqa_graphs[b] = graph_set.capture(self._pool, body_mqa, warmup=body_mqa)
             self._st[b] = st
             if log:
                 log(f"  captured draft graph for batch {b}")
@@ -106,9 +150,29 @@ class DraftGraphs:
             st["tokens"][b:].zero_()
             st["positions"][b:].zero_()
             st["pages"][b:].copy_(self.mtp.kv.pad_pages(size - b))  # distinct pages: rows writing one page race
-        pad = [torch.zeros(2, dtype=torch.int32, device=self.device) for _ in range(size - b)]
-        self._plan(st, list(kv_all) + pad, step)
-        self._graphs[size].replay()
+        if self._use_mqa and all(p.shape[0] <= _MQA_FAST_MAX_CTX for p in kv_all):
+            mqa = st["mqa"]
+            if step == 0 or not hasattr(self, "_mqa_prev_size") or self._mqa_prev_size != size:
+                for i, p in enumerate(kv_all):
+                    L = p.shape[0]
+                    mqa.pages[i, :L].copy_(p, non_blocking=True)
+                    mqa.lens_host[i] = L
+                for i in range(b, size):
+                    mqa.lens_host[i] = 1
+                self._mqa_prev_size = size
+            else:
+                # Subsequent step of same round: only append the 1 newly-written page per request!
+                for i, p in enumerate(kv_all):
+                    L = p.shape[0]
+                    mqa.pages[i, L - 1:L].copy_(p[L - 1:L], non_blocking=True)
+                    mqa.lens_host[i] = L
+            mqa.lens.copy_(mqa.lens_host, non_blocking=True)
+            self._mqa_graphs[size].replay()
+        else:
+            self._mqa_prev_size = -1
+            pad = [torch.zeros(2, dtype=torch.int32, device=self.device) for _ in range(size - b)]
+            self._plan(st, list(kv_all) + pad, step)
+            self._graphs[size].replay()
         self._last = size
         conf = st["out_confidence"]
         return st["out_hidden"][:b], st["out_argmax"][:b], conf[:b] if conf is not None else None

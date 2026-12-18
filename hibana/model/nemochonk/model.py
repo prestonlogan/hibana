@@ -255,6 +255,18 @@ class Nemochonk:
             _ds_sc = torch.empty((64, 128), dtype=torch.float16, device=self.device)
             _dsa_score_prefill_fused_kernel[(1, 1)](_iq8, _iwo, _ick, _ics, _pg, _ds_sc, _iq8.stride(0), _iq8.stride(1), _iwo.stride(0), _ick.stride(0), _ds_sc.stride(0), 64, 64, BM=64, BN=128, D=128, num_warps=4, num_stages=2)
             del _ds_sc, _q, _kv, _ck, _sc, _pg, _bs, _sel, _out, _ik, _iw, _ick, _ics, _iq, _iwt, _iq8, _iwo
+            try:
+                from hibana.kernels import nemochonk_ops as _no
+                _no.minp_verify(
+                    torch.zeros((1, 4, 256), dtype=torch.bfloat16, device=self.device),
+                    torch.full((4,), -5.0, dtype=torch.float32, device=self.device),
+                    torch.zeros((1, 3), dtype=torch.int64, device=self.device),
+                    None, None,
+                    torch.full((1, 4), 0.5, dtype=torch.float32, device=self.device),
+                    torch.ones((1,), dtype=torch.float32, device=self.device),
+                )
+            except Exception:
+                pass
             torch.cuda.synchronize()
         if log:
             log(f"NemoChonk-Nano loaded in {time.perf_counter() - started:.1f}s ({self.bytes / 2**30:.2f} GiB weights)")

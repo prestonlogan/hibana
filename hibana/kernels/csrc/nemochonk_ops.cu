@@ -640,12 +640,115 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> minp_verify(
   return {out_acc, out_corr, out_ovf};
 }
 
+
+constexpr int MQA_SK = 8;
+
+__global__ __launch_bounds__(256) void mqa_splitkv_p1_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ kv_pages,
+    const int32_t* __restrict__ kv_lens,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int H, int stride_p, float scale) {
+  const int h = blockIdx.x;
+  const int sk = blockIdx.y;
+  const int b = blockIdx.z;
+  const int d = threadIdx.x;
+  const int len = kv_lens[b];
+  const int per = (len + MQA_SK - 1) / MQA_SK;
+  const int t0 = sk * per;
+  const int t1 = min(t0 + per, len);
+  const int64_t out_idx = ((int64_t)b * H + h) * MQA_SK + sk;
+  if (t0 >= t1) {
+    part_o[out_idx * 256 + d] = 0.f;
+    if (d == 0) { part_m[out_idx] = -1e30f; part_l[out_idx] = 0.f; }
+    return;
+  }
+  const float qv = __bfloat162float(q[((int64_t)b * H + h) * 256 + d]) * scale;
+  const int32_t* pages = kv_pages + (int64_t)b * stride_p;
+  float m_max = -1e30f, l_sum = 0.f, o_acc = 0.f;
+  __shared__ float warp_red[8];
+  const int warp = d >> 5, lane = d & 31;
+  for (int t = t0; t < t1; ++t) {
+    const int64_t pg = pages[t];
+    const float kv = __bfloat162float(__ldg(k_cache + pg * 256 + d));
+    float prod = qv * kv;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) prod += __shfl_down_sync(0xffffffffu, prod, o);
+    if (lane == 0) warp_red[warp] = prod;
+    __syncthreads();
+    if (d < 8) {
+      float s = warp_red[d];
+      s += __shfl_down_sync(0xffu, s, 4);
+      s += __shfl_down_sync(0xffu, s, 2);
+      s += __shfl_down_sync(0xffu, s, 1);
+      if (d == 0) warp_red[0] = s;
+    }
+    __syncthreads();
+    const float score = warp_red[0];
+    const float new_max = fmaxf(m_max, score);
+    const float exp_old = expf(m_max - new_max);
+    const float exp_cur = expf(score - new_max);
+    const float vv = __bfloat162float(__ldg(v_cache + pg * 256 + d));
+    o_acc = o_acc * exp_old + exp_cur * vv;
+    l_sum = l_sum * exp_old + exp_cur;
+    m_max = new_max;
+  }
+  part_o[out_idx * 256 + d] = o_acc;
+  if (d == 0) { part_m[out_idx] = m_max; part_l[out_idx] = l_sum; }
+}
+
+__global__ __launch_bounds__(256) void mqa_splitkv_p2_kernel(
+    const float* __restrict__ part_o, const float* __restrict__ part_m, const float* __restrict__ part_l,
+    __nv_bfloat16* __restrict__ out, int H) {
+  const int h = blockIdx.x, b = blockIdx.y, d = threadIdx.x;
+  const int64_t base = ((int64_t)b * H + h) * MQA_SK;
+  float gmax = -1e30f;
+#pragma unroll
+  for (int sk = 0; sk < MQA_SK; ++sk) gmax = fmaxf(gmax, part_m[base + sk]);
+  float l_tot = 0.f, o_tot = 0.f;
+#pragma unroll
+  for (int sk = 0; sk < MQA_SK; ++sk) {
+    const float lk = part_l[base + sk];
+    if (lk > 0.f) {
+      const float w = expf(part_m[base + sk] - gmax);
+      l_tot += lk * w;
+      o_tot += part_o[(base + sk) * 256 + d] * w;
+    }
+  }
+  out[((int64_t)b * H + h) * 256 + d] = __float2bfloat16(l_tot > 0.f ? (o_tot / l_tot) : 0.f);
+}
+
+torch::Tensor mqa_decode_sk8(torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache,
+                             torch::Tensor kv_pages, torch::Tensor kv_lens,
+                             torch::Tensor part_o, torch::Tensor part_m, torch::Tensor part_l, double scale) {
+  const int B = q.size(0), H = q.size(1);
+  auto out = torch::empty_like(q);
+  auto st = at::cuda::getCurrentCUDAStream();
+  mqa_splitkv_p1_kernel<<<dim3(H, MQA_SK, B), 256, 0, st>>>(
+      reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(v_cache.data_ptr<at::BFloat16>()),
+      kv_pages.data_ptr<int32_t>(), kv_lens.data_ptr<int32_t>(),
+      part_o.data_ptr<float>(), part_m.data_ptr<float>(), part_l.data_ptr<float>(),
+      H, kv_pages.size(1), static_cast<float>(scale));
+  mqa_splitkv_p2_kernel<<<dim3(H, B), 256, 0, st>>>(
+      part_o.data_ptr<float>(), part_m.data_ptr<float>(), part_l.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), H);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_gather_dot", &bf16_gather_dot);
   m.def("minp_candidates", &minp_candidates);
   m.def("minp_verify", &minp_verify);
+  m.def("mqa_decode_sk8", &mqa_decode_sk8);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
   m.def("gated_rms_norm_64", &gated_rms_norm_64_cuda);
   m.def("clamped_relu2", &clamped_relu2_cuda);

@@ -44,3 +44,7 @@ def minp_candidates(logits: torch.Tensor, row_delta: torch.Tensor):
 
 def minp_verify(logits, row_delta, tokens, q, support, u_rand, temps):
     return module().minp_verify(logits.contiguous(), row_delta.contiguous(), tokens.contiguous(), q.contiguous() if q is not None else None, support.contiguous() if support is not None else None, u_rand.contiguous(), temps.contiguous())
+
+
+def mqa_decode_sk8(q, k_cache, v_cache, kv_pages, kv_lens, part_o, part_m, part_l, scale: float):
+    return module().mqa_decode_sk8(q, k_cache, v_cache, kv_pages, kv_lens, part_o, part_m, part_l, float(scale))
