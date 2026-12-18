@@ -334,10 +334,318 @@ torch::Tensor bf16_gather_dot(torch::Tensor x, torch::Tensor w, torch::Tensor id
   return out;
 }
 
+
+constexpr int MINP_CHUNKS = 32;
+constexpr int MINP_CAP = 128;
+
+__device__ __forceinline__ float atomicMaxFloat(float* addr, float val) {
+  int* addr_i = reinterpret_cast<int*>(addr);
+  int old = *addr_i, assumed;
+  do {
+    assumed = old;
+    if (__int_as_float(assumed) >= val) break;
+    old = atomicCAS(addr_i, assumed, __float_as_int(val));
+  } while (assumed != old);
+  return __int_as_float(old);
+}
+
+__global__ __launch_bounds__(256) void minp_row_max_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    float* __restrict__ row_max,
+    int V) {
+  const int row = blockIdx.y;
+  const int chunk = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int n_vec8 = V >> 3;
+  const int per = (n_vec8 + MINP_CHUNKS - 1) / MINP_CHUNKS;
+  const int s0 = chunk * per;
+  const int s1 = min(s0 + per, n_vec8);
+  const uint4* lp = reinterpret_cast<const uint4*>(logits + (int64_t)row * V);
+
+  float m = -1e30f;
+  for (int i = s0 + tid; i < s1; i += 256) {
+    const uint4 v = __ldcs(lp + i);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(b2[j]);
+      m = fmaxf(m, fmaxf(f.x, f.y));
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, o));
+  __shared__ float sm[8];
+  if ((tid & 31) == 0) sm[tid >> 5] = m;
+  __syncthreads();
+  if (tid < 8) {
+    m = sm[tid];
+    m = fmaxf(m, __shfl_down_sync(0xffu, m, 4));
+    m = fmaxf(m, __shfl_down_sync(0xffu, m, 2));
+    m = fmaxf(m, __shfl_down_sync(0xffu, m, 1));
+    if (tid == 0) atomicMaxFloat(row_max + row, m);
+  }
+}
+
+__global__ __launch_bounds__(256) void minp_collect_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    const float* __restrict__ row_max,
+    const float* __restrict__ row_delta,
+    float* __restrict__ out_vals,
+    int64_t* __restrict__ out_ids,
+    int32_t* __restrict__ counts,
+    int V) {
+  const int row = blockIdx.y;
+  const int chunk = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float thr = row_max[row] + row_delta[row];
+  const int n_vec8 = V >> 3;
+  const int per = (n_vec8 + MINP_CHUNKS - 1) / MINP_CHUNKS;
+  const int s0 = chunk * per;
+  const int s1 = min(s0 + per, n_vec8);
+  const uint4* lp = reinterpret_cast<const uint4*>(logits + (int64_t)row * V);
+
+  for (int i = s0 + tid; i < s1; i += 256) {
+    const uint4 v = __ldcs(lp + i);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+    const int base_col = i << 3;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(b2[j]);
+      if (f.x >= thr) {
+        const int pos = atomicAdd(counts + row, 1);
+        if (pos < MINP_CAP) {
+          out_vals[(int64_t)row * MINP_CAP + pos] = f.x;
+          out_ids[(int64_t)row * MINP_CAP + pos] = base_col + (j << 1);
+        }
+      }
+      if (f.y >= thr) {
+        const int pos = atomicAdd(counts + row, 1);
+        if (pos < MINP_CAP) {
+          out_vals[(int64_t)row * MINP_CAP + pos] = f.y;
+          out_ids[(int64_t)row * MINP_CAP + pos] = base_col + (j << 1) + 1;
+        }
+      }
+    }
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> minp_candidates(
+    torch::Tensor logits, torch::Tensor row_delta) {
+  const int R = logits.size(0), V = logits.size(1);
+  TORCH_CHECK((V % 8) == 0, "minp_candidates requires V % 8 == 0");
+  auto opts_f = logits.options().dtype(torch::kFloat32);
+  auto row_max = torch::full({R}, -1e30f, opts_f);
+  auto out_vals = torch::full({R, MINP_CAP}, -INFINITY, opts_f);
+  auto out_ids = torch::zeros({R, MINP_CAP}, logits.options().dtype(torch::kInt64));
+  auto counts = torch::zeros({R}, logits.options().dtype(torch::kInt32));
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* lp = reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr<at::BFloat16>());
+  dim3 g(MINP_CHUNKS, R);
+  minp_row_max_kernel<<<g, 256, 0, st>>>(lp, row_max.data_ptr<float>(), V);
+  minp_collect_kernel<<<g, 256, 0, st>>>(lp, row_max.data_ptr<float>(), row_delta.data_ptr<float>(),
+      out_vals.data_ptr<float>(), out_ids.data_ptr<int64_t>(), counts.data_ptr<int32_t>(), V);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out_vals, out_ids, counts};
+}
+
+
+// Fused rejection sampling over minp_candidates [B, k+1, MINP_CAP=128] -> (accepted [B], correction [B], overflow [1]).
+// 1 block per batch item b, 128 threads (1 thread per candidate slot).
+// Exact mathematical equivalence to rejection.verify_batch (point-mass or sparse draft law q on support):
+//   - computes exact softmax(vals / temp) per step j = 0..k
+//   - accepts draft y_j iff u[b, j] < min(1, p_j(y_j) / q_j(y_j))
+//   - at first rejection a < k: draws from max(p_a - q_a, 0) normalized (or p_a if residual mass == 0) via inverse CDF
+//   - at a == k (all accepted): draws bonus from p_k via inverse CDF
+//   - sets overflow[0] = 1 if any (b, j) had counts > MINP_CAP so caller falls back to full topk path!
+__global__ __launch_bounds__(128) void minp_reject_kernel(
+    const float* __restrict__ vals,        // [B * (k+1), 128]
+    const int64_t* __restrict__ ids,       // [B * (k+1), 128]
+    const int32_t* __restrict__ counts,    // [B * (k+1)]
+    const int64_t* __restrict__ tokens,    // [B, k]
+    const float* __restrict__ q,           // [B, k, W] or nullptr (point-mass)
+    const int64_t* __restrict__ support,   // [B, k, W] or nullptr
+    const float* __restrict__ u_rand,      // [B, k+1]
+    const float* __restrict__ temps,       // [B]
+    int64_t* __restrict__ out_acc,         // [B]
+    int64_t* __restrict__ out_corr,        // [B]
+    int32_t* __restrict__ out_ovf,         // [1]
+    int k, int W) {
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;  // 0..127
+  const int s_len = k + 1;
+  const int row0 = b * s_len;
+
+  // Check overflow across all s_len rows of batch b
+  __shared__ int ovf_s;
+  if (tid == 0) ovf_s = 0;
+  __syncthreads();
+  if (tid < s_len && counts[row0 + tid] > MINP_CAP) {
+    atomicOr(&ovf_s, 1);
+  }
+  __syncthreads();
+  if (ovf_s) {
+    if (tid == 0) {
+      atomicOr(out_ovf, 1);
+      out_acc[b] = 0;
+      out_corr[b] = 0;
+    }
+    return;
+  }
+
+  const float inv_t = 1.0f / temps[b];
+  __shared__ float sm_red[4];
+  __shared__ float sm_py;
+  __shared__ float sm_qy;
+  __shared__ int sm_acc;
+
+  auto block_max = [&](float v) -> float {
+    float x = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_down_sync(0xffffffffu, x, o));
+    if ((tid & 31) == 0) sm_red[tid >> 5] = x;
+    __syncthreads();
+    if (tid == 0) sm_red[0] = fmaxf(fmaxf(sm_red[0], sm_red[1]), fmaxf(sm_red[2], sm_red[3]));
+    __syncthreads();
+    return sm_red[0];
+  };
+
+  auto block_sum = [&](float v) -> float {
+    float x = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) x += __shfl_down_sync(0xffffffffu, x, o);
+    if ((tid & 31) == 0) sm_red[tid >> 5] = x;
+    __syncthreads();
+    if (tid == 0) sm_red[0] = sm_red[0] + sm_red[1] + sm_red[2] + sm_red[3];
+    __syncthreads();
+    return sm_red[0];
+  };
+
+  if (tid == 0) sm_acc = k;
+  __syncthreads();
+
+  // Check draft acceptance j = 0 .. k-1 sequentially until first rejection
+  for (int j = 0; j < k; ++j) {
+    const int r = row0 + j;
+    const float v = vals[(int64_t)r * MINP_CAP + tid] * inv_t;
+    const int64_t cid = ids[(int64_t)r * MINP_CAP + tid];
+    const float m = block_max(v);
+    const float ex = isfinite(v) ? expf(v - m) : 0.f;
+    const float Z = block_sum(ex);
+    const float p = (Z > 0.f) ? (ex / Z) : 0.f;
+
+    const int64_t tok = tokens[(int64_t)b * k + j];
+    const float py_part = (cid == tok && isfinite(v)) ? p : 0.f;
+    const float py = block_sum(py_part);
+
+    float qy = 1.0f;
+    if (q != nullptr) {
+      float qy_part = 0.f;
+      if (tid < W) {
+        if (support[((int64_t)b * k + j) * W + tid] == tok) qy_part = q[((int64_t)b * k + j) * W + tid];
+      }
+      qy = block_sum(qy_part);
+    }
+
+    if (tid == 0) {
+      const float thr = (qy > 0.f) ? fminf(1.0f, py / fmaxf(qy, 1e-30f)) : 0.0f;
+      if (!(u_rand[(int64_t)b * s_len + j] < thr)) {
+        sm_acc = j;
+      }
+    }
+    __syncthreads();
+    if (sm_acc == j) break;
+  }
+
+  const int a = sm_acc;
+  const int r = row0 + a;
+  const float v = vals[(int64_t)r * MINP_CAP + tid] * inv_t;
+  const int64_t cid = ids[(int64_t)r * MINP_CAP + tid];
+  const float m = block_max(v);
+  const float ex = isfinite(v) ? expf(v - m) : 0.f;
+  const float Z = block_sum(ex);
+  const float p_sel = (Z > 0.f) ? (ex / Z) : 0.f;
+
+  float sel = p_sel;
+  if (a < k) {
+    if (q == nullptr) {
+      const int64_t drafted = tokens[(int64_t)b * k + a];
+      if (cid == drafted && isfinite(v)) sel = 0.f;
+    } else {
+      float q_at = 0.f;
+      if (isfinite(v)) {
+        const int64_t base_q = ((int64_t)b * k + a) * W;
+        for (int w = 0; w < W; ++w) {
+          if (support[base_q + w] == cid) q_at += q[base_q + w];
+        }
+      }
+      sel = fmaxf(p_sel - q_at, 0.f);
+    }
+  }
+  const float mass = block_sum(sel);
+  if (mass <= 0.f) sel = p_sel;
+
+  // Exact inclusive scan across 128 threads -> inverse CDF draw with u_rand[b, k]
+  __shared__ float sm_cdf[128];
+  __shared__ int64_t sm_ids[128];
+  sm_cdf[tid] = sel;
+  sm_ids[tid] = cid;
+  __syncthreads();
+  if (tid == 0) {
+    float run = 0.f;
+    for (int i = 0; i < 128; ++i) {
+      run += sm_cdf[i];
+      sm_cdf[i] = run;
+    }
+    const float target = u_rand[(int64_t)b * s_len + k] * run;
+    int pick = 127;
+    for (int i = 0; i < 128; ++i) {
+      if (sm_cdf[i] > target) { pick = i; break; }
+    }
+    out_acc[b] = a;
+    out_corr[b] = sm_ids[pick];
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> minp_verify(
+    torch::Tensor logits, torch::Tensor row_delta, torch::Tensor tokens,
+    c10::optional<torch::Tensor> q_opt, c10::optional<torch::Tensor> sup_opt,
+    torch::Tensor u_rand, torch::Tensor temps) {
+  const int B = logits.size(0), s_len = logits.size(1), V = logits.size(2);
+  const int k = s_len - 1, R = B * s_len;
+  TORCH_CHECK((V % 8) == 0, "minp_verify requires V % 8 == 0");
+  auto opts_f = logits.options().dtype(torch::kFloat32);
+  auto opts_i64 = logits.options().dtype(torch::kInt64);
+  auto opts_i32 = logits.options().dtype(torch::kInt32);
+  auto row_max = torch::full({R}, -1e30f, opts_f);
+  auto out_vals = torch::full({R, MINP_CAP}, -INFINITY, opts_f);
+  auto out_ids = torch::zeros({R, MINP_CAP}, opts_i64);
+  auto counts = torch::zeros({R}, opts_i32);
+  auto out_acc = torch::empty({B}, opts_i64);
+  auto out_corr = torch::empty({B}, opts_i64);
+  auto out_ovf = torch::zeros({1}, opts_i32);
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* lp = reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr<at::BFloat16>());
+  dim3 g(MINP_CHUNKS, R);
+  minp_row_max_kernel<<<g, 256, 0, st>>>(lp, row_max.data_ptr<float>(), V);
+  minp_collect_kernel<<<g, 256, 0, st>>>(lp, row_max.data_ptr<float>(), row_delta.data_ptr<float>(),
+      out_vals.data_ptr<float>(), out_ids.data_ptr<int64_t>(), counts.data_ptr<int32_t>(), V);
+  const float* qp = q_opt.has_value() ? q_opt->data_ptr<float>() : nullptr;
+  const int64_t* sp = sup_opt.has_value() ? sup_opt->data_ptr<int64_t>() : nullptr;
+  const int W = q_opt.has_value() ? q_opt->size(2) : 0;
+  minp_reject_kernel<<<B, 128, 0, st>>>(
+      out_vals.data_ptr<float>(), out_ids.data_ptr<int64_t>(), counts.data_ptr<int32_t>(),
+      tokens.data_ptr<int64_t>(), qp, sp, u_rand.data_ptr<float>(), temps.data_ptr<float>(),
+      out_acc.data_ptr<int64_t>(), out_corr.data_ptr<int64_t>(), out_ovf.data_ptr<int32_t>(), k, W);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out_acc, out_corr, out_ovf};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_gather_dot", &bf16_gather_dot);
+  m.def("minp_candidates", &minp_candidates);
+  m.def("minp_verify", &minp_verify);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
   m.def("gated_rms_norm_64", &gated_rms_norm_64_cuda);
   m.def("clamped_relu2", &clamped_relu2_cuda);

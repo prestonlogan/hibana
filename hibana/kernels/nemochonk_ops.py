@@ -36,3 +36,11 @@ def clamped_relu2(x: torch.Tensor, scale: float) -> torch.Tensor:
 
 def bf16_gather_dot(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     return module().bf16_gather_dot(x.contiguous(), w, ids.contiguous())
+
+
+def minp_candidates(logits: torch.Tensor, row_delta: torch.Tensor):
+    return module().minp_candidates(logits.contiguous(), row_delta.contiguous())
+
+
+def minp_verify(logits, row_delta, tokens, q, support, u_rand, temps):
+    return module().minp_verify(logits.contiguous(), row_delta.contiguous(), tokens.contiguous(), q.contiguous() if q is not None else None, support.contiguous() if support is not None else None, u_rand.contiguous(), temps.contiguous())

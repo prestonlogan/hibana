@@ -217,6 +217,28 @@ def candidate_laws(logits, params):
     sampled = [not p.greedy for p in params]
     if any(s and p.min_p <= 0.0 and not tk and p.top_p >= 1 for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
         return None  # a completely untruncated law falls back to exact full distribution
+    # Exact 1-pass CUDA min_p collector when all sampled rows are pure min_p (top_k=0, top_p>=1):
+    # avoids full-vocab topk(1024) and shrinks verify_batch candidate width 8x (1024 -> 128)!
+    if (logits.is_cuda and logits.dtype == torch.bfloat16 and (v % 8 == 0)
+            and any(sampled) and all((not s) or (p.min_p > 0.0 and p.top_p >= 1.0)
+                                     for s, p, tk in zip(sampled, params, top_k))):
+        from hibana.kernels import nemochonk_ops
+        deltas = _rows("minp_d", [[max(p.temperature, 1e-6) * math.log(p.min_p) if s else 0.0]
+                                  for p, s in zip(params, sampled)], dev).expand(b, t).reshape(-1).contiguous()
+        vals, ids, cnt = nemochonk_ops.minp_candidates(logits.reshape(b * t, v), deltas)
+        if int(cnt.amax().item()) <= 128:
+            cand_v = vals.view(b, t, 128)
+            cand_i = ids.view(b, t, 128)
+            temps = _rows("minp_t", [[max(p.temperature, 1e-6)] for p in params], dev).view(b, 1, 1)
+            cand_v = cand_v / temps
+            if any(tk > 0 for tk in top_k):
+                cand_v, order = cand_v.sort(dim=-1, descending=True)
+                cand_i = cand_i.gather(-1, order)
+                has_k = _rows("has_k", [[float(tk > 0)] for tk in top_k], dev).view(b, 1, 1) > 0
+                k_idx = _rows("k_idx", [[min(max(tk - 1, 0), 127)] for tk in top_k], dev).long().view(b, 1, 1).expand(b, t, 1)
+                kth = cand_v.gather(-1, k_idx)
+                cand_v = cand_v.masked_fill(has_k & (cand_v < kth), float("-inf"))
+            return cand_v.softmax(-1), cand_i
     c = min(v, max(tk + 64 if tk else NUCLEUS_CANDIDATES for tk in top_k))
     values, index = logits.topk(c, dim=-1)  # descending
     # one upload: temperature, top_k - 1, top_p, checked, min_p_log (-inf when min_p == 0)
@@ -283,6 +305,15 @@ def verify_batch(tokens, logits, params, generators, q=None, support=None, rng=N
         fused = _verify_fused(tokens, logits, params, rng, q, support)
         if fused is not None:
             return fused
+    if (logits.is_cuda and logits.dtype == torch.bfloat16 and (v % 8 == 0)
+            and all((not p.greedy) and (not p.relaxed) and p.min_p > 0.0 and p.top_k <= 0 and p.top_p >= 1.0 for p in params)):
+        from hibana.kernels import nemochonk_ops
+        deltas = _rows("minp_d", [[max(p.temperature, 1e-6) * math.log(p.min_p)] for p in params], dev).expand(b, k + 1).reshape(-1).contiguous()
+        temps = _rows("minp_t1", [[max(p.temperature, 1e-6)] for p in params], dev).reshape(b).contiguous()
+        u = torch.stack([torch.rand(k + 1, device=dev, generator=g) for g in generators])
+        acc_f, corr_f, ovf = nemochonk_ops.minp_verify(logits, deltas, tokens, q, support, u, temps)
+        if int(ovf.item()) == 0:
+            return acc_f, corr_f, torch.zeros((b, k), dtype=torch.bool, device=dev), None
     laws = candidate_laws(logits, params)
     if laws is None:
         return None
