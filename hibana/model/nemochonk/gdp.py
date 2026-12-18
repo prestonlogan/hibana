@@ -1,0 +1,235 @@
+"""Gated DeltaProduct (GDP) linear-attention layer (32 of 40 trunk blocks) for NemoChonk-Nano.
+
+24 QK heads x 128, 24 V heads x 64, conv kernel 4, 3 Householder updates per token,
+output gate with norm_before_gate=False (rmsnorm(x * silu(gate)), group_size=64).
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from hibana.cache.state_pool import CONV_STATE_LEN
+from hibana.engine.context import ForwardContext
+from hibana.kernels import gdp_verify
+from hibana.kernels.conv1d import causal_conv1d_fn, causal_conv1d_update
+from hibana.kernels.fla.chunk import chunk_gated_delta_rule
+from hibana.kernels.verify_conv import verify_convolve
+from hibana.model.gdn_plan import prepare_gdn_prefill
+from hibana.model.nemochonk.linear import Bf16Linear
+
+
+@triton.jit
+def _gated_rms_norm_after_gate_kernel(
+    x_ptr, z_ptr, w_ptr, out_ptr, sx_t, sz_t, so_t, eps,
+    GROUPS: tl.constexpr, GROUP_SIZE: tl.constexpr,
+):
+    """Exact RMSNormGated(..., group_size=64, norm_before_gate=False, activation=silu):
+    out = rmsnorm(x * silu(z)) * weight per 64-dim value head."""
+    tok = tl.program_id(0).to(tl.int64)
+    grp = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, GROUP_SIZE)
+    off = grp * GROUP_SIZE + cols
+    x = tl.load(x_ptr + tok * sx_t + off).to(tl.float32)
+    z = tl.load(z_ptr + tok * sz_t + off).to(tl.float32)
+    w = tl.load(w_ptr + off).to(tl.float32)
+    y = x * (z * tl.sigmoid(z))
+    var = tl.sum(y * y, axis=0) / GROUP_SIZE
+    out = (y * tl.math.rsqrt(var + eps) * w).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + tok * so_t + off, out)
+
+
+def gated_rms_norm_after_gate(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float, group_size: int = 64) -> torch.Tensor:
+    t = x.shape[0]
+    d = weight.shape[0]
+    groups = d // group_size
+    xf = x.reshape(t, d).contiguous()
+    zf = z.reshape(t, d).contiguous()
+    out = torch.empty((t, d), dtype=x.dtype, device=x.device)
+    if t > 0:
+        _gated_rms_norm_after_gate_kernel[(t, groups)](
+            xf, zf, weight, out, xf.stride(0), zf.stride(0), out.stride(0), eps,
+            GROUPS=groups, GROUP_SIZE=group_size, num_warps=2,
+        )
+    return out
+
+
+class NemochonkGDP:
+    """One GDP linear-attention mixer (all projections BF16 in the published checkpoint, optional NF12 decode)."""
+
+    def __init__(self, w, prefix: str, layer_id: int, device: torch.device, target, *, use_nf12: bool = False):
+        self.layer_id = layer_id
+        self.device = device
+        self.eps = target.rms_norm_eps
+        self.num_k_heads = target.linear_num_key_heads  # 24
+        self.num_v_heads = target.linear_num_value_heads  # 24
+        self.head_k_dim = target.linear_key_head_dim  # 128
+        self.head_v_dim = target.linear_value_head_dim  # 64
+        self.num_h = target.linear_num_householder  # 3
+        self.q_dim = self.num_k_heads * self.head_k_dim  # 3072
+        self.k_dim = self.num_k_heads * self.num_h * self.head_k_dim  # 9216
+        self.v_dim = self.num_v_heads * self.num_h * self.head_v_dim  # 4608
+        self.conv_dim = self.q_dim + self.k_dim + self.v_dim  # 16896
+        self.out_dim = self.num_v_heads * self.head_v_dim  # 1536
+
+        self.wqkv_gate = Bf16Linear.load(
+            w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight"],
+            device, use_nf12=use_nf12,
+        )
+        self.w_decay_beta = Bf16Linear.load(
+            w, [f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
+            device, use_nf12=False,  # tiny [96, 3072]
+        )
+        self.conv_weight = torch.cat([
+            w.get(f"{prefix}.q_conv1d.weight"),
+            w.get(f"{prefix}.k_conv1d.weight"),
+            w.get(f"{prefix}.v_conv1d.weight"),
+        ], dim=0).to(device).contiguous()  # [16896, 4] bf16
+        self.A_log = w.get(f"{prefix}.decay.A_log").to(device=device, dtype=torch.float32).contiguous()
+        self.dt_bias = w.get(f"{prefix}.decay.dt_bias").to(device=device, dtype=torch.float32).contiguous()
+        self.o_norm_w = w.get(f"{prefix}.o_norm.weight").to(device).contiguous()  # [1536] bf16
+        self.wo = Bf16Linear.load(w, [f"{prefix}.wo.weight"], device, use_nf12=use_nf12)
+        self._scratch_conv: torch.Tensor | None = None
+        self._scratch_ssm: torch.Tensor | None = None
+
+    @property
+    def bytes(self) -> int:
+        return (self.wqkv_gate.bytes + self.w_decay_beta.bytes + self.wo.bytes
+                + self.conv_weight.numel() * 2 + self.A_log.numel() * 4 + self.dt_bias.numel() * 4)
+
+    def linears(self, prefix: str):
+        yield f"{prefix}.wqkv_gate", self.wqkv_gate
+        yield f"{prefix}.w_decay_beta", self.w_decay_beta
+        yield f"{prefix}.wo", self.wo
+
+    def _states(self, ctx: ForwardContext | None):
+        if ctx is not None and ctx.state_pool is not None:
+            return ctx.state_pool.conv[self.layer_id], ctx.state_pool.ssm[self.layer_id]
+        if self._scratch_conv is None:
+            self._scratch_conv = torch.zeros((1, self.conv_dim, CONV_STATE_LEN), dtype=torch.bfloat16, device=self.device)
+            self._scratch_ssm = torch.zeros((1, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=torch.float32, device=self.device)
+        self._scratch_conv.zero_()
+        self._scratch_ssm.zero_()
+        return self._scratch_conv, self._scratch_ssm
+
+    def _split_qkv(self, mixed_qkv: torch.Tensor):
+        t = mixed_qkv.shape[0]
+        q, k, v = mixed_qkv.split([self.q_dim, self.k_dim, self.v_dim], dim=-1)
+        return (
+            q.view(t, self.num_k_heads, self.head_k_dim),
+            k.view(t, self.num_k_heads, self.num_h, self.head_k_dim),
+            v.view(t, self.num_v_heads, self.num_h, self.head_v_dim),
+        )
+
+    def _project(self, x: torch.Tensor):
+        qkvg = self.wqkv_gate(x)
+        mixed_qkv = qkvg[:, :self.conv_dim].contiguous()
+        gate = qkvg[:, self.conv_dim:].contiguous()
+        db = self.w_decay_beta(x)
+        decay = db[:, :self.num_v_heads].contiguous()
+        beta = db[:, self.num_v_heads:].view(-1, self.num_v_heads, self.num_h).contiguous()
+        return mixed_qkv, gate, decay, beta
+
+    def _finish(self, core: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        normed = gated_rms_norm_after_gate(core, gate, self.o_norm_w, self.eps, self.head_v_dim)
+        return self.wo(normed)
+
+    def _prefill(self, x: torch.Tensor, ctx: ForwardContext | None) -> torch.Tensor:
+        mixed_qkv, gate, decay, beta = self._project(x)
+        t = mixed_qkv.shape[0]
+        conv_states, ssm_states = self._states(ctx)
+        plan = prepare_gdn_prefill(ctx, t, x.device)
+        for slot, end, _ in plan.checkpoints:
+            conv_states[slot] = mixed_qkv[end - CONV_STATE_LEN:end].transpose(0, 1)
+
+        mixed_qkv = causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1), self.conv_weight, activation="silu",
+            conv_states=conv_states, has_initial_state=plan.has_initial_state,
+            cache_indices=plan.cache_indices, query_start_loc=plan.query_start_loc,
+            seq_lens_cpu=plan.seq_lens,
+        ).transpose(0, 1).contiguous()
+
+        q, k, v = self._split_qkv(mixed_qkv)
+        # Log decay in FP32: -exp(A_log) * softplus(decay + dt_bias)
+        g_in = decay.float() + self.dt_bias[None, :]
+        sp = torch.where(g_in <= 20.0, torch.log1p(torch.exp(g_in)), g_in)
+        g = (-torch.exp(self.A_log)[None, :] * sp)  # [T, 24] fp32
+        beta_sig = torch.sigmoid(beta.float())  # [T, 24, 3] fp32
+
+        # Expand 3 Householder updates per token into 3*T consecutive GDN steps
+        h = self.num_h
+        eq = q.new_zeros((t, h, self.num_k_heads, self.head_k_dim))
+        eq[:, -1] = q
+        eg = g.new_zeros((t, h, self.num_v_heads))
+        eg[:, 0] = g
+        eq = eq.flatten(0, 1).unsqueeze(0)
+        ek = k.transpose(1, 2).flatten(0, 1).unsqueeze(0)
+        ev = v.transpose(1, 2).flatten(0, 1).unsqueeze(0)
+        eg = eg.flatten(0, 1).unsqueeze(0)
+        eb = beta_sig.transpose(1, 2).flatten(0, 1).unsqueeze(0)
+
+        cu_exp = plan.query_start_loc * h
+        # Chunk metadata for expanded 3*T lengths
+        exp_lens = [n * h for n in plan.seq_lens]
+        chunk_idx = [(i, c) for i, n in enumerate(exp_lens) for c in range((n + 63) // 64)]
+        offsets = [0]
+        for n in exp_lens:
+            offsets.append(offsets[-1] + (n + 63) // 64)
+        ci_t = torch.tensor(chunk_idx, dtype=cu_exp.dtype, device=x.device)
+        co_t = torch.tensor(offsets, dtype=torch.int64, device=x.device)
+
+        core_exp, _, history = chunk_gated_delta_rule(
+            q=eq, k=ek, v=ev, g=eg, beta=eb,
+            initial_state=ssm_states, initial_state_indices=plan.cache_indices,
+            cu_seqlens=cu_exp, chunk_indices=ci_t, chunk_offsets=co_t,
+            use_qk_l2norm_in_kernel=True,
+        )
+        if plan.checkpoints and ctx is not None:
+            prefixes = tuple(ctx.seq_prefix_lens) if ctx.batched else (ctx.prefix_len,)
+            cseqs = ctx.checkpoint_seqs if ctx.batched else [0] * len(ctx.checkpoint_slots)
+            for pos, slot, seq_i in zip(ctx.checkpoint_positions, ctx.checkpoint_slots, cseqs):
+                local = pos - prefixes[seq_i]
+                exp_chunk = offsets[seq_i] + (local * h) // 64
+                ssm_states[slot] = history[0, exp_chunk].to(ssm_states.dtype)
+
+        core = core_exp[0].view(t, h, self.num_v_heads, self.head_v_dim)[:, -1].contiguous()
+        return self._finish(core, gate)
+
+    def _decode(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+        mixed_qkv, gate, decay, beta = self._project(x)
+        conv_states, ssm_states = self._states(ctx)
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv, conv_states, self.conv_weight, "silu",
+            conv_state_indices=ctx.slots,
+        )
+        q, k, v = self._split_qkv(mixed_qkv)
+        core = gdp_verify.recurrent(
+            q, k, v, decay, beta, self.A_log, self.dt_bias,
+            ssm_states, ctx.slots, inplace_state=True,
+        )
+        return self._finish(core, gate)
+
+    def _verify(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+        mixed_qkv, gate, decay, beta = self._project(x)
+        conv_states, ssm_states = self._states(ctx)
+        windows = ctx.verify_conv_windows[self.layer_id]
+        mixed_qkv = verify_convolve(
+            mixed_qkv, conv_states, self.conv_weight, ctx.seq_slots, windows,
+            ctx.verify_steps, rows_seq=ctx.verify_rows_seq, rows_pos=ctx.verify_rows_pos,
+        )
+        q, k, v = self._split_qkv(mixed_qkv)
+        core = gdp_verify.recurrent(
+            q, k, v, decay, beta, self.A_log, self.dt_bias,
+            ssm_states, ctx.seq_slots, cu_seqlens=ctx.cu_seqlens,
+            inter_ssm=ctx.inter_ssm[self.layer_id], inter_indices=ctx.verify_scratch,
+            inplace_state=False,
+        )
+        return self._finish(core, gate)
+
+    def forward(self, x: torch.Tensor, ctx: ForwardContext | None = None) -> torch.Tensor:
+        if ctx is None or ctx.mode == "prefill":
+            return self._prefill(x, ctx)
+        if ctx.mode == "decode":
+            return self._decode(x, ctx)
+        return self._verify(x, ctx)

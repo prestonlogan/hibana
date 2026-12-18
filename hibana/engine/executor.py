@@ -527,7 +527,8 @@ class Executor:
         qo_indptr = torch.tensor([0, new_tokens], dtype=torch.int32)
         kv_indptr = torch.tensor([0, prefix_pages.shape[0]], dtype=torch.int32)
         last_page_len = torch.ones(1, dtype=torch.int32)
-        self.attention.paged_prefill(self._paged_prefill, qo_indptr, kv_indptr, prefix_pages, last_page_len, causal=False)
+        if self.target.family != "nemochonk":
+            self.attention.paged_prefill(self._paged_prefill, qo_indptr, kv_indptr, prefix_pages, last_page_len, causal=False)
 
     def _checkpoint_positions(self, req: Request, start: int, end: int) -> list[tuple[int, bool]]:
         """The snapshots the prefill forward [start, end) of req's prompt places, as (position, spare), in the order
@@ -735,7 +736,7 @@ class Executor:
         self._image_rows(ctx, spans)
         if any(prefix_lens):
             ctx.prefix_attention = self._prefix_attention(seq_lens, prefix_lens, torch.cat(kv_indices))
-            if ctx.prefix_attention is None:
+            if ctx.prefix_attention is None and self.target.family != "nemochonk":
                 self.attention.paged_prefill(self._paged_prefill, torch.tensor(cu, dtype=torch.int32), torch.tensor(kv_indptr, dtype=torch.int32),
                                              torch.cat(kv_indices), torch.ones(len(chunks), dtype=torch.int32), causal=False)
                 ctx.paged_prefill_wrapper = self._paged_prefill
@@ -870,7 +871,8 @@ class Executor:
         indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
         indices = torch.cat(pages)
         last_page_len = torch.ones(len(reqs), dtype=torch.int32)
-        self.attention.decode(self._decode_wrapper, indptr, indices, last_page_len)
+        if self.target.family != "nemochonk":
+            self.attention.decode(self._decode_wrapper, indptr, indices, last_page_len)
 
     def decode_step(self, reqs: list[Request]) -> list[int]:
         """Process the last generated token of every request and sample the next.

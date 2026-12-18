@@ -136,6 +136,8 @@ class Target:
     vision_tower: str = "qwen_vision"
     # Ranks sharing each KV head when tensor-parallel size exceeds num_kv_heads (e.g. Flash-Next 2 KV heads at TP=4).
     kv_head_repeat: int = 1
+    # Householder updates per token in Gated DeltaProduct (1 for standard GDN, 3 for NemoChonk GDP).
+    linear_num_householder: int = 1
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -196,12 +198,18 @@ class Target:
 
     @property
     def index_bytes_per_token(self) -> int:
-        """A sparse-attention indexer keeps a raw and a compressed BF16 index key per token and layer."""
-        return 2 * self.indexer_head_dim * 2 * len(self.attention_layer_ids) if self.indexer_budget else 0
+        """Per-token aux bytes per attention layer (indexer keys, plus per-128 KV scales for NemoChonk)."""
+        if not self.indexer_budget:
+            return 0
+        if self.family == "nemochonk":
+            return (16 + self.indexer_head_dim + 4) * len(self.attention_layer_ids)
+        return 2 * self.indexer_head_dim * 2 * len(self.attention_layer_ids)
 
     @property
     def conv_dim(self) -> int:
-        return 2 * self.linear_num_key_heads * self.linear_key_head_dim + self.linear_num_value_heads * self.linear_value_head_dim
+        key_dim = self.linear_num_key_heads * self.linear_key_head_dim
+        val_dim = self.linear_num_value_heads * self.linear_value_head_dim
+        return key_dim + self.linear_num_householder * (key_dim + val_dim)
 
     @property
     def conv_state_len(self) -> int:
@@ -236,24 +244,42 @@ class Target:
 
     def tokenizer(self, snap: Path):
         """The snapshot's tokenizer as this target serves it (its tokenizer folder, protocol tags decoded as text)."""
+        if self.family == "nemochonk":
+            from hibana.api.mistral_tokenizer import MistralSnapshotTokenizer
+            return MistralSnapshotTokenizer(snap)
         from hibana.tokenizer import SnapshotTokenizer
         return SnapshotTokenizer(snap / self.tokenizer_dir, self.text_tokens)
 
     def chat_template(self, snap: Path):
         """The snapshot's chat template as this target renders it (its variables, chat format and effort levels)."""
+        if self.family == "nemochonk":
+            from hibana.api.mistral_tokenizer import MistralChatTemplate
+            return MistralChatTemplate(snap)
         from hibana.api.chat_template import ChatTemplate
         return ChatTemplate(snap / self.tokenizer_dir, self.template_defaults, self.chat_format, self.template_efforts)
 
     def snapshot_dir(self, cache_dir: str | os.PathLike | None = None) -> Path:
         """Return the pinned snapshot directory or raise if it is incomplete."""
+        cfg_file = "params.json" if self.family == "nemochonk" else "config.json"
+        idx_file = "consolidated.safetensors.index.json" if self.family == "nemochonk" else "model.safetensors.index.json"
+        direct = os.environ.get("HIBANA_MODEL_PATH")
+        if direct:
+            p = Path(direct)
+            if (p / cfg_file).is_file() and (p / idx_file).is_file():
+                return p
         root = self.cache_root(cache_dir)
+        if (root / cfg_file).is_file() and (root / idx_file).is_file():
+            return root
         for base in (root, root / "hub"):
             snap = base / self.model_cache_key / "snapshots" / self.model_revision
-            if (snap / "config.json").is_file() and (snap / "model.safetensors.index.json").is_file():
+            if (snap / cfg_file).is_file() and (snap / idx_file).is_file():
                 return snap
         raise FileNotFoundError(f"pinned snapshot {self.model_revision} not found under {root}")
 
     def load_model_config(self, snap: Path) -> dict:
+        if self.family == "nemochonk":
+            from hibana.model.nemochonk.config import check_config
+            return check_config(self, snap)
         if self.name == "bolt":
             from hibana.model.bolt.config import check_config
             return check_config(self, snap)
@@ -494,7 +520,38 @@ def _qwen4() -> Target:
 
 
 QWEN4 = _qwen4()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4)}
+
+
+def _nemochonk() -> Target:
+    attn_set = {3, 7, 12, 17, 22, 27, 32, 36}
+    layer_types = tuple("full_attention" if i in attn_set else "linear_attention" for i in range(40))
+    return Target(
+        name="nemochonk", family="nemochonk",
+        model_id="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        model_revision="734979ee6f2e51b194a223139ce58b00f7a6dde2",
+        model_cache_key="models--mistralai--NemoChonk-Nano-95B-A7B-Preview",
+        architecture="MistralLarge5ForConditionalGeneration",
+        hidden_size=3072, intermediate_size=12288, num_layers=40, layer_types=layer_types,
+        num_attention_heads=16, num_kv_heads=1, head_dim=256,
+        partial_rotary_factor=0.0, rope_theta=10000.0,
+        linear_num_key_heads=24, linear_num_value_heads=24,
+        linear_key_head_dim=128, linear_value_head_dim=64,
+        linear_conv_kernel=4, linear_num_householder=3,
+        vocab_size=262144, rms_norm_eps=1e-5, max_position_embeddings=1048576, nvfp4_group_size=32,
+        weight_load_peak_bytes=66 * 2**30, prefill_chunk=2048, solo_prefill_chunk=4096,
+        activation_bytes=2 * 2**30,
+        num_experts=512, experts_per_token=10, moe_intermediate_size=4096,
+        shared_expert_intermediate_size=4096, moe_latent_size=768, routed_scaling_factor=3.16,
+        indexer_budget=2048, indexer_compress_ratio=1, indexer_n_heads=4, indexer_head_dim=128,
+        mtp_layers=1, mtp_prefix="mtp_", recurrence="gdp",
+        stop_token_ids=(2,), first_text_token=1000,
+        kv_formats=("fp8",), chat_format="mistral",
+        template_efforts=(("minimal", "low"), ("low", "low"), ("medium", "high"), ("high", "high"), ("xhigh", "max"), ("max", "max")),
+    )
+
+
+NEMOCHONK = _nemochonk()
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4, NEMOCHONK)}
 DEFAULT_TARGET = QWEN38
 
 
@@ -519,6 +576,8 @@ def load_model(target: Target, snap: Path, **kwargs):
         from hibana.model.nemotron.model import Nemotron as cls
     elif target.family == "inkling":
         from hibana.model.inkling.model import Inkling as cls
+    elif target.family == "nemochonk":
+        from hibana.model.nemochonk.model import Nemochonk as cls
     else:
         raise ValueError(f"no loader for target {target.name!r}")
     from hibana.distributed import get_tp_info

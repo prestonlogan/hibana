@@ -1,0 +1,229 @@
+"""NemoChonk-Nano-95B-A7B-Preview model for Hibana.
+
+40 decoder blocks (32 GDP linear attention + 8 DSA Sparse MQA), 3-stream wide residual,
+4 dense clamped-ReLU^2 FFNs, 28 latent shortcut MXFP4 MoE blocks, Pixtral vision tower,
+and built-in 3-token MTP drafter.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from hibana.engine.config import current
+from hibana.engine.context import ForwardContext, scratch_prefill_context
+from hibana.engine.contracts import ForwardResult
+from hibana.model.nemochonk.attention import NemochonkAttention
+from hibana.model.nemochonk.config import BlockSpec, check_config, parse_block_specs
+from hibana.model.nemochonk.extras import NemochonkExtras
+from hibana.model.nemochonk.gdp import NemochonkGDP
+from hibana.model.nemochonk.linear import Bf16Linear
+from hibana.model.nemochonk.moe import ClampedReLU2MLP, NemochonkMoe
+from hibana.model.nemochonk.vision import VISION_BYTES, NemochonkVision
+from hibana.model.nemochonk.wide_residual import WideResidualConnection, WideResidualReadout
+from hibana.weights.safetensors import SnapshotWeights
+
+
+def _drop_page_cache(snap: Path) -> None:
+    """Reclaim hot safetensors page cache on GB10 unified memory after loading."""
+    for shard in snap.glob("consolidated-*.safetensors"):
+        fd = os.open(shard, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
+class DecoderBlock:
+    def __init__(self, w: SnapshotWeights, spec: BlockSpec, device: torch.device, target, max_forget: float,
+                 *, use_nf12: bool = False):
+        self.spec = spec
+        self.index = spec.block_idx
+        self.eps = target.rms_norm_eps
+
+        ap = f"layers.{spec.attn_sublayer}"
+        self.attn_norm_w = w.get(f"{ap}.attention_norm.weight").to(device).contiguous()
+        self.attn_conn = WideResidualConnection(
+            w.get(f"{ap}.attention_connection.reader.read_logit").to(device),
+            w.get(f"{ap}.attention_connection.writer.write_logit").to(device),
+            w.get(f"{ap}.attention_connection.writer.discount.retention_logit").to(device),
+            max_forget=max_forget,
+        )
+        if spec.mixer_type == "linear_attention":
+            self.mixer = NemochonkGDP(w, f"{ap}.attention", spec.block_idx, device, target, use_nf12=use_nf12)
+        else:
+            self.mixer = NemochonkAttention(w, f"{ap}.attention", spec.block_idx, device, target, use_nf12=use_nf12)
+
+        self.ffn_norm_w = None
+        self.ffn_conn = None
+        self.mlp = None
+        if spec.ffn_sublayer is not None:
+            fp = f"layers.{spec.ffn_sublayer}"
+            self.ffn_norm_w = w.get(f"{fp}.ffn_norm.weight").to(device).contiguous()
+            self.ffn_conn = WideResidualConnection(
+                w.get(f"{fp}.ffn_connection.reader.read_logit").to(device),
+                w.get(f"{fp}.ffn_connection.writer.write_logit").to(device),
+                w.get(f"{fp}.ffn_connection.writer.discount.retention_logit").to(device),
+                max_forget=max_forget,
+            )
+            if spec.ffn_type == "dense":
+                self.mlp = ClampedReLU2MLP(w, f"{fp}.ffn.ffn", device, clamp_scale=16.0)
+            else:
+                self.mlp = NemochonkMoe(w, fp, device, target, has_wide_reader=True, use_nf12=use_nf12)
+
+    @property
+    def bytes(self) -> int:
+        return self.mixer.bytes + (self.mlp.bytes if self.mlp is not None else 0)
+
+    def linears(self):
+        p = f"layers.{self.index}"
+        yield from self.mixer.linears(f"{p}.mixer")
+        if self.mlp is not None:
+            yield from self.mlp.linears(f"{p}.mlp")
+
+    def input_reads(self):
+        """(read1, norm1, read2_or_None, norm2_or_None) for fused cross-block write+read."""
+        if isinstance(self.mlp, NemochonkMoe):
+            return (self.attn_conn.read_logit, self.attn_norm_w,
+                    self.mlp.shortcut_read_logit, self.mlp.shortcut_norm)
+        return (self.attn_conn.read_logit, self.attn_norm_w, None, None)
+
+    def forward(self, streams: torch.Tensor, block_in, ctx: ForwardContext, next_reads):
+        inplace = not ctx.capture
+        if block_in is None:
+            r1, n1, r2, n2 = self.input_reads()
+            block_in = self.attn_conn.read_normed(streams, n1, self.eps, r2, n2)
+        if isinstance(self.mlp, NemochonkMoe):
+            attn_in, shortcut_in = block_in
+        else:
+            attn_in, shortcut_in = block_in, None
+
+        mixer_out = self.mixer.forward(attn_in, ctx)
+
+        if self.mlp is None:
+            nr1, nn1, nr2, nn2 = next_reads
+            return self.attn_conn.write_and_read(
+                streams, mixer_out, nr1, nn1, self.eps,
+                next_read2=nr2, next_norm2=nn2, inplace=inplace,
+            )
+
+        streams, ffn_in = self.attn_conn.write_and_read(
+            streams, mixer_out, self.ffn_conn.read_logit, self.ffn_norm_w, self.eps, inplace=inplace,
+        )
+        if isinstance(self.mlp, NemochonkMoe):
+            routed_out, shared_out = self.mlp.forward(ffn_in, shortcut_in)
+            upd, extra = routed_out, shared_out
+        else:
+            upd, extra = self.mlp(ffn_in), None
+
+        nr1, nn1, nr2, nn2 = next_reads
+        return self.ffn_conn.write_and_read(
+            streams, upd, nr1, nn1, self.eps,
+            extra_update=extra, next_read2=nr2, next_norm2=nn2, inplace=inplace,
+        )
+
+
+class Nemochonk:
+    def __init__(self, snap: Path, device: torch.device | str = "cuda", log=print, target=None, **_ignored):
+        from hibana.cache.ledger import check_load_headroom
+        from hibana.target import NEMOCHONK
+
+        target = target or NEMOCHONK
+        self.full_target = target
+        self.target = target
+        self.device = torch.device(device)
+        cfg = check_config(target, snap)
+        vision_on = current().vision
+        use_nf12 = os.environ.get("HIBANA_NEMOCHONK_NF12", "0") == "1"
+        check_load_headroom(target.weight_load_peak_bytes + (VISION_BYTES if vision_on else 0))
+
+        self.num_streams = int(cfg["residual"]["wide_residual"]["num_residuals"])  # 3
+        self.max_forget = float(cfg["residual"]["wide_residual"]["retention"]["max_forget"])  # 0.1
+        self.eos = 2  # </s> in tekken v15
+
+        started = time.perf_counter()
+        w = SnapshotWeights(snap)
+        self.embed = w.get("tok_embeddings.weight").to(self.device).contiguous()
+        self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=use_nf12)
+        self.final_readout = WideResidualReadout(w.get("wide_residual_readout.read_logit").to(self.device))
+        self.final_norm_w = w.get("norm.weight").to(self.device).contiguous()
+
+        specs = parse_block_specs(cfg)
+        self.layers: list[DecoderBlock] = []
+        try:
+            for spec in specs:
+                self.layers.append(DecoderBlock(w, spec, self.device, target, self.max_forget, use_nf12=use_nf12))
+                w.close()  # keep unified-memory page-cache pressure flat during load
+                if (spec.block_idx + 1) % 8 == 0:
+                    _drop_page_cache(snap)
+                    if log:
+                        log(f"loaded block {spec.block_idx + 1}/{len(specs)} ({time.perf_counter() - started:.1f}s)")
+            self.vision = NemochonkVision(w, cfg, self.embed, self.device) if vision_on else None
+        finally:
+            w.close()
+
+        _drop_page_cache(snap)
+        if log:
+            log(f"NemoChonk-Nano loaded in {time.perf_counter() - started:.1f}s ({self.bytes / 2**30:.2f} GiB weights)")
+
+    @property
+    def bytes(self) -> int:
+        return (self.embed.numel() * 2 + self.lm_head.bytes
+                + sum(blk.bytes for blk in self.layers)
+                + (VISION_BYTES if self.vision is not None else 0))
+
+    def linears(self):
+        for blk in self.layers:
+            yield from blk.linears()
+        yield "lm_head", self.lm_head
+
+    def register_pages(self, kv_pool) -> None:
+        for blk in self.layers:
+            if isinstance(blk.mixer, NemochonkAttention):
+                blk.mixer.register(kv_pool)
+
+    def register_state(self, state_pool) -> None:
+        return None
+
+    def forward_extras(self):
+        return NemochonkExtras(self)
+
+    @torch.inference_mode()
+    def forward(self, input_ids: torch.Tensor, ctx: ForwardContext | None = None) -> ForwardResult:
+        if ctx is None:
+            ctx = scratch_prefill_context(input_ids.shape[0], input_ids.device)
+        x = F.embedding(input_ids, self.embed)
+        if ctx.media_rows is not None and ctx.media_embeds is not None and ctx.media_rows.numel():
+            x[ctx.media_rows] = ctx.media_embeds.to(x.dtype)
+        streams = x.repeat(1, self.num_streams).contiguous()
+
+        wanted = set(ctx.feature_request.layers)
+        features = {} if wanted else None
+        captured = [] if ctx.capture else None
+
+        block_in = None
+        n = len(self.layers)
+        final_reads = (self.final_readout.read_logit, self.final_norm_w, None, None)
+        for i, blk in enumerate(self.layers):
+            next_reads = self.layers[i + 1].input_reads() if i + 1 < n else final_reads
+            streams, block_in = blk.forward(streams, block_in, ctx, next_reads)
+            if features is not None and i in wanted:
+                features[i] = streams[:, :self.target.hidden_size].clone()
+            if captured is not None:
+                captured.append((streams.clone(), None))
+
+        norm_out = block_in[0] if isinstance(block_in, tuple) else block_in
+        result: ForwardResult = {"norm": norm_out}
+        if features is not None:
+            result["features"] = features
+        if captured is not None:
+            result["layers"] = captured
+        return result
+
+    @torch.inference_mode()
+    def logits(self, norm: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(norm)

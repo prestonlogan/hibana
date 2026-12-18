@@ -39,6 +39,9 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
             elif model.target.family == "nemotron":
                 from hibana.model.nemotron.mtp import NemotronMtpHead
                 head = NemotronMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+            elif model.target.family == "nemochonk":
+                from hibana.model.nemochonk.mtp import NemochonkMtpHead
+                head = NemochonkMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
             else:
                 head = MtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
         finally:

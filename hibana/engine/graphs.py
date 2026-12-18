@@ -77,6 +77,10 @@ class DecodeGraphs:
         st = self._static[b]
         indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)  # host: no sync in plan()
         indices = torch.cat(pages)
+        if self.ex.target.family == "nemochonk":
+            st["indptr"].copy_(indptr.pin_memory().to(self.device, non_blocking=True))
+            st["indices"][:indices.numel()].copy_(indices, non_blocking=True)
+            return
         self.ex.attention.decode(self._wrappers[b], indptr, indices, st["last_page_len_host"], guard=False)  # graph-bound buffers
 
     def _ctx(self, b: int, variant: str = "dense") -> ForwardContext:
@@ -94,7 +98,10 @@ class DecodeGraphs:
             batch_size=b,
             extras=st["side"],
         )
-        if variant == "selecting":
+        if self.ex.extras is not None and hasattr(self.ex.extras, "bind_table"):
+            ctx = dataclasses.replace(ctx, extras=self.ex.extras.bind_table(
+                st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context, sparse=(variant == "selecting")))
+        elif variant == "selecting":
             ctx = dataclasses.replace(ctx, extras=self.ex.extras.selecting(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
         return ctx
 

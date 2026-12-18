@@ -71,6 +71,9 @@ def distribution(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
     if params.greedy:
         return torch.zeros_like(row).scatter_(-1, row.argmax(-1, keepdim=True), 1)
     row = row / params.temperature
+    if params.min_p > 0.0:
+        thr = row.amax(dim=-1, keepdim=True) + math.log(params.min_p)
+        row = row.masked_fill(row < thr, float("-inf"))
     top_k = params.top_k if 0 < params.top_k < row.shape[-1] else 0
     if top_k:
         kth = row.topk(top_k, dim=-1).values[..., -1:]
@@ -210,8 +213,8 @@ def candidate_laws(logits, params):
     dev = logits.device
     top_k = [p.top_k if 0 < p.top_k < v else 0 for p in params]
     sampled = [not p.greedy for p in params]
-    if any(s and not tk and p.top_p >= 1 for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
-        return None  # an untruncated law has the whole vocabulary as support
+    if any(s and (p.min_p > 0.0 or (not tk and p.top_p >= 1)) for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
+        return None  # an untruncated or min_p law falls back to exact full distribution
     c = min(v, max(tk + 64 if tk else NUCLEUS_CANDIDATES for tk in top_k))
     values, index = logits.topk(c, dim=-1)  # descending
     # one upload: temperature, top_k - 1, top_p and whether the row's law must fit its candidates

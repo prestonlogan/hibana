@@ -6,7 +6,7 @@ from dataclasses import dataclass
 # Contexts up to the target's native 262,144 positions are served; batches of up to
 # four requests (sixteen in the throughput profile) share the KV pool, and
 # admission budgets each request's actual tokens.
-MAX_CONTEXT = 262144
+MAX_CONTEXT = 1048576
 MAX_BATCH = 128
 BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128)  # CUDA-graph batch sizes; a batch pads to the smallest that holds it
 

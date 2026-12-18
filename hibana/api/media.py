@@ -167,13 +167,20 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tup
     moved, last = boundary, 0
     for mark, image in zip(marks, images):
         out += ids[last:mark]
-        out.append(vision.image_start)
+        added = 0
+        if vision.image_start is not None:
+            out.append(vision.image_start)
+            added += 1
         engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens), data=image.data,
                                          grid=image.grid))
         out += engine_images[-1].ids
-        out.append(vision.image_end)
+        added += image.tokens - 1
+        has_end = (mark + 1 < len(ids) and ids[mark + 1] == vision.image_end)
+        if not has_end:
+            out.append(vision.image_end)
+            added += 1
         last = mark + 1
         if boundary and mark < boundary:
-            moved += image.tokens + 1
+            moved += added
     out += ids[last:]
     return out, moved, tuple(engine_images)

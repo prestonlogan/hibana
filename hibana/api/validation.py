@@ -63,6 +63,7 @@ def _sampling_from(body: dict, max_default: int = 512) -> SamplingParams:
     temperature = body.get("temperature", sp.get("temperature", 0.0))
     top_p = body.get("top_p", sp.get("top_p", 0.95))
     top_k = body.get("top_k", sp.get("top_k", 20))
+    min_p = body.get("min_p", sp.get("min_p", 0.0))
     seed = body.get("seed", sp.get("seed"))
     soft = body.get("accept_soft", sp.get("accept_soft"))
     # JSON has one number type. Accept finite integral floats at the HTTP
@@ -75,6 +76,7 @@ def _sampling_from(body: dict, max_default: int = 512) -> SamplingParams:
         temperature=temperature if temperature is not None else 0.0,
         top_p=top_p if top_p is not None else 1.0,
         top_k=integer(top_k) if top_k is not None else -1,
+        min_p=min_p if min_p is not None else 0.0,
         seed=integer(seed),
         ignore_eos=sp.get("ignore_eos", body.get("ignore_eos", False)),
         trace=body.get("trace", sp.get("trace", True)),

@@ -83,7 +83,14 @@ class VerifyGraphs:
             paged_prefill_wrapper=st["wrapper"], extras=st["side"],
             verify_attention=_verify_attention(self.ex, st, b, self.s_len),
         )
-        if "selecting" in self.variants:
+        if self.ex.extras is not None and hasattr(self.ex.extras, "bind_table"):
+            st["row_seq"] = torch.arange(b * s, device=d) // s
+            st["ctx"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.bind_table(
+                st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context, sparse=False))
+            if "selecting" in self.variants:
+                st["ctx_sparse"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.bind_table(
+                    st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context, sparse=True))
+        elif "selecting" in self.variants:
             st["row_seq"] = torch.arange(b * s, device=d) // s
             st["ctx_sparse"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.selecting(
                 st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context))
@@ -94,7 +101,12 @@ class VerifyGraphs:
         b, s = len(kv_all), self.s_len
         # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
         indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
-        self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, torch.cat(kv_all),
+        flat = torch.cat(kv_all)
+        if self.ex.target.family == "nemochonk":
+            st["kv_indptr"].copy_(indptr.pin_memory().to(self.device, non_blocking=True))
+            st["kv_indices"][:flat.numel()].copy_(flat, non_blocking=True)
+            return
+        self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, flat,
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 
     def capture(self, log=None) -> None:

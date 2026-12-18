@@ -12,14 +12,22 @@ from safetensors import safe_open
 from hibana.weights import files
 
 
+def _index_name(snap: Path) -> str:
+    return "model.safetensors.index.json" if (snap / "model.safetensors.index.json").is_file() else "consolidated.safetensors.index.json"
+
+
+def _config_name(snap: Path) -> str:
+    return "config.json" if (snap / "config.json").is_file() else "params.json"
+
+
 def snapshot_identity(snap: Path) -> str:
-    """The files a model reads from its snapshot (config.json, the index and every shard it names), by size and
-    modification time: the SSD store keys stored prefixes by it, so two weight sets under one revision (from separate
-    model caches, say) never restore each other's. Only a stat each; a re-downloaded or copied file costs a cold store."""
-    index = json.loads((snap / "model.safetensors.index.json").read_text())
+    """The files a model reads from its snapshot (config/params, the index and every shard it names)."""
+    idx_name = _index_name(snap)
+    cfg_name = _config_name(snap)
+    index = json.loads((snap / idx_name).read_text())
     h = hashlib.sha256()
-    for name in ("config.json", "model.safetensors.index.json", *sorted(set(index["weight_map"].values()))):
-        st = (snap / name).stat()  # through the model cache's link, its blob
+    for name in (cfg_name, idx_name, *sorted(set(index["weight_map"].values()))):
+        st = (snap / name).stat()
         h.update(f"{name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
     return h.hexdigest()[:16]
 
@@ -27,7 +35,7 @@ def snapshot_identity(snap: Path) -> str:
 class SnapshotWeights:
     def __init__(self, snap: Path):
         self.snap = snap
-        index = json.loads((snap / "model.safetensors.index.json").read_text())
+        index = json.loads((snap / _index_name(snap)).read_text())
         self._map: dict[str, str] = index["weight_map"]
         self._handles: dict[str, object] = {}
 

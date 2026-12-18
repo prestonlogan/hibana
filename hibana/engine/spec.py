@@ -628,8 +628,9 @@ class SpecDecoder:
         indptr = [0]
         for pages in batch.kv_pages:
             indptr.append(indptr[-1] + pages.shape[0])
-        self.ex.attention.paged_prefill(wrapper, cu_host, torch.tensor(indptr, dtype=torch.int32), torch.cat(batch.kv_pages),
-                                        torch.ones(b_sz, dtype=torch.int32), causal=True, page_size=1)
+        if self.ex.target.family != "nemochonk":
+            self.ex.attention.paged_prefill(wrapper, cu_host, torch.tensor(indptr, dtype=torch.int32), torch.cat(batch.kv_pages),
+                                            torch.ones(b_sz, dtype=torch.int32), causal=True, page_size=1)
         ctx.paged_prefill_wrapper = wrapper
         return ctx
 

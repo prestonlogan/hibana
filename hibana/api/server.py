@@ -71,8 +71,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     efforts = getattr(tmpl, "efforts", None)  # the template's own effort levels (`Target.template_efforts`)
 
     def chat_detok(stop) -> Detokenizer:
-        """A chat reply's detokenizer: Inkling frames its turn with special tokens the parser reads as text."""
-        return Detokenizer(tok, stop, skip_special=chat_format != "inkling")
+        """A chat reply's detokenizer: Inkling and Mistral frame turns with special tokens the parser reads."""
+        return Detokenizer(tok, stop, skip_special=chat_format not in ("inkling", "mistral"))
     @asynccontextmanager
     async def lifespan(app):
         yield
@@ -106,7 +106,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
 
     def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool):
         """The request's Constraint (engine/grammar.py); compiling runs off the event loop."""
-        if chat_format == "inkling":
+        if chat_format in ("inkling", "mistral"):
             raise InvalidRequest("constrained output (response_format, a required or named tool_choice) "
                                  "is not supported for this target")
         if grammar_builder[0] is None:  # the served target's vocabulary: the masks cover its logits rows
@@ -172,6 +172,16 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if vision is not None:
             folded, images = await asyncio.to_thread(media.prepare, folded, vision, decode)
             folded, tools = media.escape(folded, vision.marker), media.escape(tools, vision.marker)
+        if hasattr(tmpl, "encode_chat"):
+            ids = tmpl.encode_chat(folded, enable_thinking=thinking, tools=tools, **kwargs)
+            at = 0
+            if boundary and len(folded) > 1:
+                with contextlib.suppress(Exception):
+                    head_ids = tmpl.encode_chat(folded[:-1], enable_thinking=thinking, tools=tools, **kwargs)
+                    if len(head_ids) < len(ids) and ids[:len(head_ids)] == head_ids:
+                        at = len(head_ids)
+            ids, at, prompt_media = media.expand(ids, at, images, vision) if images else (ids, at, ())
+            return ids, False, at, prompt_media
         head = ""  # rendered before the full prompt: the template's last render is the one tests and logs look at
         if boundary and len(folded) > 1:
             with contextlib.suppress(Exception):  # a template that rejects a partial conversation: no boundary
@@ -801,6 +811,9 @@ def _chat_parser(chat_format: str, in_reasoning: bool, tools: list | None):
     if chat_format == "inkling":
         from hibana.api.parsers.inkling import InklingParser
         return InklingParser(in_reasoning, tools=bool(tools))
+    if chat_format == "mistral":
+        from hibana.api.parsers.mistral import MistralParser
+        return MistralParser(in_reasoning, tools=bool(tools))
     return ReasoningParser(in_reasoning, tools=bool(tools))
 
 

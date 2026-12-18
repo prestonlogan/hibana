@@ -1,0 +1,372 @@
+"""Clamped ReLU^2 dense FFN and latent shortcut MXFP4 MoE for NemoChonk-Nano."""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice as tldevice
+
+from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear
+from hibana.model.nemotron.norm import RMSNorm
+
+_INT64_MIN = tl.constexpr(-(2**63))
+
+
+@triton.jit
+def _clamped_relu2_kernel(x_ptr, out_ptr, numel, scale, inv_scale, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    c = (scale * tldevice.tanh(x * inv_scale)).to(out_ptr.dtype.element_ty).to(tl.float32)
+    r = tl.maximum(0.0, c)
+    tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def clamped_relu2(x: torch.Tensor, clamp_scale: float = 16.0) -> torch.Tensor:
+    flat = x.contiguous()
+    out = torch.empty_like(flat)
+    n = flat.numel()
+    if n == 0:
+        return out
+    _clamped_relu2_kernel[(triton.cdiv(n, 1024),)](flat, out, n, clamp_scale, 1.0 / clamp_scale, BLOCK=1024, num_warps=4)
+    return out
+
+
+class ClampedReLU2MLP:
+    """Dense non-gated FFN (layers 0, 1, 38, 39) or shared expert (28 MoE layers): MXFP8 w1 -> clamped_relu2 -> MXFP8 w2."""
+
+    def __init__(self, w, prefix: str, device: torch.device, clamp_scale: float = 16.0):
+        self.clamp_scale = clamp_scale
+        self.w1 = MxFp8Linear.load(w, [f"{prefix}.w1"], device)
+        self.w2 = MxFp8Linear.load(w, [f"{prefix}.w2"], device)
+
+    @property
+    def bytes(self) -> int:
+        return self.w1.bytes + self.w2.bytes
+
+    def linears(self, prefix: str):
+        yield f"{prefix}.w1", self.w1
+        yield f"{prefix}.w2", self.w2
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
+
+
+@triton.jit
+def _sigmoid_bias_topk_kernel(
+    logits_ptr, bias_ptr, topk_weights_ptr, topk_ids_ptr,
+    logits_stride, routed_scale,
+    NUM_EXPERTS: tl.constexpr, TOPK: tl.constexpr,
+    BLOCK_E: tl.constexpr, BLOCK_K: tl.constexpr, BITONIC: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = logits_ptr + row * logits_stride
+    cols = tl.arange(0, BLOCK_E)
+    col_mask = cols < NUM_EXPERTS
+    logits = tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    bias = tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    keys = tl.sigmoid(logits) + bias
+    keys = tl.where(keys != keys, float("inf"), keys)
+    bits = keys.to(tl.int32, bitcast=True)
+    ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    packed = (ordered.to(tl.int64) << 32) | (BLOCK_E - 1 - cols).to(tl.int64)
+    packed = tl.where(col_mask, packed, _INT64_MIN)
+
+    k_cols = tl.arange(0, BLOCK_K)
+    k_mask = k_cols < TOPK
+    if BITONIC:
+        top = tl.topk(packed, BLOCK_K)
+        topk_ids = (BLOCK_E - 1 - (top & 0x7FFFFFFF)).to(tl.int32)
+    else:
+        topk_ids = tl.zeros((BLOCK_K,), dtype=tl.int32)
+        for k in tl.static_range(TOPK):
+            best = tl.max(packed, axis=0)
+            packed = tl.where(packed == best, _INT64_MIN, packed)
+            best_id = (BLOCK_E - 1 - (best & 0x7FFFFFFF)).to(tl.int32)
+            topk_ids = tl.where(k_cols == k, best_id, topk_ids)
+
+    w_sel = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0).to(tl.float32)
+    w_sel = tl.where(k_mask, tl.sigmoid(w_sel), 0.0)
+    w_sel = (w_sel / tl.sum(w_sel, axis=0)) * routed_scale
+    tl.store(topk_ids_ptr + row * TOPK + k_cols, topk_ids, mask=k_mask)
+    tl.store(topk_weights_ptr + row * TOPK + k_cols, w_sel, mask=k_mask)
+
+
+def sigmoid_bias_topk(logits: torch.Tensor, bias: torch.Tensor, topk: int, routed_scale: float):
+    m, e = logits.shape
+    topk_weights = torch.empty((m, topk), dtype=torch.float32, device=logits.device)
+    topk_ids = torch.empty((m, topk), dtype=torch.int32, device=logits.device)
+    if m > 0:
+        bitonic, warps = (True, 4) if m <= 256 else (False, 1)
+        _sigmoid_bias_topk_kernel[(m,)](
+            logits, bias, topk_weights, topk_ids, logits.stride(0), routed_scale,
+            NUM_EXPERTS=e, TOPK=topk, BLOCK_E=triton.next_power_of_2(e),
+            BLOCK_K=max(triton.next_power_of_2(topk), 2), BITONIC=bitonic, num_warps=warps,
+        )
+    return topk_weights, topk_ids
+
+
+@triton.jit
+def _e2m1x2(codes):
+    """Unpack uint8 E2M1x2 bytes into (even_fp16, odd_fp16) using SM12x hardware cvt.rn.f16x2.e2m1x2."""
+    return tl.inline_asm_elementwise(
+        """{
+        .reg .b8 b0, b1, b2, b3;
+        .reg .b32 r0, r1, r2, r3;
+        mov.b32 {b0, b1, b2, b3}, $4;
+        cvt.rn.f16x2.e2m1x2 r0, b0;
+        cvt.rn.f16x2.e2m1x2 r1, b1;
+        cvt.rn.f16x2.e2m1x2 r2, b2;
+        cvt.rn.f16x2.e2m1x2 r3, b3;
+        prmt.b32 $0, r0, r1, 0x5410;
+        prmt.b32 $1, r2, r3, 0x5410;
+        prmt.b32 $2, r0, r1, 0x7632;
+        prmt.b32 $3, r2, r3, 0x7632;
+        }""",
+        "=r,=r,=r,=r,r", [codes], dtype=(tl.float16, tl.float16), is_pure=True, pack=4,
+    )
+
+
+@triton.jit
+def _mxfp4_pair_gemv_kernel(
+    x_ptr, ids_ptr, weights_ptr, w_ptr, s_ptr, out_ptr,
+    sx_m, sw_e, sw_n, ss_e, ss_n, so_m,
+    K_HALF: tl.constexpr, N: tl.constexpr, TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_KH: tl.constexpr,
+    APPLY_ACT: tl.constexpr, APPLY_WEIGHT: tl.constexpr,
+    CLAMP_SCALE: tl.constexpr,
+):
+    """Per-(token, k) MXFP4 GEMV: out[pair, n] = act(x[src] @ dequant(W[e, n, :]).T) * weight.
+    When APPLY_ACT=True (up proj): src = pair // TOPK, applies clamped_relu2(CLAMP_SCALE).
+    When APPLY_ACT=False (down proj): src = pair, scales by topk_weights[pair] if APPLY_WEIGHT."""
+    pair = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    e = tl.load(ids_ptr + pair).to(tl.int64)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    if e < 0:
+        tl.store(out_ptr + pair * so_m + offs_n, 0.0, mask=mask_n)
+        return
+
+    src_row = pair // TOPK if APPLY_ACT else pair
+    x_row = x_ptr + src_row * sx_m
+    w_base = w_ptr + e * sw_e + offs_n[:, None] * sw_n
+    s_base = s_ptr + e * ss_e + offs_n[:, None] * ss_n
+
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    offs_kh = tl.arange(0, BLOCK_KH)  # packed byte indices (each byte = 2 cols)
+    GROUPS_PER_BLK: tl.constexpr = BLOCK_KH // 16  # 16 bytes = 32 elements = 1 UE8M0 scale
+    offs_g = tl.arange(0, GROUPS_PER_BLK)
+
+    for k0 in range(0, K_HALF, BLOCK_KH):
+        kh = k0 + offs_kh
+        x_even = tl.load(x_row + 2 * kh).to(tl.float32)
+        x_odd = tl.load(x_row + 2 * kh + 1).to(tl.float32)
+        codes = tl.load(w_base + kh[None, :], mask=mask_n[:, None], other=0)
+        sf_u8 = tl.load(s_base + (k0 // 16 + offs_g)[None, :], mask=mask_n[:, None], other=0)
+        sf = (sf_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)  # [BLOCK_N, GROUPS_PER_BLK]
+        w_even, w_odd = _e2m1x2(codes)  # [BLOCK_N, BLOCK_KH] fp16
+        w_even_f = tl.reshape(tl.reshape(w_even.to(tl.float32), (BLOCK_N, GROUPS_PER_BLK, 16)) * sf[:, :, None], (BLOCK_N, BLOCK_KH))
+        w_odd_f = tl.reshape(tl.reshape(w_odd.to(tl.float32), (BLOCK_N, GROUPS_PER_BLK, 16)) * sf[:, :, None], (BLOCK_N, BLOCK_KH))
+        acc += tl.sum(w_even_f * x_even[None, :] + w_odd_f * x_odd[None, :], axis=1)
+
+    if APPLY_ACT:
+        c = (CLAMP_SCALE * tldevice.tanh(acc * (1.0 / CLAMP_SCALE))).to(out_ptr.dtype.element_ty).to(tl.float32)
+        r = tl.maximum(0.0, c)
+        acc = r * r
+    if APPLY_WEIGHT:
+        wt = tl.load(weights_ptr + pair).to(tl.float32)
+        acc = acc * wt
+    tl.store(out_ptr + pair * so_m + offs_n, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
+
+
+
+@triton.jit
+def _dequant_mxfp4_kernel(w_ptr, s_ptr, out_ptr, sw_n, ss_n, so_n, N, K_HALF: tl.constexpr, BLOCK_N: tl.constexpr):
+    n0 = tl.program_id(0).to(tl.int64) * BLOCK_N
+    offs_n = n0 + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_kh = tl.arange(0, K_HALF)
+    GROUPS: tl.constexpr = K_HALF // 16
+    offs_g = tl.arange(0, GROUPS)
+    codes = tl.load(w_ptr + offs_n[:, None] * sw_n + offs_kh[None, :], mask=mask_n[:, None], other=0)
+    sf_u8 = tl.load(s_ptr + offs_n[:, None] * ss_n + offs_g[None, :], mask=mask_n[:, None], other=0)
+    sf = (sf_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+    w_even, w_odd = _e2m1x2(codes)
+    even_f = tl.reshape(tl.reshape(w_even.to(tl.float32), (BLOCK_N, GROUPS, 16)) * sf[:, :, None], (BLOCK_N, K_HALF))
+    odd_f = tl.reshape(tl.reshape(w_odd.to(tl.float32), (BLOCK_N, GROUPS, 16)) * sf[:, :, None], (BLOCK_N, K_HALF))
+    tl.store(out_ptr + offs_n[:, None] * so_n + (2 * offs_kh)[None, :], even_f.to(out_ptr.dtype.element_ty), mask=mask_n[:, None])
+    tl.store(out_ptr + offs_n[:, None] * so_n + (2 * offs_kh + 1)[None, :], odd_f.to(out_ptr.dtype.element_ty), mask=mask_n[:, None])
+
+
+def dequant_mxfp4(w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    n, k_half = w.shape
+    out = torch.empty((n, k_half * 2), dtype=dtype, device=w.device)
+    if k_half <= 2048:
+        # Power-of-2 tile for K_HALF (384 -> tile by 128, 2048 -> tile by 256)
+        tile = 128 if k_half == 384 else 256
+        for k0 in range(0, k_half, tile):
+            sub_w = w[:, k0:k0 + tile]
+            sub_s = s[:, k0 // 16:(k0 + tile) // 16]
+            sub_o = out[:, 2 * k0:2 * (k0 + tile)]
+            _dequant_mxfp4_kernel[(triton.cdiv(n, 32),)](
+                sub_w, sub_s, sub_o, sub_w.stride(0), sub_s.stride(0), sub_o.stride(0), n, K_HALF=tile, BLOCK_N=32, num_warps=4,
+            )
+    return out
+
+
+class MxFp4Experts:
+    """512 packed MXFP4 routed experts (E2M1 + UE8M0/32) with clamped_relu2(16.0)."""
+
+    def __init__(self, w1: torch.Tensor, s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+                 clamp_scale: float = 16.0):
+        self.w1, self.s1 = w1.contiguous(), s1.contiguous()  # [E, I, L/2], [E, I, L/32]
+        self.w2, self.s2 = w2.contiguous(), s2.contiguous()  # [E, L, I/2], [E, L, I/32]
+        self.num_experts, self.inter, self.latent = w1.shape[0], w1.shape[1], w1.shape[2] * 2
+        self.clamp_scale = float(clamp_scale)
+        self.use_cuda_moe = os.environ.get('HIBANA_NEMOCHONK_CUDA_MOE', '0') == '1'
+
+    @property
+    def bytes(self) -> int:
+        return self.w1.numel() + self.s1.numel() + self.w2.numel() + self.s2.numel()
+
+    def __call__(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        """x: BF16 [M, L], topk_ids: int32 [M, K], topk_weights: fp32 [M, K] -> BF16 [M, L]."""
+        m, topk = topk_ids.shape
+        if m == 0:
+            return torch.empty((0, self.latent), dtype=x.dtype, device=x.device)
+        if m > 16 and not torch.cuda.is_current_stream_capturing():
+            return self._prefill_grouped(x, topk_ids, topk_weights)
+        if self.use_cuda_moe and m <= 16:
+            from hibana.kernels import mxfp4_moe
+            return mxfp4_moe.run_small(x, topk_ids, topk_weights, self.w1, self.s1, self.w2, self.s2, self.clamp_scale)
+        x = x.contiguous()
+        flat_ids = topk_ids.reshape(-1).contiguous()
+        flat_w = topk_weights.reshape(-1).contiguous()
+        pairs = m * topk
+
+        # Up projection: [M, L] -> [M*K, I] with fused clamped_relu2
+        inter = torch.empty((pairs, self.inter), dtype=x.dtype, device=x.device)
+        block_n1 = 64
+        _mxfp4_pair_gemv_kernel[(pairs, triton.cdiv(self.inter, block_n1))](
+            x, flat_ids, flat_w, self.w1, self.s1, inter,
+            x.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1), inter.stride(0),
+            K_HALF=self.latent // 2, N=self.inter, TOPK=topk,
+            BLOCK_N=block_n1, BLOCK_KH=128,
+            APPLY_ACT=True, APPLY_WEIGHT=False, CLAMP_SCALE=self.clamp_scale,
+            num_warps=4,
+        )
+
+        # Down projection: [M*K, I] -> [M*K, L] scaled by topk_weights, then deterministic sum over K
+        pair_out = torch.empty((pairs, self.latent), dtype=x.dtype, device=x.device)
+        block_n2 = 32
+        _mxfp4_pair_gemv_kernel[(pairs, triton.cdiv(self.latent, block_n2))](
+            inter, flat_ids, flat_w, self.w2, self.s2, pair_out,
+            inter.stride(0), self.w2.stride(0), self.w2.stride(1), self.s2.stride(0), self.s2.stride(1), pair_out.stride(0),
+            K_HALF=self.inter // 2, N=self.latent, TOPK=topk,
+            BLOCK_N=block_n2, BLOCK_KH=256,
+            APPLY_ACT=False, APPLY_WEIGHT=True, CLAMP_SCALE=self.clamp_scale,
+            num_warps=4,
+        )
+        return pair_out.view(m, topk, self.latent).float().sum(dim=1).to(x.dtype)
+
+
+
+    def _prefill_grouped(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        """Grouped prefill path: dequantize each active MXFP4 expert once for all tokens routed to it."""
+        m, topk = topk_ids.shape
+        flat_ids = topk_ids.reshape(-1)
+        flat_w = topk_weights.reshape(-1)
+        valid = flat_ids >= 0
+        if not bool(valid.any()):
+            return torch.zeros((m, self.latent), dtype=x.dtype, device=x.device)
+        order = torch.argsort(flat_ids)
+        sorted_ids = flat_ids[order]
+        neg_cnt = int((sorted_ids < 0).sum().item())
+        if neg_cnt:
+            order = order[neg_cnt:]
+            sorted_ids = sorted_ids[neg_cnt:]
+        counts = torch.bincount(sorted_ids, minlength=self.num_experts)
+        starts = torch.zeros(self.num_experts + 1, dtype=torch.int64, device=x.device)
+        starts[1:] = counts.cumsum(0)
+        active = counts.nonzero(as_tuple=False).squeeze(-1).tolist()
+        starts_cpu = starts.tolist()
+        tok_idx = order // topk
+        x_sorted = x.index_select(0, tok_idx)
+        w_sorted = flat_w.index_select(0, order).unsqueeze(-1)
+        out_sorted = torch.empty((order.numel(), self.latent), dtype=torch.float32, device=x.device)
+        for e in active:
+            a, b = starts_cpu[e], starts_cpu[e + 1]
+            xe = x_sorted[a:b]
+            w1_bf16 = dequant_mxfp4(self.w1[e], self.s1[e], x.dtype)
+            h = clamped_relu2(F.linear(xe, w1_bf16), self.clamp_scale)
+            w2_bf16 = dequant_mxfp4(self.w2[e], self.s2[e], x.dtype)
+            out_sorted[a:b] = F.linear(h, w2_bf16).float() * w_sorted[a:b]
+        out = torch.zeros((m, self.latent), dtype=torch.float32, device=x.device)
+        out.index_add_(0, tok_idx, out_sorted)
+        return out.to(x.dtype)
+
+
+def load_mxfp4_experts(w, prefix: str, num_experts: int, inter: int, latent: int, device: torch.device,
+                       clamp_scale: float = 16.0) -> MxFp4Experts:
+    w1 = torch.empty((num_experts, inter, latent // 2), dtype=torch.uint8, device=device)
+    s1 = torch.empty((num_experts, inter, latent // 32), dtype=torch.uint8, device=device)
+    w2 = torch.empty((num_experts, latent, inter // 2), dtype=torch.uint8, device=device)
+    s2 = torch.empty((num_experts, latent, inter // 32), dtype=torch.uint8, device=device)
+    for e in range(num_experts):
+        ep = f"{prefix}.experts.{e}"
+        w1[e].copy_(w.get(f"{ep}.w1.weight"), non_blocking=True)
+        s1[e].copy_(w.get(f"{ep}.w1.weight_scale"), non_blocking=True)
+        w2[e].copy_(w.get(f"{ep}.w2.weight"), non_blocking=True)
+        s2[e].copy_(w.get(f"{ep}.w2.weight_scale"), non_blocking=True)
+    return MxFp4Experts(w1, s1, w2, s2, clamp_scale=clamp_scale)
+
+
+class NemochonkMoe:
+    """Latent shortcut MoE block: pre-attention shortcut routed MXFP4 experts + post-attention MXFP8 shared expert."""
+
+    def __init__(self, w, prefix: str, device: torch.device, target, *, has_wide_reader: bool = True,
+                 use_nf12: bool = False):
+        self.num_experts = target.num_experts
+        self.topk = target.experts_per_token
+        self.routed_scale = target.routed_scaling_factor
+        self.eps = target.rms_norm_eps
+
+        self.gate_weight = w.get(f"{prefix}.gate.weight").to(device=device, dtype=torch.float32).contiguous()
+        self.router_biases = w.get(f"{prefix}.router_biases").to(device=device, dtype=torch.float32).contiguous()
+        self.down_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_down_proj.weight"], device, use_nf12=use_nf12)
+        self.routed_norm = RMSNorm(w.get(f"{prefix}.routed_expert_norm.weight").to(device), self.eps)
+        self.up_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_up_proj.weight"], device, use_nf12=use_nf12)
+        self.shared = ClampedReLU2MLP(w, f"{prefix}.shared_experts", device, clamp_scale=16.0)
+        self.shortcut_norm = w.get(f"{prefix}.shortcut_moe_pre_norm.weight").to(device).contiguous()
+        self.shortcut_read_logit = (
+            w.get(f"{prefix}.shortcut_moe_reader.read_logit").to(device=device, dtype=torch.float32).contiguous()
+            if has_wide_reader else None
+        )
+        self.experts = load_mxfp4_experts(
+            w, prefix, target.num_experts, target.moe_intermediate_size, target.moe_latent_size, device, clamp_scale=16.0,
+        )
+
+    @property
+    def bytes(self) -> int:
+        return (self.gate_weight.numel() * 4 + self.router_biases.numel() * 4 + self.down_proj.bytes
+                + self.up_proj.bytes + self.shared.bytes + self.experts.bytes)
+
+    def linears(self, prefix: str):
+        yield f"{prefix}.routed_expert_down_proj", self.down_proj
+        yield f"{prefix}.routed_expert_up_proj", self.up_proj
+        yield from self.shared.linears(f"{prefix}.shared_experts")
+
+    def forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns (routed_out, shared_out), both BF16 [T, H]."""
+        shared_out = self.shared(ffn_in)
+        router_logits = F.linear(shortcut_in.float(), self.gate_weight)
+        topk_weights, topk_ids = sigmoid_bias_topk(router_logits, self.router_biases, self.topk, self.routed_scale)
+        latent = self.down_proj(shortcut_in)
+        routed_latent = self.experts(latent, topk_ids, topk_weights)
+        routed_out = self.up_proj(self.routed_norm(routed_latent))
+        return routed_out, shared_out
