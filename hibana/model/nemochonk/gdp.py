@@ -166,43 +166,27 @@ class NemochonkGDP:
         g = (-torch.exp(self.A_log)[None, :] * sp)  # [T, 24] fp32
         beta_sig = torch.sigmoid(beta.float())  # [T, 24, 3] fp32
 
-        # Expand 3 Householder updates per token into 3*T consecutive GDN steps
-        h = self.num_h
-        eq = q.new_zeros((t, h, self.num_k_heads, self.head_k_dim))
-        eq[:, -1] = q
-        eg = g.new_zeros((t, h, self.num_v_heads))
-        eg[:, 0] = g
-        eq = eq.flatten(0, 1).unsqueeze(0)
-        ek = k.transpose(1, 2).flatten(0, 1).unsqueeze(0)
-        ev = v.transpose(1, 2).flatten(0, 1).unsqueeze(0)
-        eg = eg.flatten(0, 1).unsqueeze(0)
-        eb = beta_sig.transpose(1, 2).flatten(0, 1).unsqueeze(0)
-
-        cu_exp = plan.query_start_loc * h
-        # Chunk metadata for expanded 3*T lengths
-        exp_lens = [n * h for n in plan.seq_lens]
-        chunk_idx = [(i, c) for i, n in enumerate(exp_lens) for c in range((n + 63) // 64)]
-        offsets = [0]
-        for n in exp_lens:
-            offsets.append(offsets[-1] + (n + 63) // 64)
-        ci_t = torch.tensor(chunk_idx, dtype=cu_exp.dtype, device=x.device)
-        co_t = torch.tensor(offsets, dtype=torch.int64, device=x.device)
-
-        core_exp, _, history = chunk_gated_delta_rule(
-            q=eq, k=ek, v=ev, g=eg, beta=eb,
+        from hibana.kernels.gdp_prefill import BT as GDP_BT, gdp_prefill
+        has_ckpts = bool(plan.checkpoints and ctx is not None)
+        res = gdp_prefill(
+            q, k, v, g, beta_sig,
             initial_state=ssm_states, initial_state_indices=plan.cache_indices,
-            cu_seqlens=cu_exp, chunk_indices=ci_t, chunk_offsets=co_t,
-            use_qk_l2norm_in_kernel=True,
+            has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc,
+            inplace_state=True, return_chunk_states=has_ckpts, stable_numerics=True,
         )
-        if plan.checkpoints and ctx is not None:
+        if has_ckpts:
+            core, h_chunks = res
+            bt = int(GDP_BT)
+            offsets = [0]
+            for n in plan.seq_lens:
+                offsets.append(offsets[-1] + (n + bt - 1) // bt)
             prefixes = tuple(ctx.seq_prefix_lens) if ctx.batched else (ctx.prefix_len,)
             cseqs = ctx.checkpoint_seqs if ctx.batched else [0] * len(ctx.checkpoint_slots)
             for pos, slot, seq_i in zip(ctx.checkpoint_positions, ctx.checkpoint_slots, cseqs):
                 local = pos - prefixes[seq_i]
-                exp_chunk = offsets[seq_i] + (local * h) // 64
-                ssm_states[slot] = history[0, exp_chunk].to(ssm_states.dtype)
-
-        core = core_exp[0].view(t, h, self.num_v_heads, self.head_v_dim)[:, -1].contiguous()
+                ssm_states[slot] = h_chunks[offsets[seq_i] + local // bt].to(ssm_states.dtype)
+        else:
+            core = res
         return self._finish(core, gate)
 
     def _decode(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
