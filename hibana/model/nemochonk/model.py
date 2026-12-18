@@ -174,6 +174,15 @@ class Nemochonk:
         if self.device.type == "cuda":
             if use_nf12:
                 _ = self.lm_head(torch.zeros((5, self.lm_head.in_features), dtype=torch.bfloat16, device=self.device))
+            seen_mxfp8 = set()
+            for blk in self.layers:
+                for _, lin in blk.linears():
+                    if isinstance(lin, MxFp8Linear):
+                        key = (lin.in_features, lin.out_features)
+                        if key not in seen_mxfp8:
+                            seen_mxfp8.add(key)
+                            for wm in (512, 2048):
+                                _ = lin(torch.zeros((wm, lin.in_features), dtype=torch.bfloat16, device=self.device))
             for blk in self.layers:
                 if isinstance(blk.mlp, NemochonkMoe):
                     for wm in (64, 257):
@@ -182,6 +191,19 @@ class Nemochonk:
                         _w_wt = torch.zeros((wm, blk.mlp.topk), dtype=torch.float32, device=self.device)
                         _ = blk.mlp.experts._prefill_grouped(_w_x, _w_id, _w_wt)
                         del _w_x, _w_id, _w_wt
+                    break
+            # Warm causal_conv1d_fn prefill path + gated_rms_norm_after_gate
+            from hibana.kernels.conv1d import causal_conv1d_fn
+            from hibana.model.nemochonk.gdp import gated_rms_norm_after_gate
+            for blk in self.layers:
+                if hasattr(blk.mixer, "conv_weight"):
+                    _cm = torch.zeros((blk.mixer.conv_dim, 64), dtype=torch.bfloat16, device=self.device)
+                    _cs = torch.zeros((1, blk.mixer.conv_dim, 3), dtype=torch.bfloat16, device=self.device)
+                    _ci = torch.tensor([0], dtype=torch.int32, device=self.device)
+                    _cu = torch.tensor([0, 64], dtype=torch.int32, device=self.device)
+                    _ = causal_conv1d_fn(_cm, blk.mixer.conv_weight, activation="silu", conv_states=_cs, has_initial_state=torch.tensor([False], device=self.device), cache_indices=_ci, query_start_loc=_cu, seq_lens_cpu=[64])
+                    _ = gated_rms_norm_after_gate(torch.zeros((64, 24, 64), dtype=torch.bfloat16, device=self.device).reshape(-1, 64), torch.zeros((64 * 24, 64), dtype=torch.bfloat16, device=self.device), blk.mixer.o_norm_w[:64], 1e-5, 64)
+                    del _cm, _cs, _ci, _cu
                     break
             from hibana.kernels.fla.chunk import chunk_gated_delta_rule
             _eq = torch.zeros((1, 192, 24, 128), dtype=torch.bfloat16, device=self.device)
