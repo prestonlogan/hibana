@@ -165,6 +165,11 @@ class MxFp8Linear:
         m = flat.shape[0]
         if m == 0:
             return torch.empty((*x.shape[:-1], self.out_features), dtype=x.dtype, device=x.device)
+        if (m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
+                and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
+            from hibana.kernels import mxfp8_gemv
+            out = mxfp8_gemv.gemv(flat, self.qweight, self.scale)
+            return out.reshape(*x.shape[:-1], self.out_features)
         if m <= _CAPACITY:
             out = blockscaled.mm(flat, self.packed, plan=self.tuned.get(m, self.plan))
         else:

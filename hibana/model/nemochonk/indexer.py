@@ -124,7 +124,7 @@ def _dsa_score_prefill_fused_kernel(
         dot = tl.maximum(dot, 0.0)
         acc += dot * w_h[:, None]
 
-    scores = acc * ks[None, :]
+    scores = tl.minimum(acc * ks[None, :], 65504.0)
     causal = offs_n[None, :] > q_pos[:, None]
     scores = tl.where(causal, float("-inf"), scores)
     tl.store(out_ptr + offs_m[:, None] * so_t + offs_n[None, :], scores, mask=mask_m[:, None] & mask_n[None, :])
@@ -217,7 +217,7 @@ class NemochonkIndexer:
             ks_f = cache_s.index_select(0, seq_pages).contiguous()
             pos_i32 = positions.to(torch.int32).contiguous()
             sub_chunk = 512
-            sc_buf = torch.empty((min(sub_chunk, t), k_len), dtype=torch.float32, device=x.device)
+            sc_buf = torch.empty((min(sub_chunk, t), k_len), dtype=torch.float16, device=x.device)
             for a in range(0, t, sub_chunk):
                 b = min(a + sub_chunk, t)
                 rows = b - a

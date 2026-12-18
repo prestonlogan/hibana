@@ -244,7 +244,7 @@ class Nemochonk:
             _iq8 = torch.zeros((_t, 4, 128), dtype=torch.float8_e4m3fn, device=self.device)
             _iwo = torch.zeros((_t, 4), dtype=torch.float32, device=self.device)
             _quant_q_scale_w_kernel[(_t, 4)](_iq, _iwt, _iq8, _iwo, _iq.stride(0), _iq.stride(1), _iwt.stride(0), 0.044, _AMAX_FLOOR, N_HEADS=4, HEAD_DIM=128, num_warps=1)
-            _ds_sc = torch.empty((64, 128), dtype=torch.float32, device=self.device)
+            _ds_sc = torch.empty((64, 128), dtype=torch.float16, device=self.device)
             _dsa_score_prefill_fused_kernel[(1, 1)](_iq8, _iwo, _ick, _ics, _pg, _ds_sc, _iq8.stride(0), _iq8.stride(1), _iwo.stride(0), _ick.stride(0), _ds_sc.stride(0), 64, 64, BM=64, BN=128, D=128, num_warps=4, num_stages=2)
             del _ds_sc, _q, _kv, _ck, _sc, _pg, _bs, _sel, _out, _ik, _iw, _ick, _ics, _iq, _iwt, _iq8, _iwo
             torch.cuda.synchronize()
