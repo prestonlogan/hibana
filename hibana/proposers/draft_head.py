@@ -62,6 +62,8 @@ class TargetHead:
 def _weight_scale(lin) -> torch.Tensor | None:
     """An FP8 head's one weight scale: a `TrunkLinear`'s `scale` (Flash-Next; None when it is BF16) or an
     `Fp8Linear`'s `weight_scale` (Nemotron's checkpoint head, which also carries a static input scale)."""
+    if hasattr(lin, "dequantize_rows"):
+        return None
     return lin.scale if hasattr(lin, "scale") else lin.weight_scale
 
 
@@ -76,20 +78,30 @@ class ShortlistHead:
         from hibana.model.flashnext.linear import TrunkLinear
         if fmt not in FORMATS:
             raise ValueError(f"draft head format must be fp8, w3 or w2, not {fmt!r}")
-        if not hasattr(lm_head, "weight") or lm_head.weight.dim() != 2 or lm_head.weight.dtype == torch.uint8:
+        is_mxfp8 = hasattr(lm_head, "dequantize_rows") and hasattr(lm_head, "gather_fp32_rows")
+        if not is_mxfp8 and (not hasattr(lm_head, "weight") or lm_head.weight.dim() != 2 or lm_head.weight.dtype == torch.uint8):
             raise ValueError("a shortlist draft head reads rows of an FP8 lm_head (Flash-Next, Nemotron); the 27B's NVFP4 head is not supported yet")
         self.fmt = fmt
-        self.ids = None if ids is None else ids.to(lm_head.weight.device, torch.int64).unique(sorted=True)
+        dev = lm_head.qweight.device if is_mxfp8 else lm_head.weight.device
+        self.ids = None if ids is None else ids.to(dev, torch.int64).unique(sorted=True)
         self.real_rows = None if self.ids is None else self.ids.numel()  # rows past it repeat the last id (_pad_rows)
         if fmt != "fp8" and self.ids is not None:
             self.ids = _pad_rows(self.ids, 128)
-        if self.ids is None:
-            rows = lm_head
-        elif isinstance(lm_head, TrunkLinear):
-            rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), lm_head.scale)
+        if is_mxfp8:
+            if fmt == "fp8":
+                raise ValueError("ShortlistHead on MxFp8Linear requires fmt w2 or w3")
+            if self.ids is None:
+                self.head, self.w3 = None, pack_rows(lm_head.dequantize_rows, lm_head.out_features, lm_head.in_features, fmt)
+            else:
+                self.head, self.w3 = None, pack_rows(lambda r0, r1: lm_head.gather_fp32_rows(self.ids[r0:r1]), self.ids.numel(), lm_head.in_features, fmt)
         else:
-            rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), _weight_scale(lm_head))
-        self.head, self.w3 = (None, pack_head(rows, fmt)) if fmt != "fp8" else (rows, None)
+            if self.ids is None:
+                rows = lm_head
+            elif isinstance(lm_head, TrunkLinear):
+                rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), lm_head.scale)
+            else:
+                rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), _weight_scale(lm_head))
+            self.head, self.w3 = (None, pack_head(rows, fmt)) if fmt != "fp8" else (rows, None)
         # Shortlist: the low-bit logits pick `rescore` candidates and the target head's own FP8 rows
         # (already resident) choose among them, so the pick is the full head's whenever its
         # argmax is on the shortlist.
@@ -165,7 +177,7 @@ class ShortlistHead:
         """The shortlist's global ids [M, r] and their logits by the target head's FP8 rows, without the
         common weight scale [M, r]."""
         cand = self._global(logits.topk(r, dim=-1).indices)
-        rows = self.source.weight[cand].float()  # [M, r, K] of the target's head
+        rows = self.source.gather_fp32_rows(cand) if hasattr(self.source, "gather_fp32_rows") else self.source.weight[cand].float()
         return cand, torch.bmm(rows, x.float().unsqueeze(-1)).squeeze(-1)
 
 

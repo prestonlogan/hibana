@@ -21,7 +21,7 @@ from hibana.model.nemochonk.attention import NemochonkAttention
 from hibana.model.nemochonk.config import BlockSpec, check_config, parse_block_specs
 from hibana.model.nemochonk.extras import NemochonkExtras
 from hibana.model.nemochonk.gdp import NemochonkGDP
-from hibana.model.nemochonk.linear import Bf16Linear
+from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear
 from hibana.model.nemochonk.moe import ClampedReLU2MLP, NemochonkMoe
 from hibana.model.nemochonk.vision import VISION_BYTES, NemochonkVision
 from hibana.model.nemochonk.wide_residual import WideResidualConnection, WideResidualReadout
@@ -148,7 +148,11 @@ class Nemochonk:
         started = time.perf_counter()
         w = SnapshotWeights(snap)
         self.embed = w.get("tok_embeddings.weight").to(self.device).contiguous()
-        self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=use_nf12)
+        lmhead_mxfp8 = os.environ.get("HIBANA_NEMOCHONK_LMHEAD_MXFP8", "0") == "1"
+        if lmhead_mxfp8:
+            self.lm_head = MxFp8Linear.from_bf16(w.get("output.weight").to(self.device))
+        else:
+            self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=use_nf12)
         self.final_readout = WideResidualReadout(w.get("wide_residual_readout.read_logit").to(self.device))
         self.final_norm_w = w.get("norm.weight").to(self.device).contiguous()
 
@@ -191,6 +195,31 @@ class Nemochonk:
             _ = chunk_gated_delta_rule(q=_eq, k=_eq, v=_ev, g=_eg, beta=_eg, initial_state=_st, initial_state_indices=_si,
                                        cu_seqlens=_cu, chunk_indices=_ci, chunk_offsets=_co, use_qk_l2norm_in_kernel=True)
             del _eq, _ev, _eg, _st, _cu, _ci, _co, _si
+            from hibana.model.nemochonk.attention import _mqa_fp8_attn_kernel, _write_fp8_kv_kernel, _HEAD_DIM, _GROUP
+            from hibana.model.nemochonk.indexer import _quant_write_k_kernel, _quant_q_scale_w_kernel, _AMAX_FLOOR
+            _t = 64
+            _q = torch.zeros((_t, 16, _HEAD_DIM), dtype=torch.bfloat16, device=self.device)
+            _kv = torch.zeros((_t, _HEAD_DIM), dtype=torch.bfloat16, device=self.device)
+            _ck = torch.zeros((_t, _HEAD_DIM), dtype=torch.float8_e4m3fn, device=self.device)
+            _sc = torch.ones((_t, 4), dtype=torch.float32, device=self.device)
+            _pg = torch.arange(_t, dtype=torch.int32, device=self.device)
+            _bs = torch.zeros((_t,), dtype=torch.int32, device=self.device)
+            _sel = _pg.unsqueeze(0).expand(_t, _t).contiguous()
+            _out = torch.empty_like(_q)
+            _write_fp8_kv_kernel[(_t,)](_kv, _kv, _pg, _ck, _ck, _sc, _kv.stride(0), _kv.stride(0), _ck.stride(0), _sc.stride(0), HEAD_DIM=_HEAD_DIM, GROUP=_GROUP, num_warps=2)
+            _mqa_fp8_attn_kernel[(_t,)](_q, _ck, _ck, _sc, _pg, _pg, _bs, _pg, _out, _q.stride(0), _q.stride(1), _ck.stride(0), _sc.stride(0), 0, _out.stride(0), _out.stride(1), 0.09, 0, N_HEADS=16, GROUP=_GROUP, BLOCK_N=64, SPARSE=False, num_warps=4)
+            _mqa_fp8_attn_kernel[(_t,)](_q, _ck, _ck, _sc, _sel, _sel, _pg, _pg, _out, _q.stride(0), _q.stride(1), _ck.stride(0), _sc.stride(0), _sel.stride(0), _out.stride(0), _out.stride(1), 0.09, _t, N_HEADS=16, GROUP=_GROUP, BLOCK_N=64, SPARSE=True, num_warps=4)
+            _ik = torch.zeros((_t, 128), dtype=torch.bfloat16, device=self.device)
+            _iw = torch.ones((128,), dtype=torch.bfloat16, device=self.device)
+            _ick = torch.zeros((_t, 128), dtype=torch.float8_e4m3fn, device=self.device)
+            _ics = torch.ones((_t,), dtype=torch.float32, device=self.device)
+            _quant_write_k_kernel[(_t,)](_ik, _iw, _iw, _pg, _ick, _ics, _ik.stride(0), _ick.stride(0), 1e-6, _AMAX_FLOOR, HEAD_DIM=128, num_warps=1)
+            _iq = torch.zeros((_t, 4, 128), dtype=torch.bfloat16, device=self.device)
+            _iwt = torch.ones((_t, 4), dtype=torch.bfloat16, device=self.device)
+            _iq8 = torch.zeros((_t, 4, 128), dtype=torch.float8_e4m3fn, device=self.device)
+            _iwo = torch.zeros((_t, 4), dtype=torch.float32, device=self.device)
+            _quant_q_scale_w_kernel[(_t, 4)](_iq, _iwt, _iq8, _iwo, _iq.stride(0), _iq.stride(1), _iwt.stride(0), 0.044, _AMAX_FLOOR, N_HEADS=4, HEAD_DIM=128, num_warps=1)
+            del _q, _kv, _ck, _sc, _pg, _bs, _sel, _out, _ik, _iw, _ick, _ics, _iq, _iwt, _iq8, _iwo
             torch.cuda.synchronize()
         if log:
             log(f"NemoChonk-Nano loaded in {time.perf_counter() - started:.1f}s ({self.bytes / 2**30:.2f} GiB weights)")

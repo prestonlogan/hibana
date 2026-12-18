@@ -50,6 +50,7 @@ _TUNED_MXFP8: dict[tuple[int, int], tuple[str, int, int, int]] = {
     (3072, 6144): ("a16", 64, 128, 1),    # mtp_linear
     (19968, 3072): ("a16", 64, 128, 1),   # gdp_wqkv_gate (222 GB/s)
     (3072, 1536): ("a16", 64, 128, 1),    # gdp_wo
+    (262144, 3072): ("a16", 128, 128, 1), # lm_head (227 GB/s at M=4)
 }
 
 
@@ -141,6 +142,16 @@ class MxFp8Linear:
     @property
     def bytes(self) -> int:
         return self.qweight.numel() + self.scale.numel()
+
+    def dequantize_rows(self, r0: int, r1: int) -> torch.Tensor:
+        s = (self.scale[r0:r1].to(torch.int32) << 23).view(torch.float32)
+        return (self.qweight[r0:r1].float().view(r1 - r0, self.scale.shape[1], -1) * s.unsqueeze(-1)).reshape(r1 - r0, self.in_features)
+
+    def gather_fp32_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        flat = indices.reshape(-1)
+        s = (self.scale.index_select(0, flat).to(torch.int32) << 23).view(torch.float32)
+        qw = self.qweight.index_select(0, flat).float().view(flat.numel(), self.scale.shape[1], -1)
+        return (qw * s.unsqueeze(-1)).reshape(*indices.shape, self.in_features)
 
     def dequantize(self) -> torch.Tensor:
         s = (self.scale.to(torch.int32) << 23).view(torch.float32)
