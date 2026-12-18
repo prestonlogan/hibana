@@ -39,7 +39,7 @@ prompt's first prefill chunk starts reading the rows of the rest of the prompt i
 | `config.py` | pinned revision and geometry; `hibana/target.py` builds `FLASHNEXT` from it |
 | `reference.py` | plain-torch Gemma norm, NeoX RoPE and QSA token mask (the indexer and the QSA tests) |
 | `hyper.py` | hyper-connection mix/combine and the grouped Gemma norm |
-| `linear.py` | `TrunkLinear`: FP8 at load (`HIBANA_FLASHNEXT_TRUNK=bf16` for parity) with its 3-bit copy |
+| `linear.py` | `TrunkLinear`: FP8 at load (`HIBANA_FLASHNEXT_TRUNK=bf16` for parity, `nvfp4` to keep its large matrices in NVFP4) with its 3-bit copy |
 | `gdn.py`, `attention.py` | the 27B modules with these projections and the sigmoid gate; attention runs the indexer |
 | `indexer.py` | sparse-attention indexer: index keys in page aux rows, group compression, top-512 selection |
 | `moe.py` | routed experts: the 3-bit experts through `kernels/w3_moe.py`, or `cutlass_fused_moe` on the checkpoint's NVFP4 packing (fc1 rows are `[up; gate]`); never both resident. NVFP4 decode and verify calls up to a shape's row limit (`nvfp4_moe.SHAPES`) use `kernels/nvfp4_moe.py` |

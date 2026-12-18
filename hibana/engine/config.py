@@ -133,7 +133,7 @@ class EngineConfig:
     ssm_state: str = "fp32"                   # HIBANA_SSM_STATE: fp32 | int8, int4 (per-window, lossy) | fp16_sr (Mamba-2); cache/ssm_format.py
     ssm_window: int = 16                      # HIBANA_SSM_WINDOW: committed tokens per requantization (8, 16, 32)
     ssm_compensators: int | None = None       # HIBANA_SSM_COMPENSATORS: FP16 rank-one outlier terms kept beside the quantized state (0-16; unset: 4, or 8 for int4)
-    flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8
+    flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8 | nvfp4 (its large matrices and the head; the rest fp8)
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
@@ -199,6 +199,11 @@ class EngineConfig:
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
+        if self.flashnext_trunk not in ("bf16", "fp8", "nvfp4"):
+            raise ValueError(f"HIBANA_FLASHNEXT_TRUNK must be bf16, fp8 or nvfp4; got {self.flashnext_trunk!r}")
+        if self.flashnext_trunk == "nvfp4" and self.stable_numerics:
+            raise ValueError("HIBANA_STABLE_NUMERICS=1 needs HIBANA_FLASHNEXT_TRUNK=fp8 or bf16: the NVFP4 trunk's arithmetic "
+                             "depends on the row count")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):

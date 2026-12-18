@@ -81,6 +81,8 @@ def test_flashnext_builds_by_trunk_and_spark_count():
     gemv = {"hibana.kernels.inkling._module", "hibana.kernels.fp8_gemv_cuda._module"}
     assert gemv | {"hibana.model.flashnext.ple._native"} <= names()
     assert not gemv & names(HIBANA_FLASHNEXT_TRUNK="bf16")  # TrunkLinear in BF16
+    nvfp4 = "hibana.kernels.nvfp4_tc._module"
+    assert {nvfp4} | gemv <= names(HIBANA_FLASHNEXT_TRUNK="nvfp4") and nvfp4 not in names()  # the small matrices stay FP8
     assert "hibana.model.flashnext.ple._native" not in names(tp=2)  # two Sparks keep the PLE table on the device
     assert "hibana.model.flashnext.ple._native" in names(tp=2, HIBANA_PLE_RESIDENT=0)
 

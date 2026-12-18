@@ -109,7 +109,9 @@ class FlashNext:
         # MTP draft head is replicated and builds from the whole geometry.
         self.full_target = target
         self._extras = None
-        self.precision = precision or current().flashnext_trunk  # bf16 | fp8
+        self.precision = precision or current().flashnext_trunk  # bf16 | fp8 | nvfp4
+        # prefixes computed on the NVFP4 trunk are not the other trunks' (the SSD store keys on it)
+        self.arithmetic_identity = {"flashnext_trunk": "nvfp4"} if self.precision == "nvfp4" else None
         # The calibrated 3-bit copies (HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT). When the checkpoint carries the
         # routed experts and HIBANA_FLASHNEXT_EXPERTS is not nvfp4, those are the only expert copy: the NVFP4
         # experts are never read. Under tensor parallelism each rank holds half of them, whole (expert parallel).
@@ -168,10 +170,11 @@ class FlashNext:
                                           combine=False)
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
-                                        ColumnParallel((div_even(target.vocab_size, tp.size),)))
+                                        ColumnParallel((div_even(target.vocab_size, tp.size),)),
+                                        keep_fp8=True)  # an NVFP4 head keeps the FP8 copy its wide calls and the shortlist head read
         stable = current().stable_numerics  # shape-stable numerics keep every call on the FP8-activation path
-        for _, lin in self.linears():  # decode and verify rows read the FP8 trunk with BF16 activations
-            lin.w8a16 = lin.scale is not None and not stable
+        for _, lin in self.linears():  # decode and verify rows read the FP8 (or NVFP4) trunk with BF16 activations
+            lin.w8a16 = (lin.scale is not None or lin.nvfp4 is not None) and not stable
         self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()

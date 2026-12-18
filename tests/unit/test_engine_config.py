@@ -56,6 +56,14 @@ def test_gdn_backend_configuration():
     assert EngineConfig.from_env({"HIBANA_GDN_PREFILL": "triton"}).gdn_prefill == "triton"
 
 
+def test_the_nvfp4_trunk_is_opt_in_and_not_shape_stable():
+    assert EngineConfig.from_env({"HIBANA_FLASHNEXT_TRUNK": "nvfp4"}).flashnext_trunk == "nvfp4"
+    with pytest.raises(ValueError, match="HIBANA_FLASHNEXT_TRUNK must be"):
+        EngineConfig.from_env({"HIBANA_FLASHNEXT_TRUNK": "int4"})
+    with pytest.raises(ValueError, match="HIBANA_STABLE_NUMERICS"):
+        EngineConfig.from_env({"HIBANA_FLASHNEXT_TRUNK": "nvfp4", "HIBANA_STABLE_NUMERICS": "1"})
+
+
 def test_qsa_prefill_is_opt_in():
     assert EngineConfig.from_env({}).qsa_prefill_backend == "original"
 
