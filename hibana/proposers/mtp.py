@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import math
+
 import torch
 from hibana.target import DEFAULT_TARGET
 
@@ -50,7 +52,16 @@ def draft_laws(ids, logits, requests, rows=None, j: int = 0):
     if ids.is_cuda:
         from hibana.kernels.draft_selection import sampled_lattice
         params, rng = rows
-        tokens, laws = sampled_lattice(ids.view(b, 1, r), logits.float().contiguous().view(b, 1, 1, r).expand(b, 1, r, r), params, rng[j])
+        row_logits = logits.float().contiguous()
+        if any((not q.params.greedy) and q.params.min_p > 0.0 for q in requests):
+            # Align draft proposal law q with target's min_p support (exact rejection sampling preserves exact target law p)
+            mp_offs = torch.tensor(
+                [q.params.temperature * math.log(q.params.min_p) if ((not q.params.greedy) and q.params.min_p > 0.0) else -1e9
+                 for q in requests], dtype=torch.float32, device=ids.device,
+            ).unsqueeze(-1)
+            thr = row_logits.amax(dim=-1, keepdim=True) + mp_offs
+            row_logits = row_logits.masked_fill(row_logits < thr, float("-inf"))
+        tokens, laws = sampled_lattice(ids.view(b, 1, r), row_logits.view(b, 1, 1, r).expand(b, 1, r, r), params, rng[j])
         return tokens[:, 0], laws[:, 0]
     from hibana.engine.rejection import small_laws
     laws = small_laws(logits.float(), [q.params for q in requests])

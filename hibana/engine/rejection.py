@@ -6,6 +6,8 @@ None denotes deterministic proposals (point masses at the proposed tokens).
 """
 from dataclasses import dataclass
 
+import math
+
 import torch
 
 from hibana.engine.sampler import SamplingParams
@@ -213,30 +215,40 @@ def candidate_laws(logits, params):
     dev = logits.device
     top_k = [p.top_k if 0 < p.top_k < v else 0 for p in params]
     sampled = [not p.greedy for p in params]
-    if any(s and (p.min_p > 0.0 or (not tk and p.top_p >= 1)) for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
-        return None  # an untruncated or min_p law falls back to exact full distribution
+    if any(s and p.min_p <= 0.0 and not tk and p.top_p >= 1 for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
+        return None  # a completely untruncated law falls back to exact full distribution
     c = min(v, max(tk + 64 if tk else NUCLEUS_CANDIDATES for tk in top_k))
     values, index = logits.topk(c, dim=-1)  # descending
-    # one upload: temperature, top_k - 1, top_p and whether the row's law must fit its candidates
-    rows = _rows("laws", [[max(p.temperature, 1e-6), max(tk - 1, 0), p.top_p, float(s)] for p, tk, s in zip(params, top_k, sampled)],
-                 dev).view(b, 1, 4)
-    temp, top_p, checked = rows[..., 0:1], rows[..., 2:3], rows[..., 3:4] > 0
+    # one upload: temperature, top_k - 1, top_p, checked, min_p_log (-inf when min_p == 0)
+    rows = _rows("laws_mp", [[max(p.temperature, 1e-6), max(tk - 1, 0), p.top_p, float(s),
+                              math.log(p.min_p) if (s and p.min_p > 0.0) else -1e9]
+                             for p, tk, s in zip(params, top_k, sampled)], dev).view(b, 1, 5)
+    temp, top_p, checked, log_mp = rows[..., 0:1], rows[..., 2:3], rows[..., 3:4] > 0, rows[..., 4:5]
+    has_mp = log_mp > -1e8
     cand = values.float() / temp  # the tempered logits `distribution` computes, at the candidates
-    every_k = all(tk for tk in top_k)
-    if every_k:  # the usual case: every row truncates to its top_k (ties included, as distribution's mask)
+    mp_thr = cand[..., :1] + log_mp
+    mp_keep = ~has_mp | (cand >= mp_thr)
+    every_trunc = all(tk > 0 or p.min_p > 0.0 for tk, p in zip(top_k, params))
+    if every_trunc:
+        has_k = _rows("has_k", [[float(tk > 0)] for tk in top_k], dev).view(b, 1, 1) > 0
         kth = cand.gather(-1, rows[..., 1:2].long().expand(b, t, 1))
-        keep = cand >= kth
+        k_keep = ~has_k | (cand >= kth)
+        keep = mp_keep & k_keep
         probs = cand.masked_fill(~keep, float('-inf')).softmax(-1)
         nucleus = probs.cumsum(-1) - probs < top_p
-        bad = (cand[..., -1:] >= kth) & checked if c < v else None  # a tie of the k-th value past the candidates
+        # Exactness guarantee: if any token outside top-c could pass both min_p and top_k, return None for full fallback
+        tail_ok = (~has_mp | (cand[..., -1:] >= mp_thr)) & (~has_k | (cand[..., -1:] >= kth))
+        bad = tail_ok & checked if c < v else None
     else:
         has_k = _rows("has_k", [[float(tk > 0)] for tk in top_k], dev).view(b, 1, 1) > 0
         kth = cand.gather(-1, rows[..., 1:2].long().expand(b, t, 1))
-        keep = ~has_k | (cand >= kth)
-        full = torch.logsumexp(logits.float() / temp, dim=-1, keepdim=True)  # no top_k: normalize over the vocabulary
-        probs = torch.where(has_k, cand.masked_fill(~keep, float('-inf')).softmax(-1), (cand - full).exp())
+        keep = mp_keep & (~has_k | (cand >= kth))
+        trunc = has_k | has_mp
+        full = torch.logsumexp(logits.float() / temp, dim=-1, keepdim=True)
+        probs = torch.where(trunc, cand.masked_fill(~keep, float('-inf')).softmax(-1), (cand - full).exp())
         nucleus = probs.cumsum(-1) - probs < top_p
-        bad = ((has_k & (cand[..., -1:] >= kth)) | (~has_k & nucleus[..., -1:])) & checked if c < v else None
+        tail_trunc = trunc & (~has_mp | (cand[..., -1:] >= mp_thr)) & (~has_k | (cand[..., -1:] >= kth))
+        bad = ((tail_trunc) | (~trunc & nucleus[..., -1:])) & checked if c < v else None
     nucleus |= top_p >= 1
     if bad is not None and bool(bad.any()):
         return None

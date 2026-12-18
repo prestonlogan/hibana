@@ -27,3 +27,7 @@ def run_small(x, topk_ids, topk_weights, w1, s1, w2, s2, clamp_scale: float = 16
         x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(),
         w1, s1, w2, s2, float(clamp_scale),
     )
+
+
+def route_512(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, topk: int, scale: float):
+    return module().router_topk512(x.contiguous(), w.contiguous(), bias.contiguous(), int(topk), float(scale))

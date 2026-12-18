@@ -436,8 +436,163 @@ torch::Tensor mxfp4_moe_small(
   return out;
 }
 
+
+// Fused 512-expert BF16->FP32 router + sigmoid + bias + top-K + scale normalization.
+// Stage 1: grid=(M, 16), blockDim=256 (8 warps, 4 experts/warp = 32 experts/block, x staged once in smem).
+// Stage 2: grid=(M,), blockDim=256 selects exact global top-K from 512 biased scores & normalizes.
+__global__ __launch_bounds__(256) void router_logits512_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, 3072]
+    const __nv_bfloat16* __restrict__ w,      // [512, 3072]
+    const float* __restrict__ bias,           // [512]
+    float* __restrict__ biased_out,           // [M, 512]
+    float* __restrict__ raw_sig_out,          // [M, 512]
+    int K) {
+  extern __shared__ float smem_x[];  // 3072 floats = 12 KB
+  const int m = blockIdx.x;
+  const int e_base = blockIdx.y * 32;
+  const int tid = threadIdx.x;
+  const __nv_bfloat16* xm = x + (int64_t)m * K;
+  for (int i = tid; i < K; i += blockDim.x) {
+    smem_x[i] = __bfloat162float(xm[i]);
+  }
+  __syncthreads();
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  // 8 warps handle 32 experts -> 4 experts per warp
+  for (int j = 0; j < 4; ++j) {
+    const int e = e_base + warp * 4 + j;
+    const uint4* we = reinterpret_cast<const uint4*>(w + (int64_t)e * K);
+    const int n_vec = K >> 3;  // 3072 / 8 = 384 uint4s -> 12 per lane
+    float acc = 0.f;
+    for (int v = lane; v < n_vec; v += 32) {
+      const uint4 wv = __ldcs(we + v);
+      const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+      const float* xs = smem_x + (v << 3);
+      const float2 f0 = __bfloat1622float2(w2[0]);
+      const float2 f1 = __bfloat1622float2(w2[1]);
+      const float2 f2 = __bfloat1622float2(w2[2]);
+      const float2 f3 = __bfloat1622float2(w2[3]);
+      acc = fmaf(f0.x, xs[0], fmaf(f0.y, xs[1], acc));
+      acc = fmaf(f1.x, xs[2], fmaf(f1.y, xs[3], acc));
+      acc = fmaf(f2.x, xs[4], fmaf(f2.y, xs[5], acc));
+      acc = fmaf(f3.x, xs[6], fmaf(f3.y, xs[7], acc));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) {
+      const float sig = 1.0f / (1.0f + expf(-acc));
+      raw_sig_out[(int64_t)m * 512 + e] = sig;
+      biased_out[(int64_t)m * 512 + e] = sig + bias[e];
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void router_topk512_kernel(
+    const float* __restrict__ biased,   // [M, 512]
+    const float* __restrict__ raw_sig,  // [M, 512]
+    int32_t* __restrict__ out_ids,      // [M, topk]
+    float* __restrict__ out_weights,    // [M, topk]
+    int topk, float scale) {
+  __shared__ float s_val[512];
+  __shared__ float s_sig[512];
+  __shared__ float w_val[8];
+  __shared__ int32_t w_idx[8];
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* bm = biased + (int64_t)m * 512;
+  const float* sm = raw_sig + (int64_t)m * 512;
+  s_val[tid] = bm[tid];
+  s_val[tid + 256] = bm[tid + 256];
+  s_sig[tid] = sm[tid];
+  s_sig[tid + 256] = sm[tid + 256];
+  __syncthreads();
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  float picked_sig[16];
+  int32_t picked_id[16];
+  float sum_sig = 0.f;
+
+  for (int k = 0; k < topk; ++k) {
+    float v0 = s_val[tid], v1 = s_val[tid + 256];
+    float best_v = v0 >= v1 ? v0 : v1;
+    int32_t best_i = v0 >= v1 ? tid : (tid + 256);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      float ov = __shfl_down_sync(0xffffffffu, best_v, o);
+      int32_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
+      if (ov > best_v || (ov == best_v && oi < best_i)) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+    if (lane == 0) {
+      w_val[warp] = best_v;
+      w_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float bv = w_val[0];
+      int32_t bi = w_idx[0];
+      for (int w = 1; w < 8; ++w) {
+        if (w_val[w] > bv || (w_val[w] == bv && w_idx[w] < bi)) {
+          bv = w_val[w];
+          bi = w_idx[w];
+        }
+      }
+      picked_id[k] = bi;
+      float sg = s_sig[bi];
+      picked_sig[k] = sg;
+      sum_sig += sg;
+      s_val[bi] = -1e30f;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const float inv = scale / fmaxf(sum_sig, 1e-20f);
+    for (int k = 0; k < topk; ++k) {
+      out_ids[(int64_t)m * topk + k] = picked_id[k];
+      out_weights[(int64_t)m * topk + k] = picked_sig[k] * inv;
+    }
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor> router_topk512(
+    torch::Tensor x,       // [M, 3072] bf16
+    torch::Tensor w,       // [512, 3072] bf16
+    torch::Tensor bias,    // [512] fp32
+    int64_t topk,
+    double scale) {
+  const int M = x.size(0);
+  const int K = x.size(1);
+  auto ids = torch::empty({M, topk}, x.options().dtype(torch::kInt32));
+  auto wts = torch::empty({M, topk}, x.options().dtype(torch::kFloat32));
+  if (M == 0) return {wts, ids};
+  auto biased = torch::empty({M, 512}, x.options().dtype(torch::kFloat32));
+  auto raw_sig = torch::empty({M, 512}, x.options().dtype(torch::kFloat32));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  router_logits512_kernel<<<dim3(M, 16), 256, K * sizeof(float), stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(w.data_ptr<at::BFloat16>()),
+      bias.data_ptr<float>(),
+      biased.data_ptr<float>(),
+      raw_sig.data_ptr<float>(),
+      K);
+  router_topk512_kernel<<<M, 256, 0, stream>>>(
+      biased.data_ptr<float>(),
+      raw_sig.data_ptr<float>(),
+      ids.data_ptr<int32_t>(),
+      wts.data_ptr<float>(),
+      static_cast<int>(topk),
+      static_cast<float>(scale));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {wts, ids};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp4_moe_small", &mxfp4_moe_small, "Native SM121 MXFP4 distinct-expert MoE for small M <= 32");
+  m.def("router_topk512", &router_topk512, "Fused 512-expert BF16->FP32 sigmoid+bias+topk+scale router");
 }

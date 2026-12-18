@@ -523,17 +523,15 @@ class NemochonkMoe:
     def forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (routed_out, shared_out), both BF16 [T, H]."""
         shared_out = self.shared(ffn_in)
-        if shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16 and 0 < shortcut_in.shape[0] <= 32:
-            sc = shortcut_in.contiguous()
-            n_exp, k_dim = self.gate_weight.shape
-            router_logits = torch.empty((sc.shape[0], n_exp), dtype=torch.float32, device=shortcut_in.device)
-            _bf16_router_fp32_kernel[(sc.shape[0], triton.cdiv(n_exp, 32))](
-                sc, self.gate_weight, router_logits, sc.stride(0), self.gate_weight.stride(0), router_logits.stride(0),
-                N=n_exp, K=k_dim, BLOCK_N=32, BLOCK_K=256, num_warps=4,
+        if (shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
+                and 0 < shortcut_in.shape[0] <= 32 and self.num_experts == 512 and self.topk <= 16):
+            from hibana.kernels import mxfp4_moe
+            topk_weights, topk_ids = mxfp4_moe.route_512(
+                shortcut_in, self.gate_weight, self.router_biases, self.topk, self.routed_scale,
             )
         else:
             router_logits = F.linear(shortcut_in.float(), self.gate_weight.float())
-        topk_weights, topk_ids = sigmoid_bias_topk(router_logits, self.router_biases, self.topk, self.routed_scale)
+            topk_weights, topk_ids = sigmoid_bias_topk(router_logits, self.router_biases, self.topk, self.routed_scale)
         latent = self.down_proj(shortcut_in)
         routed_latent = self.experts(latent, topk_ids, topk_weights)
         routed_out = self.up_proj(self.routed_norm(routed_latent))
