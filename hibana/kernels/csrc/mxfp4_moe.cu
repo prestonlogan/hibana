@@ -190,7 +190,7 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const uint8_t* __restrict__ s1,               // [E, N, 24]
     __nv_bfloat16* __restrict__ inter,            // [pairs, N]
     int N, int topk, float clamp_scale, float inv_clamp) {
-  const int u = blockIdx.x;
+  const int u = blockIdx.y;
   const int e = uniq_experts[u];
   if (e < 0) return;
   const int cnt = uniq_counts[u];
@@ -199,7 +199,7 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
   const int tid = threadIdx.x;
   const int sub_row = tid >> 3;
   const int sub_lane = tid & 7;
-  const int row = blockIdx.y * 32 + sub_row;
+  const int row = blockIdx.x * 32 + sub_row;
   if (row >= N) return;
 
   const uint4* w_row = reinterpret_cast<const uint4*>(w1 + ((int64_t)e * N + row) * 384);
@@ -346,7 +346,7 @@ __global__ __launch_bounds__(256) void mxfp4_down_kernel(
     const uint8_t* __restrict__ s2,               // [E, N, 128]
     float* __restrict__ pair_out,                 // [pairs, N]
     int N) {
-  const int u = blockIdx.x;
+  const int u = blockIdx.y;
   const int e = uniq_experts[u];
   if (e < 0) return;
   const int cnt = uniq_counts[u];
@@ -355,7 +355,7 @@ __global__ __launch_bounds__(256) void mxfp4_down_kernel(
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int row = blockIdx.y * 8 + warp;
+  const int row = blockIdx.x * 8 + warp;
   if (row >= N) return;
 
   const uint4* w_row = reinterpret_cast<const uint4*>(w2 + ((int64_t)e * N + row) * 2048);
@@ -545,7 +545,7 @@ torch::Tensor mxfp4_moe_small(
       uniq_pairs.data_ptr<int32_t>(),
       pairs);
 
-  dim3 grid1(pairs, (I + 31) / 32);
+  dim3 grid1((I + 31) / 32, pairs);
   mxfp4_up_kernel<<<grid1, 256, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
       uniq_experts.data_ptr<int32_t>(),
@@ -556,7 +556,7 @@ torch::Tensor mxfp4_moe_small(
       reinterpret_cast<__nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       I, K, static_cast<float>(clamp_scale), static_cast<float>(1.0 / clamp_scale));
 
-  dim3 grid2(pairs, (L + 7) / 8);
+  dim3 grid2((L + 7) / 8, pairs);
   mxfp4_down_kernel<<<grid2, 256, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       topk_weights.data_ptr<float>(),
