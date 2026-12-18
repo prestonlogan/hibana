@@ -181,6 +181,28 @@ __device__ __forceinline__ __nv_bfloat16 apply_clamped_relu2(float v, float clam
 
 // Up projection: K=768 (24 uint4 blocks/row), N=4096.
 // 8 lanes/row, 32 rows/block (256 threads), ZERO local-memory arrays!
+
+// Branchless dot32 helpers for 100%-dense x in mxfp4_up_kernel (eliminates 12 zero-check branches/block!)
+__device__ __forceinline__ float dot32_dense1(const uint4 w4, float scale, const uint4* __restrict__ xp) {
+  float s = dot8_unpacked(unpack8_e2m1(w4.x), xp[0]);
+  s += dot8_unpacked(unpack8_e2m1(w4.y), xp[1]);
+  s += dot8_unpacked(unpack8_e2m1(w4.z), xp[2]);
+  s += dot8_unpacked(unpack8_e2m1(w4.w), xp[3]);
+  return s * scale;
+}
+
+__device__ __forceinline__ void dot32_dense2(const uint4 w4, float scale, const uint4* xp0, const uint4* xp1, float& a0, float& a1) {
+  float s0 = 0.f, s1 = 0.f;
+  const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const Unpacked8 u = unpack8_e2m1(ws[j]);
+    s0 += dot8_unpacked(u, xp0[j]);
+    s1 += dot8_unpacked(u, xp1[j]);
+  }
+  a0 += s0 * scale; a1 += s1 * scale;
+}
+
 __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const __nv_bfloat16* __restrict__ x,          // [M, 768]
     const int32_t* __restrict__ uniq_experts,     // [pairs]
@@ -206,17 +228,20 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
   const uint8_t* s_row = s1 + ((int64_t)e * N + row) * 24;
   const int32_t* up_base = uniq_pairs + u * MAX_PAIRS_PER_EXPERT;
 
+  // 3x-MLP parallel prefetch of all 3 MXFP4 blocks + scales!
+  const uint4 w0 = __ldcs(w_row + sub_lane);
+  const uint4 w1v = __ldcs(w_row + sub_lane + 8);
+  const uint4 w2v = __ldcs(w_row + sub_lane + 16);
+  const float sc0 = __int_as_float(static_cast<int32_t>(__ldg(s_row + sub_lane)) << 23);
+  const float sc1 = __int_as_float(static_cast<int32_t>(__ldg(s_row + sub_lane + 8)) << 23);
+  const float sc2 = __int_as_float(static_cast<int32_t>(__ldg(s_row + sub_lane + 16)) << 23);
+
   if (cnt == 1) {
     const int p0 = up_base[0];
     const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
-    float acc0 = 0.f;
-#pragma unroll
-    for (int step = 0; step < 3; ++step) {
-      const int blk = sub_lane + step * 8;
-      const uint4 w4 = __ldcs(w_row + blk);
-      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
-      acc0 += dot32_single(w4, scale, x0 + blk * 4);
-    }
+    float acc0 = dot32_dense1(w0, sc0, x0 + sub_lane * 4)
+               + dot32_dense1(w1v, sc1, x0 + (sub_lane + 8) * 4)
+               + dot32_dense1(w2v, sc2, x0 + (sub_lane + 16) * 4);
     acc0 += __shfl_down_sync(0xffffffffu, acc0, 4, 8);
     acc0 += __shfl_down_sync(0xffffffffu, acc0, 2, 8);
     acc0 += __shfl_down_sync(0xffffffffu, acc0, 1, 8);
@@ -231,13 +256,9 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
     const uint4* x1 = reinterpret_cast<const uint4*>(x + (int64_t)(p1 / topk) * 768);
     float acc0 = 0.f, acc1 = 0.f;
-#pragma unroll
-    for (int step = 0; step < 3; ++step) {
-      const int blk = sub_lane + step * 8;
-      const uint4 w4 = __ldcs(w_row + blk);
-      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
-      dot32_multi2(w4, scale, x0 + blk * 4, x1 + blk * 4, acc0, acc1);
-    }
+    dot32_dense2(w0, sc0, x0 + sub_lane * 4, x1 + sub_lane * 4, acc0, acc1);
+    dot32_dense2(w1v, sc1, x0 + (sub_lane + 8) * 4, x1 + (sub_lane + 8) * 4, acc0, acc1);
+    dot32_dense2(w2v, sc2, x0 + (sub_lane + 16) * 4, x1 + (sub_lane + 16) * 4, acc0, acc1);
     acc0 += __shfl_down_sync(0xffffffffu, acc0, 4, 8);
     acc0 += __shfl_down_sync(0xffffffffu, acc0, 2, 8);
     acc0 += __shfl_down_sync(0xffffffffu, acc0, 1, 8);

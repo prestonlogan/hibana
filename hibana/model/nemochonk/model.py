@@ -206,19 +206,22 @@ class Nemochonk:
                     del _cm, _cs, _ci, _cu
                     break
             from hibana.kernels.fla.chunk import chunk_gated_delta_rule
-            _eq = torch.zeros((1, 192, 24, 128), dtype=torch.bfloat16, device=self.device)
-            _ev = torch.zeros((1, 192, 24, 64), dtype=torch.bfloat16, device=self.device)
-            _eg = torch.zeros((1, 192, 24), dtype=torch.float32, device=self.device)
+            from hibana.kernels.fla.index import prepare_chunk_indices, prepare_chunk_offsets
             _st = torch.zeros((1, 24, 64, 128), dtype=torch.float32, device=self.device)
-            _cu = torch.tensor([0, 192], dtype=torch.int32, device=self.device)
-            _ci = torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32, device=self.device)
-            _co = torch.tensor([0, 3], dtype=torch.int64, device=self.device)
             _si = torch.tensor([0], dtype=torch.int32, device=self.device)
-            _ = chunk_gated_delta_rule(q=_eq, k=_eq, v=_ev, g=_eg, beta=_eg, initial_state=_st, initial_state_indices=_si,
-                                       cu_seqlens=_cu, chunk_indices=_ci, chunk_offsets=_co, use_qk_l2norm_in_kernel=True)
-            del _eq, _ev, _eg, _st, _cu, _ci, _co, _si
+            for _tw in (192, 10560):  # 192 (short) + 10560 = 3*3520 (4K/32K NT_BUCKET!)
+                _eq = torch.zeros((1, _tw, 24, 128), dtype=torch.bfloat16, device=self.device)
+                _ev = torch.zeros((1, _tw, 24, 64), dtype=torch.bfloat16, device=self.device)
+                _eg = torch.zeros((1, _tw, 24), dtype=torch.float32, device=self.device)
+                _cu = torch.tensor([0, _tw], dtype=torch.int32, device=self.device)
+                _ci = prepare_chunk_indices(_cu, 64)
+                _co = prepare_chunk_offsets(_cu, 64)
+                _ = chunk_gated_delta_rule(q=_eq, k=_eq, v=_ev, g=_eg, beta=_eg, initial_state=_st, initial_state_indices=_si,
+                                           cu_seqlens=_cu, chunk_indices=_ci, chunk_offsets=_co, use_qk_l2norm_in_kernel=True)
+                del _eq, _ev, _eg, _cu, _ci, _co
+            del _st, _si
             from hibana.model.nemochonk.attention import _mqa_fp8_attn_kernel, _write_fp8_kv_kernel, _HEAD_DIM, _GROUP
-            from hibana.model.nemochonk.indexer import _quant_write_k_kernel, _quant_q_scale_w_kernel, _AMAX_FLOOR
+            from hibana.model.nemochonk.indexer import _quant_write_k_kernel, _quant_q_scale_w_kernel, _dsa_score_prefill_fused_kernel, _AMAX_FLOOR
             _t = 64
             _q = torch.zeros((_t, 16, _HEAD_DIM), dtype=torch.bfloat16, device=self.device)
             _kv = torch.zeros((_t, _HEAD_DIM), dtype=torch.bfloat16, device=self.device)
@@ -241,7 +244,9 @@ class Nemochonk:
             _iq8 = torch.zeros((_t, 4, 128), dtype=torch.float8_e4m3fn, device=self.device)
             _iwo = torch.zeros((_t, 4), dtype=torch.float32, device=self.device)
             _quant_q_scale_w_kernel[(_t, 4)](_iq, _iwt, _iq8, _iwo, _iq.stride(0), _iq.stride(1), _iwt.stride(0), 0.044, _AMAX_FLOOR, N_HEADS=4, HEAD_DIM=128, num_warps=1)
-            del _q, _kv, _ck, _sc, _pg, _bs, _sel, _out, _ik, _iw, _ick, _ics, _iq, _iwt, _iq8, _iwo
+            _ds_sc = torch.empty((64, 128), dtype=torch.float32, device=self.device)
+            _dsa_score_prefill_fused_kernel[(1, 1)](_iq8, _iwo, _ick, _ics, _pg, _ds_sc, _iq8.stride(0), _iq8.stride(1), _iwo.stride(0), _ick.stride(0), _ds_sc.stride(0), 64, 64, BM=64, BN=128, D=128, num_warps=4, num_stages=2)
+            del _ds_sc, _q, _kv, _ck, _sc, _pg, _bs, _sel, _out, _ik, _iw, _ick, _ics, _iq, _iwt, _iq8, _iwo
             torch.cuda.synchronize()
         if log:
             log(f"NemoChonk-Nano loaded in {time.perf_counter() - started:.1f}s ({self.bytes / 2**30:.2f} GiB weights)")

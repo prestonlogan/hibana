@@ -90,6 +90,45 @@ def _dsa_score_kernel(
     tl.store(scores_ptr + row * ss_m + offs_k, score, mask=offs_k < ss_m)
 
 
+
+@triton.jit
+def _dsa_score_prefill_fused_kernel(
+    q_ptr, w_ptr, k_ptr, ks_ptr, pos_ptr, out_ptr,
+    sq_t, sq_h, sw_t, sk_n, so_t,
+    T, K_LEN,
+    BM: tl.constexpr, BN: tl.constexpr, D: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_m = offs_m < T
+    mask_n = offs_n < K_LEN
+
+    q_pos = tl.load(pos_ptr + offs_m, mask=mask_m, other=-1)
+    max_q_pos = tl.max(q_pos, axis=0)
+    if pid_n * BN > max_q_pos:
+        tl.store(out_ptr + offs_m[:, None] * so_t + offs_n[None, :], float("-inf"), mask=mask_m[:, None] & mask_n[None, :])
+        return
+
+    offs_d = tl.arange(0, D)
+    k_tile = tl.load(k_ptr + offs_n[:, None] * sk_n + offs_d[None, :], mask=mask_n[:, None], other=0.0).to(tl.bfloat16)
+    k_t = tl.trans(k_tile)
+    ks = tl.load(ks_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for h in tl.static_range(4):
+        q_h = tl.load(q_ptr + offs_m[:, None] * sq_t + h * sq_h + offs_d[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        w_h = tl.load(w_ptr + offs_m * sw_t + h, mask=mask_m, other=0.0).to(tl.float32)
+        dot = tl.dot(q_h, k_t)
+        dot = tl.maximum(dot, 0.0)
+        acc += dot * w_h[:, None]
+
+    scores = acc * ks[None, :]
+    causal = offs_n[None, :] > q_pos[:, None]
+    scores = tl.where(causal, float("-inf"), scores)
+    tl.store(out_ptr + offs_m[:, None] * so_t + offs_n[None, :], scores, mask=mask_m[:, None] & mask_n[None, :])
+
 class NemochonkIndexer:
     """DSA lightning indexer for one attention layer (or MTP layer)."""
 
@@ -164,24 +203,33 @@ class NemochonkIndexer:
         if use_tc:
             b0 = int(base[0].item())
             k_len = min(cap, table.numel() - b0)
-            seq_pages = table[b0:b0 + k_len].long()
-            k_bf = cache_k.index_select(0, seq_pages).to(torch.bfloat16)  # [k_len, 128]
-            ks_f = cache_s.index_select(0, seq_pages)  # [k_len]
-            q_bf = q_fp8.to(torch.bfloat16)  # [t, H, 128]
-            k_pos = torch.arange(k_len, device=x.device, dtype=positions.dtype)
+            seq_pages_i32 = table[b0:b0 + k_len].to(torch.int32)
+            seq_pages = seq_pages_i32.long()
             k_sel_eff = min(k_sel, k_len)
-            tc_chunk = 256
-            for a in range(0, t, tc_chunk):
-                b = min(t, a + tc_chunk)
-                # [H, rows, 128] @ [1, 128, k_len] -> [H, rows, k_len] on BF16 tensor cores
-                dots = torch.matmul(q_bf[a:b].transpose(0, 1), k_bf.transpose(0, 1)).float()
-                dots = F.relu(dots) * w_scaled[a:b].transpose(0, 1).unsqueeze(-1)
-                scores = dots.sum(dim=0) * ks_f.unsqueeze(0)
-                mask = k_pos.unsqueeze(0) > positions[a:b].unsqueeze(1)
-                scores = scores.masked_fill(mask, float("-inf"))
-                top_vals, top_pos = scores.topk(k_sel_eff, dim=-1)
+            max_pos = int(positions.max().item())
+            if max_pos < self.topk:
+                cols = torch.arange(k_sel_eff, dtype=torch.int32, device=x.device)
+                valid = cols.unsqueeze(0) <= positions.to(torch.int32).unsqueeze(1)
+                pages = seq_pages_i32[:k_sel_eff].unsqueeze(0).expand(t, k_sel_eff)
+                out_pages[:, :k_sel_eff] = torch.where(valid, pages, torch.full_like(pages, -1))
+                return out_pages
+            k_fp8 = cache_k.index_select(0, seq_pages).contiguous()
+            ks_f = cache_s.index_select(0, seq_pages).contiguous()
+            pos_i32 = positions.to(torch.int32).contiguous()
+            sub_chunk = 512
+            sc_buf = torch.empty((min(sub_chunk, t), k_len), dtype=torch.float32, device=x.device)
+            for a in range(0, t, sub_chunk):
+                b = min(a + sub_chunk, t)
+                rows = b - a
+                sc = sc_buf[:rows]
+                _dsa_score_prefill_fused_kernel[(triton.cdiv(rows, 64), triton.cdiv(k_len, 128))](
+                    q_fp8[a:b], w_scaled[a:b], k_fp8, ks_f, pos_i32[a:b], sc,
+                    q_fp8.stride(0), q_fp8.stride(1), w_scaled.stride(0), k_fp8.stride(0), sc.stride(0),
+                    rows, k_len, BM=64, BN=128, D=128, num_warps=4, num_stages=2,
+                )
+                top_vals, top_pos = sc.topk(k_sel_eff, dim=-1, sorted=False)
                 valid = top_vals > float("-inf")
-                pages = seq_pages.index_select(0, top_pos.reshape(-1)).view(b - a, k_sel_eff).to(torch.int32)
+                pages = seq_pages_i32.index_select(0, top_pos.reshape(-1)).view(rows, k_sel_eff)
                 out_pages[a:b, :k_sel_eff] = torch.where(valid, pages, torch.full_like(pages, -1))
             return out_pages
 
