@@ -407,6 +407,125 @@ def _mxfp4_grouped_up_flat_kernel(
 
 
 @triton.jit
+def _mxfp4_grouped_up_mxfp8_kernel(
+    xe_ptr, xo_ptr, src_idx_ptr,
+    tile_expert_ptr, tile_start_ptr, tile_len_ptr,
+    w_ptr, s_ptr, hq_ptr, hs_ptr,
+    sx_m, sw_e, sw_n, ss_e, ss_n, sh_m, shs_m,
+    K_HALF: tl.constexpr, N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_KH: tl.constexpr,
+    CLAMP_SCALE: tl.constexpr,
+):
+    """Coalesced grouped MXFP4 up-projection with fused clamped_relu2 + inline MXFP8 (E4M3+UE8M0/32) output."""
+    tile = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    e = tl.load(tile_expert_ptr + tile).to(tl.int64)
+    t_start = tl.load(tile_start_ptr + tile).to(tl.int64)
+    t_len = tl.load(tile_len_ptr + tile).to(tl.int64)
+
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < t_len
+    pos = t_start + offs_m
+    src_rows = tl.load(src_idx_ptr + pos, mask=mask_m, other=0).to(tl.int64)
+
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_kh = tl.arange(0, BLOCK_KH)
+    GROUPS: tl.constexpr = BLOCK_KH // 16
+    offs_g = tl.arange(0, GROUPS)
+
+    w_base = w_ptr + e * sw_e + offs_n[:, None] * sw_n
+    s_base = s_ptr + e * ss_e + offs_n[:, None] * ss_n
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, K_HALF, BLOCK_KH):
+        kh = k0 + offs_kh
+        xe = tl.load(xe_ptr + src_rows[:, None] * sx_m + kh[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        xo = tl.load(xo_ptr + src_rows[:, None] * sx_m + kh[None, :], mask=mask_m[:, None], other=0.0).to(tl.bfloat16)
+        codes = tl.load(w_base + kh[None, :], mask=mask_n[:, None], other=0)
+        sf_u8 = tl.load(s_base + (k0 // 16 + offs_g)[None, :], mask=mask_n[:, None], other=0)
+        sf_bf = (sf_u8.to(tl.uint16) << 7).to(tl.bfloat16, bitcast=True)
+        we, wo = _e2m1x2(codes)
+        we_b = tl.reshape(tl.reshape(we.to(tl.bfloat16), (BLOCK_N, GROUPS, 16)) * sf_bf[:, :, None], (BLOCK_N, BLOCK_KH))
+        wo_b = tl.reshape(tl.reshape(wo.to(tl.bfloat16), (BLOCK_N, GROUPS, 16)) * sf_bf[:, :, None], (BLOCK_N, BLOCK_KH))
+        acc = tl.dot(xe, tl.trans(we_b), acc)
+        acc = tl.dot(xo, tl.trans(wo_b), acc)
+
+    acc_bf = acc.to(tl.bfloat16).to(tl.float32)
+    c = (CLAMP_SCALE * tldevice.tanh(acc_bf * (1.0 / CLAMP_SCALE))).to(tl.bfloat16).to(tl.float32)
+    r = tl.maximum(0.0, c)
+    act = (r * r).to(tl.bfloat16).to(tl.float32)
+
+    act_g = tl.reshape(act, (BLOCK_M, BLOCK_N // 32, 32))
+    raw = tl.max(tl.abs(act_g), 2) * (1.0 / 448.0)
+    bits = raw.to(tl.int32, bitcast=True)
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x7FFFFF
+    round_up = (mant != 0) & ((exp != 0) | (mant > 0x400000))
+    e8m0 = tl.where(raw == 0.0, 0, tl.minimum(exp + round_up.to(tl.int32), 254))
+    inv = tl.where(e8m0 == 0, 0.0, ((254 - e8m0) << 23).to(tl.float32, bitcast=True))
+    hq = tl.minimum(tl.maximum(act_g * inv[:, :, None], -448.0), 448.0).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    hq = tl.reshape(hq, (BLOCK_M, BLOCK_N))
+
+    tl.store(hq_ptr + pos[:, None] * sh_m + offs_n[None, :], hq, mask=mask_m[:, None] & mask_n[None, :])
+    g_out = n_blk * (BLOCK_N // 32) + tl.arange(0, BLOCK_N // 32)
+    tl.store(hs_ptr + pos[:, None] * shs_m + g_out[None, :], e8m0.to(tl.uint8), mask=mask_m[:, None] & (g_out[None, :] < (N // 32)))
+
+
+@triton.jit
+def _mxfp4_grouped_down_col_dotscaled_kernel(
+    hq_ptr, hs_ptr, dst_idx_ptr, weight_ptr,
+    tile_expert_ptr, tile_start_ptr, tile_len_ptr,
+    wc_ptr, sc_ptr, out_ptr,
+    sh_m, shs_m, sw_e, sw_k, ss_e, ss_g, so_m,
+    K: tl.constexpr, N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """SM121 hardware W4A8 tl.dot_scaled down-projection operating directly on w2_col [E, K, N/2] + s2_col [E, K/32, N]."""
+    n_blk = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    e = tl.load(tile_expert_ptr + tile).to(tl.int64)
+    t_start = tl.load(tile_start_ptr + tile).to(tl.int64)
+    t_len = tl.load(tile_len_ptr + tile).to(tl.int64)
+
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < t_len
+    pos = t_start + offs_m
+    dst_rows = tl.load(dst_idx_ptr + pos, mask=mask_m, other=0).to(tl.int64)
+
+    n0 = n_blk * BLOCK_N
+    offs_n = n0 + tl.arange(0, BLOCK_N)
+    offs_n2 = (n0 // 2) + tl.arange(0, BLOCK_N // 2)
+    mask_n = offs_n < N
+    mask_n2 = offs_n2 < (N // 2)
+
+    w_base = wc_ptr + e * sw_e
+    s_base = sc_ptr + e * ss_e
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, K, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        offs_g = (k0 // 32) + tl.arange(0, BLOCK_K // 32)
+        a = tl.load(hq_ptr + pos[:, None] * sh_m + offs_k[None, :], mask=mask_m[:, None], other=0.0)
+        a_s = tl.load(hs_ptr + pos[:, None] * shs_m + offs_g[None, :], mask=mask_m[:, None], other=127)
+
+        w_raw = tl.load(w_base + offs_k[:, None] * sw_k + offs_n2[None, :], mask=mask_n2[None, :], other=0)
+        w_pair = tl.reshape(w_raw, (BLOCK_K // 2, 2, BLOCK_N // 2))
+        w_even_k, w_odd_k = tl.split(tl.permute(w_pair, (0, 2, 1)))
+        b_even_n = (w_even_k & 0x0F) | ((w_odd_k & 0x0F) << 4)
+        b_odd_n = (w_even_k >> 4) | (w_odd_k & 0xF0)
+        b_kpacked = tl.interleave(b_even_n, b_odd_n)
+
+        w_s_kn = tl.load(s_base + offs_g[:, None] * ss_g + offs_n[None, :], mask=mask_n[None, :], other=127)
+        w_s = tl.trans(w_s_kn)
+        acc = tl.dot_scaled(a, a_s, "e4m3", b_kpacked, w_s, "e2m1", acc)
+
+    wt = tl.load(weight_ptr + dst_rows, mask=mask_m, other=0.0).to(tl.float32)
+    acc = acc * wt[:, None]
+    tl.store(out_ptr + dst_rows[:, None] * so_m + offs_n[None, :], acc, mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
 def _mxfp4_grouped_down_col_kernel(
     inter_ptr, dst_idx_ptr, weight_ptr,
     tile_expert_ptr, tile_start_ptr, tile_len_ptr,
@@ -567,27 +686,55 @@ class MxFp4Experts:
         x_even = x[:, 0::2].contiguous()
         x_odd = x[:, 1::2].contiguous()
         if self.use_sparse_w2:
-            inter = torch.empty((total_pairs, self.inter), dtype=x.dtype, device=device)
-            _mxfp4_grouped_up_flat_kernel[(total_tiles, triton.cdiv(self.inter, block_n))](
-                x_even, x_odd, tok_idx,
-                tile_expert, tile_start, tile_len,
-                self.w1, self.s1, inter,
-                x_even.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1), inter.stride(0),
-                K_HALF=self.latent // 2, N=self.inter,
-                BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=64,
-                CLAMP_SCALE=self.clamp_scale,
-                num_warps=4, num_stages=stages,
-            )
-            pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
-            _mxfp4_grouped_down_col_kernel[(total_tiles, triton.cdiv(self.latent, block_n))](
-                inter, pair_idx, flat_w,
-                tile_expert, tile_start, tile_len,
-                self.w2_col, self.s2_col, pair_out,
-                inter.stride(0), self.w2_col.stride(0), self.w2_col.stride(1), self.s2_col.stride(0), self.s2_col.stride(1), pair_out.stride(0),
-                K=self.inter, N=self.latent,
-                BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128,
-                num_warps=4, num_stages=stages,
-            )
+            if m > 256 and self.inter % 128 == 0 and self.latent % 256 == 0:
+                hq = torch.empty((total_pairs, self.inter), dtype=torch.float8_e4m3fn, device=device)
+                hs = torch.empty((total_pairs, self.inter // 32), dtype=torch.uint8, device=device)
+                _mxfp4_grouped_up_mxfp8_kernel[(total_tiles, triton.cdiv(self.inter, block_n))](
+                    x_even, x_odd, tok_idx,
+                    tile_expert, tile_start, tile_len,
+                    self.w1, self.s1, hq, hs,
+                    x_even.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1),
+                    hq.stride(0), hs.stride(0),
+                    K_HALF=self.latent // 2, N=self.inter,
+                    BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=64,
+                    CLAMP_SCALE=self.clamp_scale,
+                    num_warps=4, num_stages=stages,
+                )
+                pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
+                bn_down = 256
+                _mxfp4_grouped_down_col_dotscaled_kernel[(triton.cdiv(self.latent, bn_down), total_tiles)](
+                    hq, hs, pair_idx, flat_w,
+                    tile_expert, tile_start, tile_len,
+                    self.w2_col, self.s2_col, pair_out,
+                    hq.stride(0), hs.stride(0),
+                    self.w2_col.stride(0), self.w2_col.stride(1), self.s2_col.stride(0), self.s2_col.stride(1),
+                    pair_out.stride(0),
+                    K=self.inter, N=self.latent,
+                    BLOCK_M=block_m, BLOCK_N=bn_down, BLOCK_K=64,
+                    num_warps=4, num_stages=4,
+                )
+            else:
+                inter = torch.empty((total_pairs, self.inter), dtype=x.dtype, device=device)
+                _mxfp4_grouped_up_flat_kernel[(total_tiles, triton.cdiv(self.inter, block_n))](
+                    x_even, x_odd, tok_idx,
+                    tile_expert, tile_start, tile_len,
+                    self.w1, self.s1, inter,
+                    x_even.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1), inter.stride(0),
+                    K_HALF=self.latent // 2, N=self.inter,
+                    BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=64,
+                    CLAMP_SCALE=self.clamp_scale,
+                    num_warps=4, num_stages=stages,
+                )
+                pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
+                _mxfp4_grouped_down_col_kernel[(total_tiles, triton.cdiv(self.latent, block_n))](
+                    inter, pair_idx, flat_w,
+                    tile_expert, tile_start, tile_len,
+                    self.w2_col, self.s2_col, pair_out,
+                    inter.stride(0), self.w2_col.stride(0), self.w2_col.stride(1), self.s2_col.stride(0), self.s2_col.stride(1), pair_out.stride(0),
+                    K=self.inter, N=self.latent,
+                    BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128,
+                    num_warps=4, num_stages=stages,
+                )
         else:
             inter_e = torch.empty((total_pairs, self.inter // 2), dtype=x.dtype, device=device)
             inter_o = torch.empty((total_pairs, self.inter // 2), dtype=x.dtype, device=device)
