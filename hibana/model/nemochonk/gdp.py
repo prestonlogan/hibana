@@ -172,7 +172,7 @@ class NemochonkGDP:
             q, k, v, g, beta_sig,
             initial_state=ssm_states, initial_state_indices=plan.cache_indices,
             has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc,
-            inplace_state=True, return_chunk_states=has_ckpts, stable_numerics=True,
+            inplace_state=True, return_chunk_states=has_ckpts, stable_numerics=False,
         )
         if has_ckpts:
             core, h_chunks = res
