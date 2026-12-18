@@ -288,7 +288,8 @@ def _mxfp4_grouped_gemm_kernel(
         acc = tl.dot(xo, tl.trans(wo_b), acc)
 
     if APPLY_ACT:
-        c = (CLAMP_SCALE * tldevice.tanh(acc * (1.0 / CLAMP_SCALE))).to(tl.bfloat16).to(tl.float32)
+        acc_bf = acc.to(tl.bfloat16).to(tl.float32)
+        c = (CLAMP_SCALE * tldevice.tanh(acc_bf * (1.0 / CLAMP_SCALE))).to(tl.bfloat16).to(tl.float32)
         r = tl.maximum(0.0, c)
         acc = r * r
     if APPLY_WEIGHT:

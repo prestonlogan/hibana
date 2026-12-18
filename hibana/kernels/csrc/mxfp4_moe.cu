@@ -136,7 +136,8 @@ __global__ void mxfp4_up_kernel(
     v += __shfl_down_sync(0xffffffffu, v, 2, 8);
     v += __shfl_down_sync(0xffffffffu, v, 1, 8);
     if (sub_lane == 0) {
-      const float clamped_f = clamp_scale * tanhf(v * inv_clamp);
+      const float v_bf = __bfloat162float(__float2bfloat16(v));
+      const float clamped_f = clamp_scale * tanhf(v_bf * inv_clamp);
       const float rounded = __bfloat162float(__float2bfloat16(clamped_f));
       const float r = rounded > 0.f ? rounded : 0.f;
       inter[(int64_t)pair_idx[c] * N + row] = __float2bfloat16(r * r);
