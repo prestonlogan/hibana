@@ -48,3 +48,7 @@ def minp_verify(logits, row_delta, tokens, q, support, u_rand, temps):
 
 def mqa_decode_sk8(q, k_cache, v_cache, kv_pages, kv_lens, part_o, part_m, part_l, scale: float):
     return module().mqa_decode_sk8(q, k_cache, v_cache, kv_pages, kv_lens, part_o, part_m, part_l, float(scale))
+
+
+def gdp_commit_states(ssm_dst, ssm_src, conv_dst, conv_src, meta, any_ssm: bool):
+    return module().gdp_commit_states(ssm_dst, ssm_src, conv_dst, conv_src, meta, bool(any_ssm))

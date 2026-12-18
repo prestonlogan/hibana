@@ -51,7 +51,7 @@ class VerifyGraphs:
         self.sizes = capture_sizes(spec.ex.max_batch) if sizes is None else tuple(sizes)  # a depth per batch bucket captures its buckets only
         self._pool = torch.cuda.graph_pool_handle()
         # FlashInfer's split-KV scratch grows with the verified rows: 388 MB at 128 requests x 5 rows
-        self._ws = torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
+        self._ws = None if spec.ex.target.family == "nemochonk" else torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
         self.variants = graph_variants(spec.ex)
         self._st: dict[int, dict] = {}
         self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
@@ -70,7 +70,8 @@ class VerifyGraphs:
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "side": self.ex.extras.buffers(b * s) if self.ex.extras is not None else None,  # the model's static side inputs
         }
-        st["wrapper"] = _prefill_wrapper(self._ws, st)
+        st["kv_indptr_host"] = torch.zeros(b + 1, dtype=torch.int32, pin_memory=True)
+        st["wrapper"] = None if self._ws is None else _prefill_wrapper(self._ws, st)
         st["ctx"] = ForwardContext(
             feature_request=self.spec.proposer.requirements.features,
             mode="verify", kv_pool=self.ex.kv_pool, state_pool=self.ex.state_pool, positions=st["positions"],
@@ -100,12 +101,19 @@ class VerifyGraphs:
         check_context_capacity([p.shape[0] for p in kv_all], self.max_context)
         b, s = len(kv_all), self.s_len
         # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
+        if self.ex.target.family == "nemochonk":
+            host = st["kv_indptr_host"]
+            host[0] = 0
+            acc = 0
+            for i, p in enumerate(kv_all):
+                n = p.shape[0]
+                st["kv_indices"][acc:acc + n].copy_(p, non_blocking=True)
+                acc += n
+                host[i + 1] = acc
+            st["kv_indptr"].copy_(host, non_blocking=True)
+            return
         indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
         flat = torch.cat(kv_all)
-        if self.ex.target.family == "nemochonk":
-            st["kv_indptr"].copy_(indptr.pin_memory().to(self.device, non_blocking=True))
-            st["kv_indices"][:flat.numel()].copy_(flat, non_blocking=True)
-            return
         self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, flat,
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 

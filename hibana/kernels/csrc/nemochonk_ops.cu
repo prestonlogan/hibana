@@ -742,6 +742,67 @@ torch::Tensor mqa_decode_sk8(torch::Tensor q, torch::Tensor k_cache, torch::Tens
   return out;
 }
 
+
+// Batched 128-bit coalesced copy of GDP ssm_all & conv_all from verify snapshots for all requests in one launch!
+// ssm_dst: [L, num_slots, S_elems] float32, ssm_src: [L, max_b, steps, S_elems] float32
+// conv_dst: [L, num_slots, C_elems] bf16,   conv_src: [L, max_b, steps, C_elems] bf16
+// meta: [B, 4] int32 = (req_row_i, dst_slot, step_idx, do_ssm)
+__global__ __launch_bounds__(256) void gdp_commit_ssm_kernel(
+    float* __restrict__ ssm_dst, const float* __restrict__ ssm_src,
+    const int32_t* __restrict__ meta, int L, int num_slots, int max_b, int steps, int64_t s_vec4) {
+  const int l = blockIdx.y;
+  const int bi = blockIdx.z;
+  const int do_ssm = meta[bi * 4 + 3];
+  if (!do_ssm) return;
+  const int row_i = meta[bi * 4 + 0];
+  const int slot = meta[bi * 4 + 1];
+  const int step = meta[bi * 4 + 2];
+  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= s_vec4) return;
+  const float4* src = reinterpret_cast<const float4*>(ssm_src + ((((int64_t)l * max_b + row_i) * steps + step) * (s_vec4 * 4)));
+  float4* dst = reinterpret_cast<float4*>(ssm_dst + (((int64_t)l * num_slots + slot) * (s_vec4 * 4)));
+  dst[idx] = src[idx];
+}
+
+__global__ __launch_bounds__(256) void gdp_commit_conv_kernel(
+    __nv_bfloat16* __restrict__ conv_dst, const __nv_bfloat16* __restrict__ conv_src,
+    const int32_t* __restrict__ meta, int L, int num_slots, int max_b, int steps, int64_t c_vec8) {
+  const int l = blockIdx.y;
+  const int bi = blockIdx.z;
+  const int row_i = meta[bi * 4 + 0];
+  const int slot = meta[bi * 4 + 1];
+  const int step = meta[bi * 4 + 2];
+  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= c_vec8) return;
+  const uint4* src = reinterpret_cast<const uint4*>(conv_src + ((((int64_t)l * max_b + row_i) * steps + step) * (c_vec8 * 8)));
+  uint4* dst = reinterpret_cast<uint4*>(conv_dst + (((int64_t)l * num_slots + slot) * (c_vec8 * 8)));
+  dst[idx] = src[idx];
+}
+
+void gdp_commit_states(torch::Tensor ssm_dst, torch::Tensor ssm_src,
+                       torch::Tensor conv_dst, torch::Tensor conv_src,
+                       torch::Tensor meta, bool any_ssm) {
+  const int B = meta.size(0);
+  if (B == 0) return;
+  const int L = ssm_dst.size(0), num_slots = ssm_dst.size(1);
+  const int max_b = ssm_src.size(1), steps = ssm_src.size(2);
+  const int64_t s_elems = ssm_dst.numel() / ((int64_t)L * num_slots);
+  const int64_t c_elems = conv_dst.numel() / ((int64_t)L * num_slots);
+  TORCH_CHECK((s_elems % 4) == 0 && (c_elems % 8) == 0, "gdp_commit_states alignment");
+  const int64_t s_vec4 = s_elems / 4, c_vec8 = c_elems / 8;
+  auto st = at::cuda::getCurrentCUDAStream();
+  if (any_ssm) {
+    gdp_commit_ssm_kernel<<<dim3((s_vec4 + 255) / 256, L, B), 256, 0, st>>>(
+        ssm_dst.data_ptr<float>(), ssm_src.data_ptr<float>(),
+        meta.data_ptr<int32_t>(), L, num_slots, max_b, steps, s_vec4);
+  }
+  gdp_commit_conv_kernel<<<dim3((c_vec8 + 255) / 256, L, B), 256, 0, st>>>(
+      reinterpret_cast<__nv_bfloat16*>(conv_dst.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(conv_src.data_ptr<at::BFloat16>()),
+      meta.data_ptr<int32_t>(), L, num_slots, max_b, steps, c_vec8);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -749,6 +810,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("minp_candidates", &minp_candidates);
   m.def("minp_verify", &minp_verify);
   m.def("mqa_decode_sk8", &mqa_decode_sk8);
+  m.def("gdp_commit_states", &gdp_commit_states);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
   m.def("gated_rms_norm_64", &gated_rms_norm_64_cuda);
   m.def("clamped_relu2", &clamped_relu2_cuda);

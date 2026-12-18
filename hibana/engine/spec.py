@@ -761,17 +761,44 @@ class SpecDecoder:
             ex.state.commit_reconstructed(reqs, [len(o) for o in outputs], replay, self.conv_windows_all, aux_windows=self.aux_windows,
                                           verified_steps=s_len)
         logprobs = request_logprobs(reqs, logits, outputs, width, row_map) if logits is not None else [None] * len(reqs)
+        _batched_gdp = (replay is None and not self.aux_windows and getattr(ex.target, "recurrence", "") == "gdp"
+                        and self.inter_ssm_all is not None and self.conv_windows_all is not None and self.device.type == "cuda")
+        if _batched_gdp:
+            from hibana.kernels import nemochonk_ops
+            meta_rows = []
+            any_ssm = False
+            for i, (r, emitted) in enumerate(zip(reqs, outputs)):
+                cnt = len(emitted)
+                do_ssm = 0 if cnt == s_len else 1
+                any_ssm = any_ssm or bool(do_ssm)
+                meta_rows.append([i, r.slot, cnt - 1, do_ssm])
+            if not hasattr(self, "_commit_meta_host") or self._commit_meta_host.shape[0] < len(reqs):
+                self._commit_meta_host = torch.empty((max(len(reqs), 16), 4), dtype=torch.int32, pin_memory=True)
+                self._commit_meta_dev = torch.empty((max(len(reqs), 16), 4), dtype=torch.int32, device=self.device)
+            b_n = len(reqs)
+            for idx_m, row_m in enumerate(meta_rows):
+                self._commit_meta_host[idx_m, 0] = row_m[0]
+                self._commit_meta_host[idx_m, 1] = row_m[1]
+                self._commit_meta_host[idx_m, 2] = row_m[2]
+                self._commit_meta_host[idx_m, 3] = row_m[3]
+            self._commit_meta_dev[:b_n].copy_(self._commit_meta_host[:b_n], non_blocking=True)
+            nemochonk_ops.gdp_commit_states(
+                ex.state.recurrent.ssm_all, self.inter_ssm_all,
+                ex.state.recurrent.conv_all, self.conv_windows_all,
+                self._commit_meta_dev[:b_n], any_ssm,
+            )
         for i, (r, emitted) in enumerate(zip(reqs, outputs)):
             a, count = acc[i], len(emitted)
             # The last emitted token is still unprocessed. Commit exactly the
             # inputs that produced the visible outputs, including early stops.
             if replay is None:
-                # NemoChonk GDP verify writes step (s_len - 1) directly into state_pool[slot] -> skip copy when count == s_len!
-                _skip_ssm = (count == s_len and getattr(ex.target, "recurrence", "") == "gdp")
-                ex.state.commit(r, count,
-                                ssm=None if _skip_ssm else self.inter_ssm_all[:, i, count - 1],
-                                conv=self.conv_windows_all[:, i, count - 1],
-                                aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
+                if _batched_gdp:
+                    ex.state.commit(r, count, ssm=None, conv=None, aux=None)
+                else:
+                    ex.state.commit(r, count,
+                                    ssm=self.inter_ssm_all[:, i, count - 1],
+                                    conv=self.conv_windows_all[:, i, count - 1],
+                                    aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
             for j, tok in enumerate(emitted):
                 r.push(int(tok), logprobs[i][j] if logprobs[i] else None)
             depth = k if limits is None else limits[i]
