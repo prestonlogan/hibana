@@ -6,6 +6,8 @@ output gate with norm_before_gate=False (rmsnorm(x * silu(gate)), group_size=64)
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -17,7 +19,7 @@ from hibana.kernels.conv1d import causal_conv1d_fn, causal_conv1d_update
 from hibana.kernels.fla.chunk import chunk_gated_delta_rule
 from hibana.kernels.verify_conv import verify_convolve
 from hibana.model.gdn_plan import prepare_gdn_prefill
-from hibana.model.nemochonk.linear import Bf16Linear
+from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear
 
 
 @triton.jit
@@ -73,10 +75,16 @@ class NemochonkGDP:
         self.conv_dim = self.q_dim + self.k_dim + self.v_dim  # 16896
         self.out_dim = self.num_v_heads * self.head_v_dim  # 1536
 
-        self.wqkv_gate = Bf16Linear.load(
-            w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight"],
-            device, use_nf12=use_nf12,
-        )
+        gdp_mxfp8 = os.environ.get("HIBANA_NEMOCHONK_GDP_MXFP8", "0") == "1"
+        if gdp_mxfp8:
+            wqkv_bf = torch.cat([w.get(f"{prefix}.{k}.weight").to(device) for k in ("wq", "wk", "wv", "wo_gate")], dim=0)
+            self.wqkv_gate = MxFp8Linear.from_bf16(wqkv_bf)
+            del wqkv_bf
+        else:
+            self.wqkv_gate = Bf16Linear.load(
+                w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight"],
+                device, use_nf12=use_nf12,
+            )
         self.w_decay_beta = Bf16Linear.load(
             w, [f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
             device, use_nf12=False,  # tiny [96, 3072]
@@ -89,7 +97,7 @@ class NemochonkGDP:
         self.A_log = w.get(f"{prefix}.decay.A_log").to(device=device, dtype=torch.float32).contiguous()
         self.dt_bias = w.get(f"{prefix}.decay.dt_bias").to(device=device, dtype=torch.float32).contiguous()
         self.o_norm_w = w.get(f"{prefix}.o_norm.weight").to(device).contiguous()  # [1536] bf16
-        self.wo = Bf16Linear.load(w, [f"{prefix}.wo.weight"], device, use_nf12=use_nf12)
+        self.wo = MxFp8Linear.from_bf16(w.get(f"{prefix}.wo.weight").to(device)) if gdp_mxfp8 else Bf16Linear.load(w, [f"{prefix}.wo.weight"], device, use_nf12=use_nf12)
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 

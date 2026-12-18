@@ -417,7 +417,7 @@ class MxFp4Experts:
             self.w2, self.s2, pair_out,
             i_even.stride(0), self.w2.stride(0), self.w2.stride(1), self.s2.stride(0), self.s2.stride(1), pair_out.stride(0),
             K_HALF=self.inter // 2, N=self.latent,
-            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=128,
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=64,
             APPLY_ACT=False, APPLY_WEIGHT=True, CLAMP_SCALE=self.clamp_scale,
             num_warps=warps, num_stages=2,
         )

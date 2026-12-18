@@ -48,6 +48,8 @@ _TUNED_MXFP8: dict[tuple[int, int], tuple[str, int, int, int]] = {
     (3072, 12288): ("a16", 64, 128, 8),   # dense_w2
     (4608, 3072): ("a16", 64, 128, 8),    # dsa_qkv
     (3072, 6144): ("a16", 64, 128, 1),    # mtp_linear
+    (19968, 3072): ("a16", 64, 128, 1),   # gdp_wqkv_gate (222 GB/s)
+    (3072, 1536): ("a16", 64, 128, 1),    # gdp_wo
 }
 
 
@@ -100,6 +102,19 @@ class MxFp8Linear:
         self.plan, self.tuned = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
         self.shard = shard
         self.w3 = None
+
+    @classmethod
+    def from_bf16(cls, w_bf: torch.Tensor, shard: Shard = REPLICATED) -> "MxFp8Linear":
+        """Quantize a BF16 weight matrix [N, K] into exact OCP MXFP8 (E4M3 + per-32 UE8M0) on GPU."""
+        n, k = w_bf.shape
+        w_blk = w_bf.float().view(n, k // 32, 32)
+        amax = w_blk.abs().amax(dim=-1).clamp(min=1e-12)
+        scale = amax / 448.0
+        s_bits = (scale.view(torch.int32) + 0x7FFFFF) & 0x7F800000
+        s_f32 = s_bits.view(torch.float32)
+        e8m0 = ((s_bits >> 23) & 0xFF).to(torch.uint8).contiguous()
+        qw = (w_blk / s_f32.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(n, k).contiguous()
+        return cls(qw, e8m0, shard=shard)
 
     @classmethod
     def load(cls, w, prefixes: list[str], device: torch.device, shard: Shard = REPLICATED) -> "MxFp8Linear":

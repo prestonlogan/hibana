@@ -179,6 +179,18 @@ class Nemochonk:
                         _ = blk.mlp.experts._prefill_grouped(_w_x, _w_id, _w_wt)
                         del _w_x, _w_id, _w_wt
                     break
+            from hibana.kernels.fla.chunk import chunk_gated_delta_rule
+            _eq = torch.zeros((1, 192, 24, 128), dtype=torch.bfloat16, device=self.device)
+            _ev = torch.zeros((1, 192, 24, 64), dtype=torch.bfloat16, device=self.device)
+            _eg = torch.zeros((1, 192, 24), dtype=torch.float32, device=self.device)
+            _st = torch.zeros((1, 24, 64, 128), dtype=torch.float32, device=self.device)
+            _cu = torch.tensor([0, 192], dtype=torch.int32, device=self.device)
+            _ci = torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32, device=self.device)
+            _co = torch.tensor([0, 3], dtype=torch.int64, device=self.device)
+            _si = torch.tensor([0], dtype=torch.int32, device=self.device)
+            _ = chunk_gated_delta_rule(q=_eq, k=_eq, v=_ev, g=_eg, beta=_eg, initial_state=_st, initial_state_indices=_si,
+                                       cu_seqlens=_cu, chunk_indices=_ci, chunk_offsets=_co, use_qk_l2norm_in_kernel=True)
+            del _eq, _ev, _eg, _st, _cu, _ci, _co, _si
             torch.cuda.synchronize()
         if log:
             log(f"NemoChonk-Nano loaded in {time.perf_counter() - started:.1f}s ({self.bytes / 2**30:.2f} GiB weights)")
