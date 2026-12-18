@@ -173,9 +173,9 @@ __global__ void group_experts_kernel(
 
 __device__ __forceinline__ __nv_bfloat16 apply_clamped_relu2(float v, float clamp_scale, float inv_clamp) {
   const float v_bf = __bfloat162float(__float2bfloat16(v));
+  if (v_bf <= 0.f) return __float2bfloat16(0.f);
   const float clamped_f = clamp_scale * tanhf(v_bf * inv_clamp);
-  const float rounded = __bfloat162float(__float2bfloat16(clamped_f));
-  const float r = rounded > 0.f ? rounded : 0.f;
+  const float r = __bfloat162float(__float2bfloat16(clamped_f));
   return __float2bfloat16(r * r);
 }
 
@@ -796,15 +796,30 @@ __global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
     uint32_t m = __ballot_sync(0xffffffffu, (__bfloat16_as_ushort(val_lane) & 0x7FFFu) != 0u);
     if (!m) continue;
     float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f, t4 = 0.f, t5 = 0.f, t6 = 0.f, t7 = 0.f;
-    while (m) {
-      const int b = __ffs(m) - 1;
-      m &= m - 1;
-      const float v = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b));
-      const Unpacked8 uw = unpack8_e2m1(__ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b) * N_half)));
+    auto fma8_inline = [&](float v, uint32_t word) {
+      const Unpacked8 uw = unpack8_e2m1(word);
       t0 = fmaf(v, uw.w0.x, t0); t1 = fmaf(v, uw.w0.y, t1);
       t2 = fmaf(v, uw.w1.x, t2); t3 = fmaf(v, uw.w1.y, t3);
       t4 = fmaf(v, uw.w2.x, t4); t5 = fmaf(v, uw.w2.y, t5);
       t6 = fmaf(v, uw.w3.x, t6); t7 = fmaf(v, uw.w3.y, t7);
+    };
+    while (m) {
+      const int b0 = __ffs(m) - 1; m &= m - 1;
+      const float v0 = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b0));
+      const uint32_t w0 = __ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b0) * N_half));
+      if (!m) { fma8_inline(v0, w0); break; }
+      const int b1 = __ffs(m) - 1; m &= m - 1;
+      const float v1 = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b1));
+      const uint32_t w1 = __ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b1) * N_half));
+      if (!m) { fma8_inline(v0, w0); fma8_inline(v1, w1); break; }
+      const int b2 = __ffs(m) - 1; m &= m - 1;
+      const float v2 = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b2));
+      const uint32_t w2 = __ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b2) * N_half));
+      if (!m) { fma8_inline(v0, w0); fma8_inline(v1, w1); fma8_inline(v2, w2); break; }
+      const int b3 = __ffs(m) - 1; m &= m - 1;
+      const float v3 = __bfloat162float(__shfl_sync(0xffffffffu, val_lane, b3));
+      const uint32_t w3 = __ldcs(reinterpret_cast<const uint32_t*>(w_base + static_cast<int64_t>(kbase + b3) * N_half));
+      fma8_inline(v0, w0); fma8_inline(v1, w1); fma8_inline(v2, w2); fma8_inline(v3, w3);
     }
     const uint2 sb = __ldg(reinterpret_cast<const uint2*>(s_base + grp * N));
     a0 = fmaf(t0, __int_as_float(static_cast<int32_t>(sb.x & 0xFFu) << 23), a0);

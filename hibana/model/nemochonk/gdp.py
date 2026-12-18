@@ -50,6 +50,9 @@ def gated_rms_norm_after_gate(x: torch.Tensor, z: torch.Tensor, weight: torch.Te
     zf = z.reshape(t, d)
     out = torch.empty((t, d), dtype=x.dtype, device=x.device)
     if t > 0:
+        if xf.is_cuda and xf.dtype == torch.bfloat16 and zf.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and group_size == 64:
+            from hibana.kernels import nemochonk_ops
+            return nemochonk_ops.gated_rms_norm_64(xf, zf, weight, eps)
         _gated_rms_norm_after_gate_kernel[(t, groups)](
             xf, zf, weight, out, xf.stride(0), zf.stride(0), out.stride(0), eps,
             GROUPS=groups, GROUP_SIZE=group_size, num_warps=2,

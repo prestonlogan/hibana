@@ -32,6 +32,9 @@ def clamped_relu2(x: torch.Tensor, clamp_scale: float = 16.0) -> torch.Tensor:
     n = flat.numel()
     if n == 0:
         return out
+    if flat.is_cuda and flat.dtype == torch.bfloat16 and (n % 8 == 0):
+        from hibana.kernels import nemochonk_ops
+        return nemochonk_ops.clamped_relu2(flat, clamp_scale)
     _clamped_relu2_kernel[(triton.cdiv(n, 1024),)](flat, out, n, clamp_scale, 1.0 / clamp_scale, BLOCK=1024, num_warps=4)
     return out
 

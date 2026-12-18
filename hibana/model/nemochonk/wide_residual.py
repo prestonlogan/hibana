@@ -70,6 +70,14 @@ class WideResidualReadout:
         out = torch.empty((t, h), dtype=norm_weight.dtype, device=streams.device)
         if t == 0:
             return out
+        if streams.is_cuda and streams.dtype == torch.bfloat16 and h == 3072 and self.read_logit.shape[0] == 3 and norm_weight.dtype == torch.bfloat16:
+            from hibana.kernels import nemochonk_ops
+            nemochonk_ops.wide_write_read_rms(
+                streams, streams, streams, self.read_logit, self.read_logit, streams,
+                self.read_logit, norm_weight, out, self.read_logit, norm_weight, out,
+                eps, 0.0, False, False, False,
+            )
+            return out
         block = triton.next_power_of_2(h)
         _wide_write_read_rms_kernel[(t,)](
             streams, streams, streams,
@@ -101,6 +109,15 @@ class WideResidualConnection:
         out2 = torch.empty((t, h), dtype=norm_w2.dtype, device=streams.device) if has2 else out1
         if t == 0:
             return (out1, out2) if has2 else out1
+        if streams.is_cuda and streams.dtype == torch.bfloat16 and h == 3072 and self.read_logit.shape[0] == 3 and norm_w1.dtype == torch.bfloat16:
+            from hibana.kernels import nemochonk_ops
+            nemochonk_ops.wide_write_read_rms(
+                streams, streams, streams, self.write_logit, self.retention_logit, streams,
+                self.read_logit, norm_w1, out1,
+                read_logit2 if has2 else self.read_logit, norm_w2 if has2 else norm_w1, out2,
+                eps, self.max_forget, False, False, has2,
+            )
+            return (out1, out2) if has2 else out1
         block = triton.next_power_of_2(h)
         _wide_write_read_rms_kernel[(t,)](
             streams, streams, streams,
@@ -127,8 +144,19 @@ class WideResidualConnection:
         out2 = torch.empty((t, h), dtype=next_norm2.dtype, device=streams.device) if has2 else out1
         if t == 0:
             return new_streams, ((out1, out2) if has2 else out1)
-        block = triton.next_power_of_2(h)
         has_extra = extra_update is not None
+        if (streams.is_cuda and streams.dtype == torch.bfloat16 and update.dtype == torch.bfloat16
+                and h == 3072 and self.read_logit.shape[0] == 3 and next_norm1.dtype == torch.bfloat16):
+            from hibana.kernels import nemochonk_ops
+            nemochonk_ops.wide_write_read_rms(
+                streams, update, extra_update if has_extra else update,
+                self.write_logit, self.retention_logit, new_streams,
+                next_read1, next_norm1, out1,
+                next_read2 if has2 else next_read1, next_norm2 if has2 else next_norm1, out2,
+                eps, self.max_forget, True, has_extra, has2,
+            )
+            return new_streams, ((out1, out2) if has2 else out1)
+        block = triton.next_power_of_2(h)
         _wide_write_read_rms_kernel[(t,)](
             streams, update, extra_update if has_extra else update,
             self.write_logit, self.retention_logit, new_streams,

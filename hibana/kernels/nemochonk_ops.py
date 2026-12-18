@@ -1,0 +1,34 @@
+"""Native vectorized CUDA elementwise/residual kernels for NemoChonk-Nano."""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import os
+from pathlib import Path
+
+import torch
+
+_SRC = Path(__file__).resolve().parent / "csrc" / "nemochonk_ops.cu"
+
+
+@functools.cache
+def module():
+    from torch.utils.cpp_extension import load
+    from hibana.engine.config import current
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    rev = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]
+    return load(name=f"hibana_nemochonk_ops_{rev}", sources=[str(_SRC)],
+                extra_cuda_cflags=["-O3"], verbose=False)
+
+
+def wide_write_read_rms(*args):
+    return module().wide_write_read_rms(*args)
+
+
+def gated_rms_norm_64(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    return module().gated_rms_norm_64(x, z, w, float(eps))
+
+
+def clamped_relu2(x: torch.Tensor, scale: float) -> torch.Tensor:
+    return module().clamped_relu2(x, float(scale))
