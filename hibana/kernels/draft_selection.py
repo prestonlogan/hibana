@@ -45,14 +45,15 @@ def greedy_lattice(candidates, scores):
 
 @triton.jit
 def _sampled_lattice(candidates, scores, tokens_out, laws_out, row_params, rng,
-                     CS0, CS1, CS2, SS0, SS1, SS2, SS3, STEPS, WIDTH, BLOCK: tl.constexpr):
+                     CS0, CS1, CS2, SS0, SS1, SS2, SS3, P_STRIDE: tl.constexpr, STEPS, WIDTH, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     ranks = tl.arange(0, BLOCK)
     valid = ranks < WIDTH
-    temperature = tl.load(row_params + row * 4)
-    top_k = tl.load(row_params + row * 4 + 1).to(tl.int32)
-    top_p = tl.load(row_params + row * 4 + 2)
-    greedy = tl.load(row_params + row * 4 + 3) > 0
+    temperature = tl.load(row_params + row * P_STRIDE)
+    top_k = tl.load(row_params + row * P_STRIDE + 1).to(tl.int32)
+    top_p = tl.load(row_params + row * P_STRIDE + 2)
+    greedy = tl.load(row_params + row * P_STRIDE + 3) > 0
+    min_p = tl.load(row_params + row * P_STRIDE + 4) if P_STRIDE >= 5 else 0.0
     seed = tl.load(rng + row * 2)
     offset = tl.load(rng + row * 2 + 1).to(tl.int32)
     truncate = (top_k > 0) & (top_k < WIDTH)
@@ -67,6 +68,10 @@ def _sampled_lattice(candidates, scores, tokens_out, laws_out, row_params, rng,
         m = tl.max(tl.where(keep, x, float('-inf')), 0)
         e = tl.where(keep, tl.exp(x - m), 0.0)
         p = e / tl.sum(e, 0)
+        # min_p filter (matches target distribution when min_p > 0)
+        p_max = tl.max(p, 0)
+        p = tl.where((min_p <= 0.0) | (p >= min_p * p_max), p, 0.0)
+        p = p / tl.sum(p, 0)
         # nucleus: keep a token when the mass strictly above it is under top_p (exact ties at the boundary all kept)
         above = tl.sum(tl.where(p[None, :] > p[:, None], p[None, :], 0.0), 1)
         law = tl.where((top_p >= 1) | (above < top_p), p, 0.0)
@@ -90,10 +95,10 @@ def sampled_lattice(candidates, scores, params, rng):
     int64 [B, 2] (seed, offset). Returns (tokens int64 [B, k], laws float32 [B, k, W]); greedy rows walk the argmax."""
     batch, steps, width = candidates.shape
     if (scores.shape != (batch, steps, width, width) or not 1 <= width <= 32 or candidates.dtype != torch.int64
-            or not candidates.is_cuda or params.shape != (batch, 4) or rng.shape != (batch, 2)):
+            or not candidates.is_cuda or params.ndim != 2 or params.shape[0] != batch or params.shape[1] not in (4, 5) or rng.shape != (batch, 2)):
         raise ValueError('invalid candidate lattice')
     tokens = torch.empty((batch, steps), device=candidates.device, dtype=torch.int64)
     laws = torch.empty((batch, steps, width), device=candidates.device, dtype=torch.float32)
     _sampled_lattice[(batch,)](candidates, scores, tokens, laws, params, rng, *candidates.stride(), *scores.stride(),
-                               steps, width, triton.next_power_of_2(width), num_warps=1)
+                               params.shape[1], steps, width, triton.next_power_of_2(width), num_warps=1)
     return tokens, laws

@@ -34,7 +34,7 @@ def draft_rows(requests, depth: int, width: int, device):
     (seed, ROUND_STRIDE * round + DRAFT + j) (engine/sampling_rng.py)."""
     from hibana.engine import sampling_rng
     params = sampling_rng.rows("mtp-draft-params", [[max(q.params.temperature, 1e-6), q.params.top_k if 0 < q.params.top_k < width else 0,
-                                                     q.params.top_p, float(q.params.greedy)] for q in requests], torch.float32, device)
+                                                     q.params.top_p, float(q.params.greedy), float(getattr(q.params, "min_p", 0.0))] for q in requests], torch.float32, device)
     base = sampling_rng.offsets(requests, sampling_rng.DRAFT)
     rng = sampling_rng.rows("mtp-draft-rng", [[q.rng_seed, o + j] for j in range(depth) for q, o in zip(requests, base)], torch.int64, device)
     return params, rng.view(depth, len(requests), 2)

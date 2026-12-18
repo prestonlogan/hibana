@@ -47,7 +47,7 @@ def gated_rms_norm_after_gate(x: torch.Tensor, z: torch.Tensor, weight: torch.Te
     d = weight.shape[0]
     groups = d // group_size
     xf = x.reshape(t, d).contiguous()
-    zf = z.reshape(t, d).contiguous()
+    zf = z.reshape(t, d)
     out = torch.empty((t, d), dtype=x.dtype, device=x.device)
     if t > 0:
         _gated_rms_norm_after_gate_kernel[(t, groups)](
@@ -77,18 +77,14 @@ class NemochonkGDP:
 
         gdp_mxfp8 = os.environ.get("HIBANA_NEMOCHONK_GDP_MXFP8", "0") == "1"
         if gdp_mxfp8:
-            wqkv_bf = torch.cat([w.get(f"{prefix}.{k}.weight").to(device) for k in ("wq", "wk", "wv", "wo_gate")], dim=0)
+            wqkv_bf = torch.cat([w.get(f"{prefix}.{k}.weight").to(device) for k in ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta")], dim=0)
             self.wqkv_gate = MxFp8Linear.from_bf16(wqkv_bf)
             del wqkv_bf
         else:
             self.wqkv_gate = Bf16Linear.load(
-                w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight"],
+                w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight", f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
                 device, use_nf12=use_nf12,
             )
-        self.w_decay_beta = Bf16Linear.load(
-            w, [f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
-            device, use_nf12=False,  # tiny [96, 3072]
-        )
         self.conv_weight = torch.cat([
             w.get(f"{prefix}.q_conv1d.weight"),
             w.get(f"{prefix}.k_conv1d.weight"),
@@ -103,12 +99,11 @@ class NemochonkGDP:
 
     @property
     def bytes(self) -> int:
-        return (self.wqkv_gate.bytes + self.w_decay_beta.bytes + self.wo.bytes
+        return (self.wqkv_gate.bytes + self.wo.bytes
                 + self.conv_weight.numel() * 2 + self.A_log.numel() * 4 + self.dt_bias.numel() * 4)
 
     def linears(self, prefix: str):
         yield f"{prefix}.wqkv_gate", self.wqkv_gate
-        yield f"{prefix}.w_decay_beta", self.w_decay_beta
         yield f"{prefix}.wo", self.wo
 
     def _states(self, ctx: ForwardContext | None):
@@ -132,11 +127,13 @@ class NemochonkGDP:
 
     def _project(self, x: torch.Tensor):
         qkvg = self.wqkv_gate(x)
-        mixed_qkv = qkvg[:, :self.conv_dim].contiguous()
-        gate = qkvg[:, self.conv_dim:].contiguous()
-        db = self.w_decay_beta(x)
-        decay = db[:, :self.num_v_heads].contiguous()
-        beta = db[:, self.num_v_heads:].view(-1, self.num_v_heads, self.num_h).contiguous()
+        c_end = self.conv_dim
+        g_end = c_end + self.out_dim
+        d_end = g_end + self.num_v_heads
+        mixed_qkv = qkvg[:, :c_end].contiguous()
+        gate = qkvg[:, c_end:g_end]
+        decay = qkvg[:, g_end:d_end].contiguous()
+        beta = qkvg[:, d_end:].contiguous().view(-1, self.num_v_heads, self.num_h)
         return mixed_qkv, gate, decay, beta
 
     def _finish(self, core: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
