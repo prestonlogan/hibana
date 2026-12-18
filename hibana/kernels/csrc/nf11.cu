@@ -335,12 +335,15 @@ torch::Tensor nf11_gemv(
   const auto* rp = reinterpret_cast<const uint32_t*>(seg_esc.data_ptr<int32_t>());
   auto* op = reinterpret_cast<uint16_t*>(out.data_ptr<at::BFloat16>());
   const uint32_t eb = static_cast<uint32_t>(e_base);
-  if (M <= 4) {
+  if (M <= 12 && (M <= 4 || M == 6 || M == 8 || M == 12)) {
     switch (M) {
       case 1: launch_split<1>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
       case 2: launch_split<2>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
       case 3: launch_split<3>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
       case 4: launch_split<4>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
+      case 6: launch_split<6>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
+      case 8: launch_split<8>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
+      case 12: launch_split<12>(xp, pp, ep, rp, op, N, K, n_segs, eb, stream); break;
     }
   } else if (M <= 16) {
     dim3 grid((N + 31) / 32);

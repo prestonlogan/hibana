@@ -81,6 +81,41 @@ __device__ __forceinline__ void dot32_multi2(
   a1 += s1 * scale;
 }
 
+
+__device__ __forceinline__ void dot32_multi3(
+    const uint4 w4, float scale,
+    const uint4* __restrict__ xp0, const uint4* __restrict__ xp1, const uint4* __restrict__ xp2,
+    float& a0, float& a1, float& a2) {
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+  const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const Unpacked8 u = unpack8_e2m1(ws[j]);
+    s0 += dot8_unpacked(u, xp0[j]);
+    s1 += dot8_unpacked(u, xp1[j]);
+    s2 += dot8_unpacked(u, xp2[j]);
+  }
+  a0 += s0 * scale; a1 += s1 * scale; a2 += s2 * scale;
+}
+
+__device__ __forceinline__ void dot32_multi4_exact(
+    const uint4 w4, float scale,
+    const uint4* __restrict__ xp0, const uint4* __restrict__ xp1,
+    const uint4* __restrict__ xp2, const uint4* __restrict__ xp3,
+    float& a0, float& a1, float& a2, float& a3) {
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const Unpacked8 u = unpack8_e2m1(ws[j]);
+    s0 += dot8_unpacked(u, xp0[j]);
+    s1 += dot8_unpacked(u, xp1[j]);
+    s2 += dot8_unpacked(u, xp2[j]);
+    s3 += dot8_unpacked(u, xp3[j]);
+  }
+  a0 += s0 * scale; a1 += s1 * scale; a2 += s2 * scale; a3 += s3 * scale;
+}
+
 __device__ __forceinline__ void dot32_multi4(
     const uint4 w4, float scale,
     const uint4* __restrict__ xp0, const uint4* __restrict__ xp1,
@@ -216,7 +251,58 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
     return;
   }
 
-  // General case cnt >= 3: process 4 pairs at a time in registers (zero local memory spill!)
+  if (cnt == 3) {
+    const int p0 = up_base[0], p1 = up_base[1], p2 = up_base[2];
+    const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
+    const uint4* x1 = reinterpret_cast<const uint4*>(x + (int64_t)(p1 / topk) * 768);
+    const uint4* x2 = reinterpret_cast<const uint4*>(x + (int64_t)(p2 / topk) * 768);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 3; ++step) {
+      const int blk = sub_lane + step * 8;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi3(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, a0, a1, a2);
+    }
+    a0 += __shfl_down_sync(0xffffffffu, a0, 4, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 2, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 1, 8);
+    a1 += __shfl_down_sync(0xffffffffu, a1, 4, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 2, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 1, 8);
+    a2 += __shfl_down_sync(0xffffffffu, a2, 4, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 2, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 1, 8);
+    if (sub_lane == 0) {
+      inter[(int64_t)p0 * N + row] = apply_clamped_relu2(a0, clamp_scale, inv_clamp);
+      inter[(int64_t)p1 * N + row] = apply_clamped_relu2(a1, clamp_scale, inv_clamp);
+      inter[(int64_t)p2 * N + row] = apply_clamped_relu2(a2, clamp_scale, inv_clamp);
+    }
+    return;
+  }
+
+  if (cnt == 4) {
+    const int p0 = up_base[0], p1 = up_base[1], p2 = up_base[2], p3 = up_base[3];
+    const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
+    const uint4* x1 = reinterpret_cast<const uint4*>(x + (int64_t)(p1 / topk) * 768);
+    const uint4* x2 = reinterpret_cast<const uint4*>(x + (int64_t)(p2 / topk) * 768);
+    const uint4* x3 = reinterpret_cast<const uint4*>(x + (int64_t)(p3 / topk) * 768);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 3; ++step) {
+      const int blk = sub_lane + step * 8;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi4_exact(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, x3 + blk * 4, a0, a1, a2, a3);
+    }
+    a0 += __shfl_down_sync(0xffffffffu, a0, 4, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 2, 8); a0 += __shfl_down_sync(0xffffffffu, a0, 1, 8);
+    a1 += __shfl_down_sync(0xffffffffu, a1, 4, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 2, 8); a1 += __shfl_down_sync(0xffffffffu, a1, 1, 8);
+    a2 += __shfl_down_sync(0xffffffffu, a2, 4, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 2, 8); a2 += __shfl_down_sync(0xffffffffu, a2, 1, 8);
+    a3 += __shfl_down_sync(0xffffffffu, a3, 4, 8); a3 += __shfl_down_sync(0xffffffffu, a3, 2, 8); a3 += __shfl_down_sync(0xffffffffu, a3, 1, 8);
+    if (sub_lane == 0) {
+      inter[(int64_t)p0 * N + row] = apply_clamped_relu2(a0, clamp_scale, inv_clamp);
+      inter[(int64_t)p1 * N + row] = apply_clamped_relu2(a1, clamp_scale, inv_clamp);
+      inter[(int64_t)p2 * N + row] = apply_clamped_relu2(a2, clamp_scale, inv_clamp);
+      inter[(int64_t)p3 * N + row] = apply_clamped_relu2(a3, clamp_scale, inv_clamp);
+    }
+    return;
+  }
+
+  // General case cnt >= 5: process 4 pairs at a time in registers
   for (int c0 = 0; c0 < cnt; c0 += 4) {
     const int valid = (cnt - c0) < 4 ? (cnt - c0) : 4;
     const int p0 = up_base[c0];
@@ -315,6 +401,63 @@ __global__ __launch_bounds__(256) void mxfp4_down_kernel(
     if (lane == 0) {
       pair_out[(int64_t)p0 * N + row] = acc0 * flat_w[p0];
       pair_out[(int64_t)p1 * N + row] = acc1 * flat_w[p1];
+    }
+    return;
+  }
+
+  if (cnt == 3) {
+    const int p0 = up_base[0], p1 = up_base[1], p2 = up_base[2];
+    const uint4* x0 = reinterpret_cast<const uint4*>(inter + (int64_t)p0 * 4096);
+    const uint4* x1 = reinterpret_cast<const uint4*>(inter + (int64_t)p1 * 4096);
+    const uint4* x2 = reinterpret_cast<const uint4*>(inter + (int64_t)p2 * 4096);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int blk = lane + step * 32;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi3(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, a0, a1, a2);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      a0 += __shfl_down_sync(0xffffffffu, a0, o);
+      a1 += __shfl_down_sync(0xffffffffu, a1, o);
+      a2 += __shfl_down_sync(0xffffffffu, a2, o);
+    }
+    if (lane == 0) {
+      pair_out[(int64_t)p0 * N + row] = a0 * flat_w[p0];
+      pair_out[(int64_t)p1 * N + row] = a1 * flat_w[p1];
+      pair_out[(int64_t)p2 * N + row] = a2 * flat_w[p2];
+    }
+    return;
+  }
+
+  if (cnt == 4) {
+    const int p0 = up_base[0], p1 = up_base[1], p2 = up_base[2], p3 = up_base[3];
+    const uint4* x0 = reinterpret_cast<const uint4*>(inter + (int64_t)p0 * 4096);
+    const uint4* x1 = reinterpret_cast<const uint4*>(inter + (int64_t)p1 * 4096);
+    const uint4* x2 = reinterpret_cast<const uint4*>(inter + (int64_t)p2 * 4096);
+    const uint4* x3 = reinterpret_cast<const uint4*>(inter + (int64_t)p3 * 4096);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int blk = lane + step * 32;
+      const uint4 w4 = __ldcs(w_row + blk);
+      const float scale = __int_as_float(static_cast<int32_t>(__ldg(s_row + blk)) << 23);
+      dot32_multi4_exact(w4, scale, x0 + blk * 4, x1 + blk * 4, x2 + blk * 4, x3 + blk * 4, a0, a1, a2, a3);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      a0 += __shfl_down_sync(0xffffffffu, a0, o);
+      a1 += __shfl_down_sync(0xffffffffu, a1, o);
+      a2 += __shfl_down_sync(0xffffffffu, a2, o);
+      a3 += __shfl_down_sync(0xffffffffu, a3, o);
+    }
+    if (lane == 0) {
+      pair_out[(int64_t)p0 * N + row] = a0 * flat_w[p0];
+      pair_out[(int64_t)p1 * N + row] = a1 * flat_w[p1];
+      pair_out[(int64_t)p2 * N + row] = a2 * flat_w[p2];
+      pair_out[(int64_t)p3 * N + row] = a3 * flat_w[p3];
     }
     return;
   }
