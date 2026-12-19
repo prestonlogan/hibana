@@ -115,10 +115,27 @@ class Target:
     # How the chat API frames a conversation: "qwen" (<think> and <tool_call> text tags) or "inkling" (message and
     # content tokens; api/parsers/inkling.py).
     chat_format: str = "qwen"
+    # The snapshot's subfolder holding tokenizer.json and chat_template.jinja ("": its root). Qwen4 ships its Jinja
+    # template and `tokenizers` vocabulary in tokenizer-compat/ beside its own Python encoder.
+    tokenizer_dir: str = ""
+    # Client effort levels onto this template's reasoning_effort when its levels differ from the Qwen3.8 templates'
+    # (api/validation._EFFORT): (client level, template level) pairs.
+    template_efforts: tuple[tuple[str, str], ...] = ()
+    # Added tokens decoded as text although the vocabulary marks them special (`SnapshotTokenizer`).
+    text_tokens: tuple[str, ...] = ()
+    # What a block drafter reads at each tapped layer: "stream_mean", the mean of the layer's output streams (Flash-Next's
+    # DFlash2), or "attn_input", the next layer's attention input (the hyper-connection's mix; Qwen4's DFlash2)
+    draft_features: str = "stream_mean"
     # Attention layers that attend only the last `sliding_window` keys (the query's own included): their K/V live in a
     # pool of their own that keeps only the windows still needed (`KvPool`).
     window_layer_ids: tuple[int, ...] = ()
     sliding_window: int = 0
+    # The code the Flash-Next model serves the checkpoint's vision tower with (engine/contracts.VisionEncoder):
+    # "qwen_vision" (the Qwen3.8 tower, model/qwen_vision.py) or "qwen4" (the same tower in its reference's BF16
+    # arithmetic, model/qwen4/vision.py).
+    vision_tower: str = "qwen_vision"
+    # Ranks sharing each KV head when tensor-parallel size exceeds num_kv_heads (e.g. Flash-Next 2 KV heads at TP=4).
+    kv_head_repeat: int = 1
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -127,12 +144,20 @@ class Target:
     def shard(self, size: int) -> Target:
         """One tensor-parallel rank's share of `size`: attention and linear-attention heads and the MLP widths
         (dense, routed experts', shared expert's) are per rank (what its pools, kernels and graphs size from); the
-        hidden size, the vocabulary, the expert count and the indexer stay whole."""
+        hidden size, the vocabulary, the expert count and the indexer stay whole. When `size` exceeds `num_kv_heads`,
+        each KV head is replicated across `size // num_kv_heads` ranks so every rank keeps one KV head for its queries."""
         if size == 1:
             return self
-        split = ("num_attention_heads", "num_kv_heads", "linear_num_key_heads", "linear_num_value_heads",
+        split = ("num_attention_heads", "linear_num_key_heads", "linear_num_value_heads",
                  "intermediate_size", "moe_intermediate_size", "shared_expert_intermediate_size")
-        return replace(self, **{name: div_even(getattr(self, name), size) for name in split if getattr(self, name)})
+        updates = {name: div_even(getattr(self, name), size) for name in split if getattr(self, name)}
+        if self.num_kv_heads >= size:
+            updates["num_kv_heads"] = div_even(self.num_kv_heads, size)
+            updates["kv_head_repeat"] = 1
+        else:
+            updates["kv_head_repeat"] = div_even(size, self.num_kv_heads)
+            updates["num_kv_heads"] = 1
+        return replace(self, **updates)
 
     # ---- derived geometry ----
     @property
@@ -208,6 +233,16 @@ class Target:
         if not root:
             raise FileNotFoundError("set HIBANA_HF_CACHE (or HF_HOME) to the model cache")
         return Path(root)
+
+    def tokenizer(self, snap: Path):
+        """The snapshot's tokenizer as this target serves it (its tokenizer folder, protocol tags decoded as text)."""
+        from hibana.tokenizer import SnapshotTokenizer
+        return SnapshotTokenizer(snap / self.tokenizer_dir, self.text_tokens)
+
+    def chat_template(self, snap: Path):
+        """The snapshot's chat template as this target renders it (its variables, chat format and effort levels)."""
+        from hibana.api.chat_template import ChatTemplate
+        return ChatTemplate(snap / self.tokenizer_dir, self.template_defaults, self.chat_format, self.template_efforts)
 
     def snapshot_dir(self, cache_dir: str | os.PathLike | None = None) -> Path:
         """Return the pinned snapshot directory or raise if it is incomplete."""
@@ -435,7 +470,31 @@ def _inkling() -> Target:
 
 
 INKLING = _inkling()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING)}
+
+
+def _qwen4() -> Target:
+    from hibana.model.qwen4 import config as c
+    # Flash-Next's architecture at a smaller size: the same blocks (Gated DeltaNet, sparse attention, hyper-connections,
+    # PLE, MTP), so the Flash-Next model code serves it with this geometry.
+    return replace(FLASHNEXT, name="qwen4", cache_env="HIBANA_HF_CACHE", vision_tower="qwen4",
+                   model_id=c.MODEL_ID, model_revision=c.MODEL_REVISION, model_cache_key=c.MODEL_CACHE_KEY,
+                   architecture=c.MODEL_ARCHITECTURE, hidden_size=c.HIDDEN_SIZE, num_layers=c.NUM_LAYERS,
+                   layer_types=c.LAYER_TYPES, num_attention_heads=c.NUM_ATTENTION_HEADS, num_kv_heads=c.NUM_KV_HEADS,
+                   head_dim=c.HEAD_DIM, linear_num_value_heads=c.LINEAR_NUM_VALUE_HEADS,
+                   max_position_embeddings=c.MAX_POSITION_EMBEDDINGS, weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES,
+                   prefill_chunk=c.PREFILL_CHUNK, solo_prefill_chunk=c.SOLO_PREFILL_CHUNK,
+                   num_experts=c.NUM_EXPERTS, experts_per_token=c.EXPERTS_PER_TOKEN,
+                   moe_intermediate_size=c.MOE_INTERMEDIATE_SIZE,
+                   shared_expert_intermediate_size=c.SHARED_EXPERT_INTERMEDIATE_SIZE,
+                   hc_lowrank=c.HC_LOWRANK, ple_embed_dim=c.PLE_EMBED_DIM,
+                   w3_repo=c.W3_REPO, w3_revision=c.W3_REVISION, tokenizer_dir=c.TOKENIZER_DIR,
+                   template_efforts=tuple(c.TEMPLATE_EFFORTS.items()), text_tokens=c.TEXT_TOKENS,
+                   draft_features=c.DRAFT_FEATURES,
+                   draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()))
+
+
+QWEN4 = _qwen4()
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, NEMOTRON_BOLT, INKLING, QWEN4)}
 DEFAULT_TARGET = QWEN38
 
 

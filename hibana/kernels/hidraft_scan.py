@@ -1,4 +1,4 @@
-"""Far pages for the DFlash2 draft, for every request of a round at once (proposers/parallel.py).
+"""HiDraft's page pick for the DFlash2 draft, for every request of a round at once (proposers/parallel.py).
 
 `page_mass`: where the target looks. mass[request, page] = sum over heads and a request's kept queries of
 softmax_j(q . k_j / sqrt(d)) over the page's keys, each query's softmax taken over the cached keys at or before its own

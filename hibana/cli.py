@@ -5,7 +5,9 @@
     hibana serve nemotron            # Nemotron-3.5-Super (120B-A12B, NVFP4) on :30005, one Spark
     hibana serve bolt                # Nemotron-3.5-Bolt (74B-A9B, packed) on :30006, one Spark
     hibana serve inkling             # Inkling-2-Mini (26B-A3.4B, looped) on :30007, one Spark
+    hibana serve qwen4               # Qwen4-35B-A3B on :30008, one Spark
     hibana serve 27b --tp 2          # tensor-parallel on two DGX Sparks
+    hibana serve bolt --dp 4         # a copy on each of four DGX Sparks behind one endpoint
     hibana chat                      # chat with whichever target is serving
     hibana launch claude             # Claude Code (or opencode, aider) set up for the serving target
     hibana status | stop | logs
@@ -24,11 +26,12 @@ import os
 import sys
 from pathlib import Path
 
+from hibana.engine.config import FORMER_NAMES
 from hibana.launch.settings import LEGACY_PREFIX, PROFILE_NAMES, TARGET_CHOICES, legacy_names
 
 PROFILE_HELP = {"exact": "the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)",
                 "fast": "the default: every measured speed option, lossy ones included (docs/operations.md#serving-profiles)",
-                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16; Bolt as fast) for evals and many agents"}
+                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64; Bolt as fast) for evals and many agents"}
 
 
 def add_engine_args(p: argparse.ArgumentParser) -> None:
@@ -84,6 +87,7 @@ def run_engine(args, parser) -> int:
     """Serve with explicit settings; whatever is not given resolves as `hibana serve` would (the environment holds the rest)."""
     from hibana import target as targets
     from hibana.distributed import broadcast_pyobj, close_distributed, init_distributed
+    from hibana.engine.config import rehome
     from hibana.engine import config as engine_config
     from hibana.proposers.factory import MAX_DEPTHS
 
@@ -102,6 +106,11 @@ def run_engine(args, parser) -> int:
             parser.error("HIBANA_TP_ALLREDUCE must be rdma or nccl")
         init_distributed(args.tp_rank, args.tp, args.tp_address, cfg.tp_allreduce)
         cfg = broadcast_pyobj(cfg)  # every rank serves with the primary's environment, not its own
+        primary_home, home = broadcast_pyobj(str(Path.home())), str(Path.home())
+        cfg = cfg.remap_home(primary_home, home)
+        for attr in ("traces", "draft"):
+            if isinstance(getattr(args, attr, None), str):
+                setattr(args, attr, rehome(getattr(args, attr), primary_home, home))
     if args.spec is None:
         env = cfg.spec
         args.spec = int(env) if env not in (None, "", "auto") else {"mtp": 3}.get(args.proposer, MAX_DEPTHS[args.proposer])
@@ -139,11 +148,11 @@ def run_engine(args, parser) -> int:
         parser.error("Bolt has no in-checkpoint MTP; use LiLiCorr DFlash2 at depth 1..7, or --spec 0")
     if args.tp > 1:
         family = targets.get(target).family
-        if family not in ("qwen38", "flashnext"):
-            parser.error("tensor parallel serves the 27B and Flash-Next")
+        if family not in ("qwen38", "flashnext", "nemotron"):
+            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and Bolt (Inkling serves on one Spark)")
         if family == "qwen38" and args.spec and args.proposer == "mtp":
             parser.error("the 27B serves tensor-parallel with DFlash2, not MTP")
-        if family == "flashnext" and args.spec and args.proposer == "dflash2":
+        if target == "flashnext" and args.spec and args.proposer == "dflash2":
             parser.error("Flash-Next serves DFlash2 on one Spark: serve MTP tensor-parallel")
     # One configuration for the process: the environment with the command line applied.
     engine_config.install(cfg.replace(spec=str(args.spec), proposer=args.proposer, traces=traces, traces_max_mib=max_mib, draft_dir=draft_dir,
@@ -166,7 +175,7 @@ def engine_parser() -> argparse.ArgumentParser:
     return p
 
 
-def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt) or inkling (Inkling-2-Mini)") -> None:
+def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini) or qwen4 (Qwen4-35B-A3B)") -> None:
     p.add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET", help=help)
 
 
@@ -175,12 +184,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p = sub.add_parser("serve", help="serve a model (in the foreground; --detach for a background service)")
-    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt) or inkling (Inkling-2-Mini); default: HIBANA_TARGET")
+    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini) or qwen4 (Qwen4-35B-A3B); default: HIBANA_TARGET")
     g = p.add_mutually_exclusive_group()
     for name in PROFILE_NAMES:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
-    p.add_argument("--tp", type=int, choices=(1, 2), default=1, help="2: tensor-parallel on two DGX Sparks (docs/tensor-parallel.md)")
+    p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
+    p.add_argument("--dp", type=int, default=1, help="N: data parallel, a copy on each of N DGX Sparks behind one endpoint (docs/data-parallel.md)")
     p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30006 for Bolt, 30007 for Inkling")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144)")
@@ -251,7 +261,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", choices=["prefill", "decode", "both"], default="both")
     p.add_argument("--top", type=int, default=30)
     for name, module in (("tp-comm", "profiling.tp_comm"), ("tp-draft-head", "profiling.tp_draft_head")):
-        p = dsub.add_parser(name, help=f"two Sparks: {module} on both ranks")
+        p = dsub.add_parser(name, help=f"tensor-parallel Sparks: {module} on all ranks")
+        p.add_argument("--tp", type=int, choices=(2, 4), default=2, help="number of Sparks (2 or 4)")
         p.add_argument("args", nargs=argparse.REMAINDER)
         p.set_defaults(module=module)
 
@@ -261,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if any(k.startswith(LEGACY_PREFIX) for k in os.environ):
+    if any(k.startswith(LEGACY_PREFIX) or k in FORMER_NAMES for k in os.environ):
         # the settings' former names: read as HIBANA_*, here and in every process this one starts
         os.environ.update(legacy_names(os.environ))
     parser = build_parser()
@@ -344,5 +355,5 @@ def dev(args, parser) -> int:
         from hibana.launch import tp
         from hibana.launch.settings import resolve
 
-        return tp.diagnostic(args.module, args.args, resolve("27b"))
+        return tp.diagnostic(args.module, args.args, resolve("27b"), tp=args.tp)
     return 2

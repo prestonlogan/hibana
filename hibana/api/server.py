@@ -68,6 +68,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     default_effort = current().reasoning_effort  # HIBANA_REASONING_EFFORT: requests that set neither thinking nor an effort
     markers = media.Markers(tok, vision) if vision is not None else None
     chat_format = getattr(tmpl, "chat_format", "qwen")  # how the target frames a turn (`Target.chat_format`)
+    efforts = getattr(tmpl, "efforts", None)  # the template's own effort levels (`Target.template_efforts`)
 
     def chat_detok(stop) -> Detokenizer:
         """A chat reply's detokenizer: Inkling frames its turn with special tokens the parser reads as text."""
@@ -133,7 +134,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             async for event in events:
                 yield event
         finally:
-            engine.cancel(ticket)
+            engine.cancel(ticket, "disconnected")  # a no-op once the request finished
 
     async def _collect(ticket: Ticket, detok: Detokenizer, http: HttpRequest | None) -> tuple[list[int], str, str]:
         """Drain a ticket to completion. Returns (ids, text, finish_reason)."""
@@ -141,7 +142,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         reason = ""
         while True:
             if http is not None and await http.is_disconnected():
-                engine.cancel(ticket)
+                engine.cancel(ticket, "disconnected")
                 return ids, detok.text, "cancelled"
             try:
                 new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -155,7 +156,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             ids += new
             detok.update(ids)
             if detok.stopped:
-                engine.cancel(ticket)
+                engine.cancel(ticket, "stop")
                 return ids, detok.text, "stop"
             if finished:
                 return ids, detok.text, reason
@@ -197,7 +198,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         buffered_tool = ""
         while True:
             if await http.is_disconnected():
-                engine.cancel(ticket)
+                engine.cancel(ticket, "disconnected")
                 return
             try:
                 new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -208,7 +209,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             out += new
             delta_text = detok.update(out)
             if detok.stopped:
-                engine.cancel(ticket)
+                engine.cancel(ticket, "stop")
                 finished, reason = True, "stop"
             r_delta, c_delta = rp.feed(delta_text)
             if finished:
@@ -268,8 +269,29 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     @app.post("/v1/tokenize")
     @app.post("/tokenize")
     async def tokenize(body: dict):
-        text = body.get("prompt") if body.get("prompt") is not None else body.get("text", "")
-        ids = tok.encode(text)
+        """vLLM's two forms: `prompt` (or SGLang's `text`, llama.cpp's `content`) is encoded as is; `messages` is
+        rendered with the chat template first, as /v1/chat/completions would (vLLM adds the generation prompt by
+        default too). A body with neither is a 400, not a count of 0 for an empty string."""
+        if body.get("messages") is not None:
+            messages = body["messages"]
+            if not isinstance(messages, list) or not messages:
+                raise InvalidRequest("messages must be a non-empty list")
+            kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
+            if body.get("add_generation_prompt") is not None:
+                if not isinstance(body["add_generation_prompt"], bool):
+                    raise InvalidRequest("add_generation_prompt must be a boolean")
+                kwargs["add_generation_prompt"] = body["add_generation_prompt"]
+            tools = None if body.get("tool_choice") == "none" else body.get("tools")  # as /v1/chat/completions renders
+            try:
+                ids, _, _, _ = await _chat_prompt(_text_only(messages, images=vision is not None), tools,
+                                                  thinking, kwargs, boundary=False, decode=False)
+            except TemplateError as exc:
+                raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
+        else:
+            text = next((body[k] for k in ("prompt", "text", "content") if body.get(k) is not None), None)
+            if not isinstance(text, str):
+                raise InvalidRequest("tokenize needs a string `prompt` (or `text`, `content`) or a `messages` list")
+            ids = tok.encode(text)
         return {"tokens": ids, "count": len(ids), "max_model_len": describe.get("context_length", targets.DEFAULT_TARGET.context_length)}
 
     # ---- /generate (SGLang style) ----
@@ -317,7 +339,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 out: list[int] = []
                 while True:
                     if await http.is_disconnected():
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "disconnected")
                         break
                     try:
                         new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -329,7 +351,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     out += new
                     detok.update(out)
                     if detok.stopped:
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "stop")
                         finished, reason = True, "stop"
                     yield f"data: {json.dumps({'text': detok.text, 'output_ids': out, 'meta_info': meta(len(out), reason if finished else None)})}\n\n"
                     if finished:
@@ -372,7 +394,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 sent_prompt_ids = False
                 while True:
                     if await http.is_disconnected():
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "disconnected")
                         break
                     try:
                         new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -384,7 +406,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     out += new
                     delta = detok.update(out)
                     if detok.stopped:
-                        engine.cancel(ticket)
+                        engine.cancel(ticket, "stop")
                         finished, reason = True, "stop"
                     chunk = {"id": cid, "object": "text_completion", "created": created, "model": response_model,
                              "choices": [{"index": 0, "text": delta, "finish_reason": reason if finished else None}]}
@@ -415,7 +437,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if not messages:
             raise HTTPException(400, "messages required")
         messages = _text_only(messages, images=vision is not None)
-        kwargs, thinking = _template_kwargs(body, default_effort)
+        kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
         tools = None if body.get("tool_choice") == "none" else body.get("tools")  # "none": generate without tool schemas
         messages, stopped = _guard(messages, body)
         if stopped is not None:
@@ -560,10 +582,11 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                                                                                     list[int], bool, int, tuple]:
         req = messages_api.parse_request(body, images=vision is not None)
         req.messages, req.stopped = _guard(req.messages, body)
-        kwargs, thinking = _template_kwargs(body, default_effort, req.thinking)
+        kwargs, thinking = _template_kwargs(body, default_effort, req.thinking, efforts)
         tools = None if choice == "none" else req.tools
         try:
-            ids, in_reasoning, at, prompt_media = await _chat_prompt(req.messages, tools, thinking, kwargs, boundary, decode)
+            ids, in_reasoning, at, prompt_media = await _chat_prompt(
+                req.messages, messages_api.shown_tools(tools, req.deferred), thinking, kwargs, boundary, decode)
         except TemplateError as exc:
             raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
         return req, tools, ids, in_reasoning, at, prompt_media
@@ -595,7 +618,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             raise InvalidRequest(f"prompt is too long: {len(ids)} tokens > {limit - 1} maximum")
         if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool):
             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
-        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
+        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "min_p", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
         # Anthropic's default temperature. top_p 0.95 and top_k 20 are Hibana's defaults, not every checkpoint's
         # generation_config: the fused sampled verify needs a top_k. Claude Code sends no sampling fields; greedy
         # thinking looped to max_tokens in its sessions.
@@ -851,8 +874,7 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     from hibana.engine.executor import Executor
     from hibana.engine.scheduler import SchedulerConfig
     snap = served.snapshot_dir()
-    tok = SnapshotTokenizer(snap)
-    tmpl = ChatTemplate(snap, served.template_defaults, served.chat_format)
+    tok, tmpl = served.tokenizer(snap), served.chat_template(snap)
     log(f"loading {served.name}: {served.model_id}@{served.model_revision[:8]}")
     model = targets.load_model(served, snap, log=log)
     from hibana.engine.config import current
@@ -881,7 +903,8 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     if traces:
         from hibana.engine.traces import TraceSink
 
-        sink = TraceSink(traces, max_bytes=traces_max_mib * 2**20)
+        call = tok.encode(TOOL_CALL_START)
+        sink = TraceSink(traces, max_bytes=traces_max_mib * 2**20, tool_call_id=call[0] if len(call) == 1 else None)
         sched.sink = sink
         log(f"recording opt-in request traces under {sink.directory} (cap {traces_max_mib} MiB)")
     if current().w3_warning:

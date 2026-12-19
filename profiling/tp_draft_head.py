@@ -44,15 +44,17 @@ def timed(graph, iters=200) -> float:
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--tp", type=int, default=2)
     parser.add_argument("--tp-address", required=True)
     parser.add_argument("--tp-rank", type=int, required=True)
     args = parser.parse_args()
-    distributed.init_distributed(args.tp_rank, 2, args.tp_address)
+    from hibana.engine.config import current
+    distributed.init_distributed(args.tp_rank, args.tp, args.tp_address, current().tp_allreduce)
     primary = args.tp_rank == 0
     torch.manual_seed(0)
     weight = (torch.randn(VOCAB, HIDDEN, device="cuda") * 0.02).to(torch.bfloat16)
     whole = TrunkLinear.from_bf16(weight, "fp8")
-    part = TrunkLinear.from_bf16(weight, "fp8", ColumnParallel((VOCAB // 2,)))
+    part = TrunkLinear.from_bf16(weight, "fp8", ColumnParallel((VOCAB // args.tp,)))
     del weight
     heads = {
         "fp8": (TargetHead(whole), VocabParallelHead(part, "fp8")),

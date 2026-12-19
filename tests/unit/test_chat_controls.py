@@ -282,3 +282,54 @@ def test_the_servers_effort_is_fixed_at_app_creation_and_reaches_every_templated
     assert off['enable_thinking'] is False and 'reasoning_effort' not in off
     on = asyncio.run(scenario({'reasoning_effort': 'low'}))
     assert on['enable_thinking'] is True and on['reasoning_effort'] == 'low'
+
+
+@pytest.mark.parametrize("effort,want", [("minimal", "low"), ("low", "low"), ("medium", "low"), ("high", "high"),
+                                         ("xhigh", "xhigh"), ("max", "xhigh")])
+def test_a_template_with_its_own_effort_levels_gets_them(effort, want):
+    """Qwen4's template reads xhigh, high, low and off (`Target.template_efforts`): no medium, high its default."""
+    from hibana.api.validation import _template_kwargs
+    from hibana.target import QWEN4
+    efforts = dict(QWEN4.template_efforts)
+    assert _template_kwargs({"reasoning_effort": effort}, efforts=efforts) == ({"reasoning_effort": want}, True)
+    assert _template_kwargs({"reasoning_effort": "none"}, efforts=efforts) == ({}, False)
+    assert _template_kwargs({"reasoning_effort": effort}) == ({"reasoning_effort": {"medium": "medium", "high": "xhigh",
+                                                                                  "max": "xhigh"}.get(effort, want)}, True)
+
+
+def test_a_template_with_its_own_effort_levels_reads_the_template_kwargs_effort_too():
+    """Qwen4's template raises on a level it does not know and on a level beside thinking off: chat_template_kwargs'
+    reasoning_effort goes through the same mapping, and "off" there is thinking off."""
+    from hibana.api.validation import _template_kwargs
+    from hibana.target import QWEN4
+    efforts = dict(QWEN4.template_efforts)
+    kwargs = lambda **k: _template_kwargs({"chat_template_kwargs": k}, efforts=efforts)  # noqa: E731
+    assert kwargs(reasoning_effort="off") == ({}, False)
+    assert kwargs(reasoning_effort="medium") == ({"reasoning_effort": "low"}, True)
+    assert kwargs(reasoning_effort="xhigh") == ({"reasoning_effort": "xhigh"}, True)
+    assert kwargs(reasoning_effort="off", enable_thinking=True) == ({}, True)  # the switch decides; the template's default level
+    assert kwargs(reasoning_effort="high", enable_thinking=False) == ({}, False)
+    # the other templates keep chat_template_kwargs' reasoning_effort as sent
+    assert _template_kwargs({"chat_template_kwargs": {"reasoning_effort": "off"}}) == ({"reasoning_effort": "off"}, True)
+
+
+def test_tokenize_counts_every_body_form_and_refuses_an_empty_one():
+    """vLLM's `prompt` and `messages` forms, SGLang's `text`, llama.cpp's `content` (#40: a `messages` body counted 0)."""
+    async def scenario():
+        tok = SimpleNamespace(encode=Mock(side_effect=lambda text: list(range(len(text.split())))))
+        template = SimpleNamespace(render=Mock(return_value='<|im_start|>user hi there<|im_end|> <|im_start|>assistant'))
+        app = create_app(SimpleNamespace(), tok, template, {'context_length': 1000})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            for key in ('prompt', 'text', 'content'):
+                response = await client.post('/tokenize', json={key: 'one two three'})
+                assert response.json() == {'tokens': [0, 1, 2], 'count': 3, 'max_model_len': 1000}, key
+            body = {'model': 'm', 'messages': [{'role': 'user', 'content': 'hi there'}], 'add_generation_prompt': False}
+            response = await client.post('/v1/tokenize', json=body)
+            assert response.status_code == 200 and response.json()['count'] == 4
+            assert template.render.call_args.kwargs['add_generation_prompt'] is False
+            await client.post('/tokenize', json={**body, 'tools': [{'type': 'function'}], 'tool_choice': 'none'})
+            assert template.render.call_args.kwargs['tools'] is None  # chat renders no tools for tool_choice none
+            for bad in ({}, {'model': 'm'}, {'messages': []}, {'prompt': [1, 2]}, {**body, 'add_generation_prompt': 'false'}):
+                response = await client.post('/tokenize', json=bad)
+                assert response.status_code == 400 and response.json()['error']['type'] == 'invalid_request_error', bad
+    asyncio.run(scenario())

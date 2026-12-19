@@ -91,12 +91,13 @@ def test_ssd_identity_separates_bf16_and_fp8_experts():
     assert root_hash(fp8) != root_hash(ex._cache_identity())
 
 
-def test_bolt_rejects_unsupported_drafter_and_parallelism(tmp_path):
+def test_bolt_rejects_mtp_and_serves_tensor_parallel(tmp_path):
     env = {"HOME": str(tmp_path), "HIBANA_CONFIG_FILE": str(tmp_path / "none")}
     with pytest.raises(ValueError, match="no in-checkpoint MTP"):
         settings.resolve("bolt", env=env, overrides={"HIBANA_SPEC": "3", "HIBANA_PROPOSER": "mtp"})
-    with pytest.raises(ValueError, match="one Spark"):
-        settings.resolve("bolt", env=env, tp=2)
+    for size in (2, 4):  # its LiLiCorr DFlash2 drafter and FP8 K/V, as on one Spark
+        s = settings.resolve("bolt", env=env, tp=size)
+        assert s.proposer == "dflash2" and s.get("HIBANA_KV_FORMAT", "fp8") == "fp8"
 
 
 def test_bolt_lilicorr_depth_limits_and_plain_decode(tmp_path):

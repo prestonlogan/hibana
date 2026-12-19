@@ -40,10 +40,14 @@ class NemotronMtpHead(MtpLayer):
     DRAFT_HEADS = True  # set_draft_head: a 2/3-bit shortlist over the FP8 head
 
     def __init__(self, w, device: torch.device, model, num_pages: int, padding_rows: int = 0):
-        t = self.target = model.target
+        # Tensor parallel: the head is computed whole on every rank (the whole geometry, every expert) and drafts through
+        # the target's vocabulary-parallel lm_head (`VocabParallelHead`: each rank reads its rows).
+        t = self.target = getattr(model, "full_target", model.target)
+        self.tensor_parallel = t is not model.target
         self.embed, self.lm_head = model.embed, model.lm_head
-        from hibana.proposers.draft_head import TargetHead
-        self.draft_head = TargetHead(self.lm_head)  # replaced by set_draft_head
+        from hibana.proposers.draft_head import TargetHead, VocabParallelHead
+        # replaced by set_draft_head
+        self.draft_head = VocabParallelHead(self.lm_head) if self.tensor_parallel else TargetHead(self.lm_head)
         self.hidden_width = t.hidden_size
         eps = t.rms_norm_eps
         g = lambda name: w.get(f"{PREFIX}.{name}").to(device)  # noqa: E731
@@ -54,9 +58,9 @@ class NemotronMtpHead(MtpLayer):
         self.moe_norm = RMSNorm(g("1.norm.weight"), eps)
         self.final_norm = RMSNorm(g("1.final_layernorm.weight"), eps)
         calibrated = getattr(model, "w3_experts", None)  # the target's 3-bit experts' checkpoint, when it serves one
-        w3 = (load_latent_experts(calibrated, "mtp", t, device)
+        w3 = (load_latent_experts(calibrated, "mtp", t, device, parallel=False)
               if calibrated is not None and "mtp.experts.w1" in calibrated.weights else None)
-        self.moe = NemotronMoe(w, f"{PREFIX}.1.mixer", device, t, w3=w3)
+        self.moe = NemotronMoe(w, f"{PREFIX}.1.mixer", device, t, w3=w3, parallel=False)
         self._attention_setup(w, f"{PREFIX}.0.mixer", device, t, None, "fp8", num_pages, padding_rows)
 
     def _attention_setup(self, w, prefix: str, device: torch.device, target, rope, precision: str, num_pages: int,
@@ -107,7 +111,8 @@ class NemotronMtpHead(MtpLayer):
 
     @torch.inference_mode()
     def logits(self, d: torch.Tensor) -> torch.Tensor:
-        return ops.fp8_linear(d, self.lm_head)
+        from hibana.distributed import all_gather
+        return all_gather(ops.fp8_linear(d, self.lm_head))  # the whole vocabulary on every rank
 
     def head_input(self, d: torch.Tensor) -> torch.Tensor:
         return d
@@ -115,5 +120,10 @@ class NemotronMtpHead(MtpLayer):
     def set_draft_head(self, ids: torch.Tensor | None = None, fmt: str = "fp8", rescore: int = 0) -> None:
         """Draft through a head of its own (`proposers/draft_head.py`): these token ids only and/or a 2/3-bit copy whose
         top `rescore` candidates the target's FP8 rows rescore."""
-        from hibana.proposers.draft_head import ShortlistHead
+        from hibana.proposers.draft_head import ShortlistHead, VocabParallelHead
+        if self.tensor_parallel:
+            if ids is not None:
+                raise ValueError("a reduced draft vocabulary (HIBANA_DRAFT_VOCAB) is not served tensor-parallel")
+            self.draft_head = VocabParallelHead(self.lm_head, fmt, rescore)
+            return
         self.draft_head = ShortlistHead(self.lm_head, ids, fmt, rescore)

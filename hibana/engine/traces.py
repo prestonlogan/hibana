@@ -14,6 +14,10 @@ was started with one, and any request can opt out with ``trace: false``.
 With ``HIBANA_TRACE_CONFIDENCE=1`` (sequential MTP drafts), each round record
 also carries the draft's top-1 probability ``p1`` and top-1 minus top-2
 margin ``m`` per drafted position (the input for adaptive depth).
+
+``reason`` is how the request ended, as the client was told: ``stop``, ``length``, ``tool_calls`` (the reply holds
+the target's tool-call token, so also a call the API could not parse), ``disconnected`` (the client went away) or
+``cancelled`` (the server stopped it).
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ DEFAULT_ROTATE_BYTES = 64 * 2**20
 QUEUE_CAPACITY = 4096
 
 
-def _record(req) -> dict:
+def _record(req, tool_call_id: int | None = None) -> dict:
     """Build the trace document for a finished request on the engine thread."""
     now = time.time()
     finish = req.t_finish or time.perf_counter()
@@ -43,7 +47,7 @@ def _record(req) -> dict:
         "id": req.request_id,
         "arrival": now - (finish - req.t_arrival),
         "finish": now,
-        "reason": req.finish_reason,
+        "reason": "tool_calls" if req.finish_reason == "stop" and tool_call_id in req.output_ids else req.finish_reason,
         "prompt_ids": list(req.prompt_ids),
         "output_ids": list(req.output_ids),
         "cached": int(req.prefix_len),
@@ -66,12 +70,13 @@ def _record(req) -> dict:
 
 class TraceSink:
     def __init__(self, directory: str | Path, max_bytes: int = DEFAULT_MAX_BYTES,
-                 rotate_bytes: int = DEFAULT_ROTATE_BYTES):
+                 rotate_bytes: int = DEFAULT_ROTATE_BYTES, tool_call_id: int | None = None):
         if type(max_bytes) is not int or max_bytes < 1 or type(rotate_bytes) is not int or rotate_bytes < 1:
             raise ValueError("trace byte limits must be positive integers")
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes
+        self.tool_call_id = tool_call_id  # the target's tool-call opening token, when it is one token
         self.rotate_bytes = min(rotate_bytes, max_bytes)
         self._queue: queue.Queue = queue.Queue(maxsize=QUEUE_CAPACITY)
         self._current: Path | None = None
@@ -95,7 +100,7 @@ class TraceSink:
         if self.closed:
             return False
         try:
-            self._queue.put_nowait(_record(req))
+            self._queue.put_nowait(_record(req, self.tool_call_id))
         except queue.Full:
             self.dropped += 1
             return False

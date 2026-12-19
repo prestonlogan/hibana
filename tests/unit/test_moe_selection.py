@@ -101,6 +101,7 @@ def _layer(keep=4, budget=64, per_request=12, w3=True):
     layer.router = torch.randn(E, 32, generator=torch.Generator().manual_seed(1)).bfloat16()
     layer.topk, layer.keep, layer.budget, layer.per_request = K, keep, budget, per_request
     layer.w3 = SimpleNamespace() if w3 else None
+    layer.shared_gate_up = SimpleNamespace(w8a16=False)  # the router's logits from x @ router.T
     return layer
 
 

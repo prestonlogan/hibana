@@ -337,3 +337,41 @@ def test_binding_cap(weights, moe, m, floor, cap):
         assert ids[r][live].tolist() == want
         torch.testing.assert_close(w[r][live], s[r, want] / s[r, want].sum(), rtol=1e-6, atol=1e-7)
     assert (w[real:] == 0).all()
+
+
+@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("m", [4, 16, 40])
+def test_tensor_parallel_ranks_sum_to_the_whole_block(weights, size, m):
+    """Tensor parallel: each rank's block (its range of the 3-bit experts, its 128-column chunks of the shared expert:
+    11, 11, 10 and 10 of 42 on four ranks) gives a partial sum, and the ranks' sum is the whole block's output, through
+    the small-call kernels (<= 16 rows) and the wide path."""
+    from pathlib import Path
+    from hibana.distributed import set_tp_info
+    from hibana.engine.config import current
+    from hibana.model.nemotron.model import load_latent_experts
+    from hibana.model.nemotron.moe import NemotronMoe
+    from hibana.target import NEMOTRON
+    from hibana.weights.w3_checkpoint import CalibratedWeights
+    directory = Path(current().results) / "w3-checkpoints" / "nemotron-current"
+    if not directory.is_dir():
+        pytest.skip(f"no Nemotron W3 checkpoint at {directory}")
+    calibrated = CalibratedWeights(directory, revision=NEMOTRON.model_revision)
+    dev = torch.device("cuda")
+    x = rows(weights[1], m, 100 + m)
+    with torch.inference_mode():
+        whole = NemotronMoe(weights[1], PREFIX, dev, NEMOTRON, w3=load_latent_experts(calibrated, "layers.1", NEMOTRON, dev, parallel=False))
+        expected = whole(x, None).float()
+        del whole
+        total = torch.zeros_like(expected)
+        widths = []
+        for rank in range(size):
+            set_tp_info(rank, size)
+            try:
+                part = NemotronMoe(weights[1], PREFIX, dev, NEMOTRON, w3=load_latent_experts(calibrated, "layers.1", NEMOTRON, dev))
+                widths.append(part.shared_up.out_features)
+                total += part(x, None).float()
+                del part
+            finally:
+                set_tp_info(0, 1)
+    assert sum(widths) == NEMOTRON.shared_expert_intermediate_size and all(w % 128 == 0 for w in widths)
+    assert cos(total, expected) > 0.9999

@@ -20,6 +20,11 @@ class State(str, Enum):
     CANCELLED = "cancelled"
 
 
+# Finish reasons of a request that was cut short: by the server ("cancelled") or because its client went away. A
+# request cancelled because its text hit a stop string finishes with "stop", as the client is told.
+CANCEL_REASONS = ("cancelled", "disconnected")
+
+
 @dataclass(eq=False)
 class Request(RequestState):
     prompt_ids: list[int]
@@ -29,6 +34,7 @@ class Request(RequestState):
     rope: object = None  # engine/mrope.RopeLayout of `media` on an M-RoPE target, else None (rope position = index)
     state: State = State.QUEUED
     output_ids: list[int] = field(default_factory=list)
+    output_logprobs: list[float] = field(default_factory=list)  # one per output id when params.logprobs (sampler.token_logprobs)
     # resources
     prefill_pos: int = 0  # prompt tokens whose state/KV exist (cached + chunks done)
     replay_len: int = 0  # emitted outputs included in prefill after retraction
@@ -38,6 +44,7 @@ class Request(RequestState):
     finished: bool = False
     finish_reason: str = ""
     cancel_requested: bool = False
+    cancel_reason: str = "cancelled"  # the finish reason a cancelled request takes: CANCEL_REASONS, or "stop"
     t_arrival: float = field(default_factory=time.perf_counter)
     t_first_token: float = 0.0
     t_finish: float = 0.0
@@ -81,12 +88,16 @@ class Request(RequestState):
     def ttft(self) -> float:
         return self.t_first_token - self.t_arrival if self.t_first_token else float("nan")
 
-    def push(self, token: int) -> None:
+    def push(self, token: int, logprob: float | None = None) -> None:
         if self.finished:
             return
         if not self.output_ids:
             self.t_first_token = time.perf_counter()
             self.state = State.RUNNING
+        if self.params.logprobs:
+            if logprob is None:
+                raise ValueError("a request that reports logprobs was given a token without one")
+            self.output_logprobs.append(logprob)
         self.output_ids.append(token)
         if self.grammar is not None and not self.grammar.accept(token):
             self._finish("grammar")  # every path masks by the grammar, so this means a bug, not model output
@@ -100,11 +111,12 @@ class Request(RequestState):
             return
         self.finished = True
         self.finish_reason = reason
-        self.state = State.CANCELLED if reason == "cancelled" else State.FINISHED
+        self.state = State.CANCELLED if reason in CANCEL_REASONS else State.FINISHED
         self.t_finish = time.perf_counter()
 
-    def cancel(self) -> None:
-        self.cancel_requested = True
+    def cancel(self, reason: str = "cancelled") -> None:
+        if not self.cancel_requested:  # the first reason holds
+            self.cancel_requested, self.cancel_reason = True, reason
 
     def new_tokens(self) -> list[int]:
         """Tokens produced since the last call (for streaming)."""

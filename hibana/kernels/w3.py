@@ -91,6 +91,59 @@ class W3Weight:
         return self.planes.shape[2]
 
 
+def cat_rows(a: W3Weight, b: W3Weight) -> tuple[W3Weight, W3Weight, W3Weight]:
+    """Concatenate two compatible 3-bit weights along their output rows: returns `(fused, view_a, view_b)` where the
+    last two are zero-copy slices of `fused`, so callers that keep both projections pay no extra memory."""
+    if (a.in_features != b.in_features or a.bits != b.bits or a.codebook != b.codebook or a.lut != b.lut
+            or a.out_features % 32 or b.out_features % 32):
+        raise ValueError("cat_rows requires compatible W3Weight matrices with 32-row aligned outputs")
+    planes = torch.cat([a.planes, b.planes], dim=0).contiguous()
+    scales = torch.cat([a.scales, b.scales], dim=0).contiguous()
+    row_scale = torch.cat([a.row_scale, b.row_scale], dim=0).contiguous()
+    na, nb = a.out_features, b.out_features
+    ta = na // 32
+    fused = W3Weight(planes, scales, row_scale, na + nb, a.in_features, a.codebook, a.lut)
+    view_a = W3Weight(planes[:ta], scales[:ta], row_scale[:na], na, a.in_features, a.codebook, a.lut)
+    view_b = W3Weight(planes[ta:], scales[ta:], row_scale[na:], nb, b.in_features, b.codebook, b.lut)
+    return fused, view_a, view_b
+
+
+def fuse_gdn_qkvz(model) -> int:
+    """Fuse GDN `in_qkv` and `in_z` 3-bit copies into one `in_qkvz_w3` matrix per layer so decode/verify runs one GEMM
+    instead of two; keeps zero-copy views on `in_qkv.w3` and `in_z.w3`."""
+    fused_count = 0
+    for layer in getattr(model, "layers", ()):
+        mixer = getattr(layer, "mixer", None)
+        qkv = getattr(mixer, "in_qkv", None)
+        z = getattr(mixer, "in_z", None)
+        if qkv is None or z is None:
+            continue
+        wq, wz = getattr(qkv, "w3", None), getattr(z, "w3", None)
+        if (wq is None or wz is None or wq.in_features != wz.in_features or wq.bits != wz.bits
+                or wq.codebook != wz.codebook or wq.lut != wz.lut or (wq.out_features + wz.out_features) % 128
+                # Whole 27B (16384 x 5120) already saturates the SMs and spills L2 if fused; fuse smaller shapes.
+                or (wq.out_features + wz.out_features) * wq.in_features > 8192 * 5120):
+            continue
+        fused, qkv.w3, z.w3 = cat_rows(wq, wz)
+        mixer.in_qkvz_w3 = fused
+        fused_count += 1
+    return fused_count
+
+
+def pad_rows(weight: W3Weight, multiple: int = 128) -> W3Weight:
+    """`weight` with zero rows appended up to a multiple of `multiple` output rows (the kernels' row blocks): a
+    tensor-parallel rank's share of a fused projection (Nemotron's Mamba in_proj, 4640 rows at TP=4) need not divide.
+    The padded rows compute zeros; the caller keeps the first `out_features` columns (`ops.fp8_linear`)."""
+    n = -(-weight.out_features // multiple) * multiple
+    if n == weight.out_features:
+        return weight
+    extra = (n - weight.out_features) // 32
+    pad = lambda t: torch.cat([t, t.new_zeros((extra, *t.shape[1:]))])  # noqa: E731
+    return replace(weight, planes=pad(weight.planes), scales=pad(weight.scales),
+                               row_scale=torch.cat([weight.row_scale, weight.row_scale.new_zeros(n - weight.out_features)]),
+                               out_features=n)
+
+
 def interleave_rows(weight: W3Weight, block: int) -> W3Weight:
     """`weight`'s rows in `modelopt.pair_order` (an MLP's gate|up interleaved in blocks of `block`, a multiple of 32):
     the planes and scales move in whole 32-row tiles."""
@@ -267,6 +320,8 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (14336, 5120, 16): 1, (14336, 5120, 32): 1, (14336, 5120, 64): 1,
     (4096, 5120, 16): 4, (4096, 5120, 32): 4, (4096, 5120, 64): 2,
     (5120, 4096, 16): 4, (5120, 4096, 32): 1, (5120, 4096, 64): 2,
+    # Flash-Next GDN fused in_qkvz at TP=4: 4 splits matches the separate projections' K-split and is faster at 64 rows
+    (4096, 2560, 64): 4,
     # Inkling's attention copies: q|k|v|gate, q|gate, k or v, o
     (8192, 2304, 16): 1, (8192, 2304, 32): 1, (8192, 2304, 64): 1,
     (6144, 2304, 16): 1, (6144, 2304, 32): 1, (6144, 2304, 64): 1,
@@ -294,6 +349,7 @@ def splits_for(n: int, k: int, m: int = 16) -> int:
 WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     # the 27B: MLP gate_up, down; GDN in_qkv, in_z (and attention o), out; attention qkv; DFlash2 draft q, o
     (34816, 5120): {48: None, 64: (4143, 1), 128: (8183, 1)},
+    (8192, 5120): {48: None, 64: None, 128: (8183, 1)},
     (5120, 17408): {48: None, 64: (2244, 1), 128: (8183, 2)},
     (10240, 5120): {48: None, 64: (4143, 1), 128: (8183, 1)},
     (6144, 5120): {48: (2244, 1), 64: (4144, 1), 128: (4243, 1)},
@@ -407,6 +463,7 @@ def attach_model(model, log=print, codebook=DEFAULT_CODEBOOK) -> dict:
     for (_, lin), w3 in zip(todo, copies):
         lin.w3 = w3
         total += lin.w3.bytes; count += 1
+    fuse_gdn_qkvz(model)
     torch.cuda.synchronize()
     model.w3_identity = calibrated.identity if calibrated else "nearest:" + str(codebook)
     _module()  # build the kernel before serving starts

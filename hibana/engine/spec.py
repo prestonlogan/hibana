@@ -20,6 +20,7 @@ from hibana.engine.depth import RowBudget
 from hibana.distributed import all_reduce_max, all_reduce_min, get_tp_info
 from hibana.engine import graph_set, sampling_rng, startup_cache
 from hibana.engine.rejection import Proposal, distribution, verify_batch, verify_rows
+from hibana.engine.sampler import request_logprobs
 from hibana.engine import accept_graphs
 from hibana.engine.accept_graphs import AcceptGraphs
 
@@ -263,7 +264,7 @@ class SpecDecoder:
     def _cost_identity(self, context: int) -> dict:
         """What the verify graphs' times depend on beyond the build (startup_cache.build_identity): the target and its
         weights (the executor's cache identity, tensor-parallel rank included), the proposer's features and depth and
-        whether its far pages are on (they change the verify graphs, and turn on from more than the settings: the SSD
+        whether HiDraft is on (it changes the verify graphs, and turn on from more than the settings: the SSD
         directory's filesystem), the state strategy, the graphs' shapes, the timed context and the settings."""
         req = self.proposer.requirements
         ragged = self.ragged_graphs
@@ -489,8 +490,9 @@ class SpecDecoder:
         n = b * width
         y = batch.proposal.tokens
         logits, z_flat = st["logits"], st["argmax"][:n]  # logits packed: [rows, V]
+        row_map = st["unpack"][:n]  # unpacked row -> packed row
         if batch.sampled or any(r.grammar is not None for r in reqs):  # the rows they read, unpacked: [b * width, V]
-            logits = logits.index_select(0, st["unpack"][:n])
+            logits, row_map = logits.index_select(0, row_map), None
             if self._constrain(batch, logits):
                 z_flat = logits.argmax(-1)
             cells = self._cells(b, width, y.shape[1])
@@ -500,7 +502,7 @@ class SpecDecoder:
         relaxed = None if batch.sampled else self._relaxed_matches(reqs, logits, y, cells)
         self._accept(reqs, y, z, VerifiedFeatures(norm, layers), batch.started, batch.prepared,
                      proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
-                     limits=None if batch.sampled else limits)
+                     limits=None if batch.sampled else limits, logits=logits, width=width, row_map=row_map)
 
     def verify(self, batch: Verification) -> None:
         if batch.ragged is not None:
@@ -520,7 +522,7 @@ class SpecDecoder:
                 # (and the masked logits for the relaxed rule). Sampled batches read the masked logits themselves.
                 z_flat.copy_(logits.argmax(-1))
             early = getattr(self.proposer, "pick_during_verify", None)
-            if early is not None:  # DFlash2 far pages: pick while the launched forward's later layers still run
+            if early is not None:  # HiDraft: pick while the launched forward's later layers still run
                 early(batch.requests, batch.kv_pages, layers, s_len, self.waiting)
             accept = getattr(graphs, "accept", None)
             if accept is not None and self.device_accept and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
@@ -534,7 +536,7 @@ class SpecDecoder:
             z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len).clone()
             relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                         self._cells(b_sz, s_len, k))
-            self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
+            self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed, logits=logits)
             return
         ctx = self.context(batch, self._eager_wrapper())
         self.finish(batch, self.ex.model.forward(batch.tokens, ctx))
@@ -642,14 +644,17 @@ class SpecDecoder:
         z = logits.view(b_sz, s_len, -1) if batch.sampled else logits.argmax(-1).view(b_sz, s_len)
         relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                     self._cells(b_sz, s_len, k))
-        self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
+        self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed, logits=logits)
 
-    def _accept_batch(self, batch, z, features, relaxed=None):
+    def _accept_batch(self, batch, z, features, relaxed=None, logits=None):
         self._accept(batch.requests, batch.proposal.tokens, z, features, batch.started, batch.prepared,
-                     proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence)
+                     proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
+                     logits=logits, width=batch.proposal.tokens.shape[1] + 1)
 
     def _accept(self, reqs, y, z, features: VerifiedFeatures, t0, t1, *, proposal=None, relaxed=None, confidence=None,
-                limits=None) -> None:
+                limits=None, logits=None, width=None, row_map=None) -> None:
+        """`logits` hold the verify rows, request i's row j at i * width + j (through `row_map` when packed): the
+        emitted tokens' logprobs, for requests that report them."""
         if self.timing:
             torch.cuda.synchronize()
         t2 = time.perf_counter()
@@ -754,6 +759,7 @@ class SpecDecoder:
             # upload/kernel updates the private committed slots directly.
             ex.state.commit_reconstructed(reqs, [len(o) for o in outputs], replay, self.conv_windows_all, aux_windows=self.aux_windows,
                                           verified_steps=s_len)
+        logprobs = request_logprobs(reqs, logits, outputs, width, row_map) if logits is not None else [None] * len(reqs)
         for i, (r, emitted) in enumerate(zip(reqs, outputs)):
             a, count = acc[i], len(emitted)
             # The last emitted token is still unprocessed. Commit exactly the
@@ -762,8 +768,8 @@ class SpecDecoder:
                 ex.state.commit(r, count, ssm=self.inter_ssm_all[:, i, count - 1],
                                 conv=self.conv_windows_all[:, i, count - 1],
                                 aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
-            for tok in emitted:
-                r.push(int(tok))
+            for j, tok in enumerate(emitted):
+                r.push(int(tok), logprobs[i][j] if logprobs[i] else None)
             depth = k if limits is None else limits[i]
             self.proposed += depth
             self.accepted += a

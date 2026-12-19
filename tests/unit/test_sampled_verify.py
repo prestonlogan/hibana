@@ -18,7 +18,9 @@ def test_candidate_law_equals_distribution():
     v = 3000  # above NUCLEUS_CANDIDATES, so rows without top_k use candidates too
     params = [SamplingParams(temperature=1.0, top_k=20, top_p=0.95), SamplingParams(temperature=0.6, top_k=20, top_p=0.95),
               SamplingParams(temperature=0.7, top_k=0, top_p=0.9), SamplingParams(temperature=1.3, top_k=5, top_p=1.0),
-              SamplingParams(temperature=1.0, top_k=-1, top_p=0.5)]
+              SamplingParams(temperature=1.0, top_k=-1, top_p=0.5),
+              SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, min_p=0.005),
+              SamplingParams(temperature=1.0, top_k=20, top_p=0.95, min_p=0.05)]
     logits = torch.randn(len(params), 5, v, generator=g) * 6
     logits[3, 0, :10] = logits[3, 0].max() + 1  # a tie of ten tokens at the top inside top_k = 5: all ten kept
     law, index = candidate_laws(logits, params)
@@ -31,8 +33,10 @@ def test_laws_that_do_not_fit_the_candidates_fall_back():
     flat = torch.zeros(1, 5, v)
     assert candidate_laws(flat, [SamplingParams(temperature=1.0, top_k=5, top_p=0.95)]) is None  # ties past the candidates
     assert candidate_laws(flat, [SamplingParams(temperature=1.0, top_k=0, top_p=0.99)]) is None  # nucleus past them
+    assert candidate_laws(flat, [SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, min_p=0.005)]) is None  # min_p past them
     peaked = torch.randn(1, 5, v) * 8
     assert candidate_laws(peaked, [SamplingParams(temperature=1.0, top_k=-1, top_p=1.0)]) is None  # no truncation
+    assert candidate_laws(peaked, [SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, min_p=0.005)]) is not None  # fits via min_p
     assert NUCLEUS_CANDIDATES < v
     small = torch.randn(1, 5, 50)  # a vocabulary inside the candidates: every law fits
     assert candidate_laws(small, [SamplingParams(temperature=1.0, top_k=-1, top_p=1.0)]) is not None
@@ -99,12 +103,27 @@ def test_small_laws_equal_distribution():
     from hibana.engine.rejection import small_laws
     g = torch.Generator().manual_seed(7)
     params = [SamplingParams(temperature=1.0, top_k=20, top_p=0.95), SamplingParams(temperature=0.6, top_k=5, top_p=0.9),
-              SamplingParams(temperature=1.0, top_k=-1, top_p=1.0), SamplingParams(temperature=0.0), SamplingParams(temperature=2.0, top_k=3, top_p=0.5)]
+              SamplingParams(temperature=1.0, top_k=-1, top_p=1.0), SamplingParams(temperature=0.0), SamplingParams(temperature=2.0, top_k=3, top_p=0.5),
+              SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, min_p=0.05)]
     scores = torch.randn(len(params), 32, generator=g) * 3
     scores[1, :6] = 9.0  # a tie of six at the top inside top_k = 5: all six kept
     laws = small_laws(scores, params)
     for i, p in enumerate(params):
         torch.testing.assert_close(laws[i], distribution(scores[i], p), rtol=1e-5, atol=1e-7)
+
+
+def test_http_sampling_from_min_p():
+    import pytest
+    from hibana.api.validation import _sampling_from
+    from hibana.engine.sampler import InvalidRequest
+
+    p = _sampling_from({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
+    assert (p.temperature, p.top_p, p.min_p, p.top_k) == (1.0, 1.0, 0.005, 20)
+    assert _sampling_from({"temperature": 1.0, "top_k": -1, "min_p": 0.005}).top_k == -1
+    assert _sampling_from({"temperature": 1.0, "top_k": 40, "min_p": 0.005}).top_k == 40
+    assert _sampling_from({"temperature": 1.0}).top_k == 20
+    with pytest.raises(InvalidRequest, match="min_p"):
+        _sampling_from({"temperature": 1.0, "min_p": 1.5})
 
 
 def test_sample_lattice_is_distributed_as_the_per_row_walk():

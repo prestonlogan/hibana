@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from hibana.engine.rejection import DraftColumns
-from hibana.model.flashnext.extras import FlashNextExtras
+from hibana.model.flashnext.extras import FlashNextExtras, FlashNextSideInputs
 from hibana.model.flashnext.ple import ROW_BYTES, PleLayer, PleTable, ResidentRows
 
 EOS = 7
@@ -75,12 +75,13 @@ def test_gather_reads_rows_out_of_the_page_cache(table):
 
 
 class _Hash:
-    ngram, heads_per_ngram, heads = 3, 2, 4
+    ngram, heads_per_ngram, heads, row_bytes = 3, 2, 4, ROW_BYTES
     multipliers = torch.tensor([1000003, 999983, 1000033], dtype=torch.int64)
     vocab_sizes = torch.tensor([53, 59, 61, 67], dtype=torch.int64)
     offsets = torch.tensor([0, 53, 112, 173], dtype=torch.int64)
     ngram_ids, token_ids, _hash, rows_for, column_ids = (PleLayer.ngram_ids, PleLayer.token_ids, PleLayer._hash, PleLayer.rows_for,
                                                         PleLayer.column_ids)
+    _hash_consts = PleLayer._hash_consts
     device_rows, resident = PleLayer.device_rows, None
 
 
@@ -144,6 +145,48 @@ def test_streamed_verify_rows_match_the_block(table):
     out = torch.zeros_like(reference)
     extras._stream_verify_rows(out, reqs, columns, k)
     assert torch.equal(out, reference)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))])
+def test_device_verify_rows_match_the_host_block(table, device, monkeypatch):
+    """One Spark holding the table: a verify block hashed where the drafts are (overflowing multipliers, EOS in the
+    history, the pending token and the drafts, a strided draft view) and gathered from the resident rows gives the host
+    hash and gather's rows bit for bit, without reading a device value on the host or synchronizing with the GPU; a
+    graph's padded rows stay untouched."""
+    ple = _Hash()
+    ple.multipliers = torch.tensor([6364136223846793005, -7046029254386353131, 3935559000370003845], dtype=torch.int64)
+    ple.table, ple.device = table, torch.device(device)
+    ple._device_consts = ple._hash_consts(device)  # as PleLayer.__init__
+    extras = object.__new__(FlashNextExtras)
+    extras.ple, extras.device, extras.eos = ple, torch.device(device), EOS
+
+    class Req:
+        media = ()
+
+        def __init__(self, prompt, output):
+            self.prompt_ids, self.output_ids = prompt, output
+            self.context_len = len(prompt) + len(output)
+
+    reqs = [Req([1, 2, 3], [4]), Req([9], [EOS]), Req([5, EOS, 6, 8], [2, 3])]
+    drafts = torch.tensor([[11, 12, 13, 14, 99], [EOS, 15, 16, 17, 99], [18, EOS, EOS, 19, 99]], device=device)[:, :4]
+    reference = extras._verify_rows(reqs, drafts.tolist()).cpu()  # the host hash and the native gather
+    ple.resident = ResidentRows(table, ple.offsets, ple.vocab_sizes, 0, 1, torch.device(device), log=lambda *_: None)
+    n = len(reqs) * 5
+    side = FlashNextSideInputs(ple_rows=torch.full((n + 5, ple.heads, ROW_BYTES), 0xAB, dtype=torch.uint8, device=device))
+    extras._verify_rows = lambda *a: pytest.fail("the host read the drafts")
+    with monkeypatch.context() as m:
+        for read in ("tolist", "item", "cpu"):  # no device value read on the host (any device)
+            m.setattr(torch.Tensor, read, lambda *a, read=read: pytest.fail(f"the host called .{read}()"))
+        if device == "cuda":
+            torch.cuda.set_sync_debug_mode("error")  # nor any call that waits for the GPU
+        try:
+            rows = extras._device_verify_rows(reqs, drafts)
+            extras.fill(side, reqs, drafts, None, n)
+        finally:
+            if device == "cuda":
+                torch.cuda.set_sync_debug_mode(0)
+    assert torch.equal(rows.cpu(), reference)
+    assert torch.equal(side.ple_rows[:n].cpu(), reference) and (side.ple_rows[n:] == 0xAB).all()
 
 
 def test_resident_shares_give_the_host_rows(table, monkeypatch):

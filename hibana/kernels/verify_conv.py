@@ -6,7 +6,7 @@ import triton.language as tl
 
 @triton.jit
 def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
-              N: tl.constexpr, D: tl.constexpr, S: tl.constexpr,
+              N: tl.constexpr, D: tl.constexpr, X0: tl.constexpr, S: tl.constexpr,
               C0: tl.constexpr, C1: tl.constexpr, C2: tl.constexpr,
               W0: tl.constexpr, W1: tl.constexpr,
               O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr, O3: tl.constexpr,
@@ -27,9 +27,9 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
         history = tl.load(State + slot * C0 + channel * C1 + (index + 3) * C2,
                           valid & (index < 0), 0)
         if RAGGED:  # a sequence's rows are contiguous: position index is `tap - 3` rows back
-            current = tl.load(X + (row + tap - 3) * D + channel, valid & (index >= 0), 0)
+            current = tl.load(X + (row + tap - 3) * X0 + channel, valid & (index >= 0), 0)
         else:
-            current = tl.load(X + (batch * S + index) * D + channel,
+            current = tl.load(X + (batch * S + index) * X0 + channel,
                               valid & (index >= 0), 0)
         value = tl.where(index < 0, history, current)
         weight = tl.load(Weight + channel * W0 + tap * W1, valid, 0).to(tl.float32)
@@ -57,8 +57,8 @@ def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True,
     With `rows_seq` and `rows_pos` (int32 [rows]: each row's sequence and position in it, a sequence's rows
     contiguous and in order) the sequences have their own lengths, at most `steps`.
     """
-    if x.ndim != 2 or not x.is_contiguous() or x.dtype != torch.bfloat16:
-        raise ValueError('verification convolution requires a contiguous BF16 matrix')
+    if x.ndim != 2 or x.stride(1) != 1 or x.dtype != torch.bfloat16:
+        raise ValueError('verification convolution requires a row-contiguous BF16 matrix')
     rows, dim = x.shape
     ragged = rows_seq is not None
     if ragged:  # each row names its sequence
@@ -70,9 +70,9 @@ def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True,
             or windows.shape[0] < slots.shape[0] or windows.shape[1] < steps or windows.shape[2:] != (dim, 3)
             or any(t.dtype != x.dtype for t in (state, weight, windows))):
         raise ValueError('invalid verification convolution or state geometry')
-    out = torch.empty_like(x)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     _convolve[(triton.cdiv(x.numel(), 512),)](
         x, state, weight, slots, windows, out, rows_seq if ragged else slots, rows_pos if ragged else slots,
-        x.numel(), dim, steps, *state.stride(), *weight.stride(), *windows.stride(), activation, ragged, 512,
+        x.numel(), dim, x.stride(0), steps, *state.stride(), *weight.stride(), *windows.stride(), activation, ragged, 512,
         enable_fp_fusion=False)
     return out

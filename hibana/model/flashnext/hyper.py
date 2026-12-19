@@ -64,6 +64,14 @@ class HyperConnection:
     def bytes(self) -> int:
         return self.norm.numel() * 2 + self.down.bytes + self.up.bytes + (self.inject.bytes if self.inject is not None else 0)
 
+    def _inject(self, normed: torch.Tensor) -> torch.Tensor:
+        if self.down.w8a16:  # Flash-Next's FP8 trunk: a few rows on its BF16-activation GEMV (the matrix stays BF16)
+            from hibana.model.flashnext.linear import small_rows
+            out = small_rows(normed, self.inject.weight)
+            if out is not None:
+                return out
+        return self.inject(normed)
+
     def _wide(self, rows: int) -> bool:
         from hibana.kernels import hyper_prefill
         return self.fused and rows >= hyper_prefill.ROWS and self.down.scale is not None and self.up.scale is not None
@@ -108,12 +116,12 @@ class HyperConnection:
         if self.fused:
             from hibana.kernels import flashnext_fused as fk
             if then is not None and then.fused:
-                # the inject GEMV inside the launch where it is cuBLAS's bits (verify rows), else cuBLAS's output
+                # the inject GEMV inside the launch where it is cuBLAS's bits (verify rows), else `_inject`'s output
                 wi = self.inject.weight
-                inj = (normed, wi) if fk.inject_splits(normed.shape[0], wi.shape[1], wi.device) and wi.dtype == torch.bfloat16 else self.inject(normed)
+                inj = (normed, wi) if fk.inject_splits(normed.shape[0], wi.shape[1], wi.device) and wi.dtype == torch.bfloat16 else self._inject(normed)
                 y, n, parts = fk.inject_combine_norm(hyper, block_output, inj, self.hc, self.hidden, then.norm, then.eps)
                 return y, (n, parts)
-            out = fk.inject_combine(hyper, block_output, self.inject(normed), self.hc, self.hidden)
+            out = fk.inject_combine(hyper, block_output, self._inject(normed), self.hc, self.hidden)
             return (out, None) if then is not None else out
         inject = 2 * torch.sigmoid(self.inject(normed) / self.hc)  # [T, hc]
         r = hyper.unflatten(-1, (self.hc, self.hidden))

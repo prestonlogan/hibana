@@ -86,9 +86,11 @@ def test_the_mamba_state_takes_every_format(env):
         launch.resolve("27b", "exact", env=env, overrides={"HIBANA_SSM_STATE": "fp16_sr"})
 
 
-def test_one_spark_only(env):
+def test_tensor_parallel_serves_the_3bit_experts_only(env):
+    for profile in ("fast", "throughput"):  # the experts split by expert range, which only the 3-bit copies do
+        assert resolve(env, profile, tp=4).get("HIBANA_W3_DECODE") == "1"
     with pytest.raises(ValueError, match="one Spark"):
-        resolve(env, tp=2)
+        resolve(env, "exact", tp=2)
 
 
 def test_preflight_checks_the_pinned_snapshot(env, tmp_path):

@@ -103,7 +103,10 @@ def fp8_linear(x: torch.Tensor | None, lin: Fp8Linear, x_q: torch.Tensor | None 
         lead = x_q.shape[:-1]
     m = x_q.shape[0]
     if w3_decode(lin, m, lin.w3_rows):
-        return w3.w3_linear(x_q, lin.w3, x_scale=lin.input_scale).view(*lead, lin.out_features)
+        y = w3.w3_linear(x_q, lin.w3, x_scale=lin.input_scale)
+        if y.shape[-1] != lin.out_features:  # a copy padded to whole row blocks (`w3.pad_rows`)
+            y = y[:, :lin.out_features].contiguous()
+        return y.view(*lead, lin.out_features)
     if stable.enabled():
         rows = stable.padded_rows(m, (lin.out_features, lin.weight.shape[1]))
         if rows != m:  # keep cuBLASLt on its wide-M algorithm; the padded rows are discarded

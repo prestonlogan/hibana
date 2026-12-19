@@ -3,7 +3,6 @@ cached prefixes and state checkpoints, batched decode, CUDA graphs, generate."""
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -20,7 +19,7 @@ from hibana.engine.grammar import sample_masks
 from hibana.engine.media import Encoder, check as check_media, text_ids
 from hibana.engine.mrope import NO_IMAGES, RopeLayout
 from hibana.engine.sampling_rng import request_seed
-from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams
+from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams, request_logprobs
 from hibana.cache.kv_pool import KV_DTYPE, KvPool
 from hibana.cache.ledger import Ledger, after_plan_bytes
 from hibana.cache.radix import RadixCache
@@ -264,7 +263,7 @@ class Executor:
         caps = proposer.requirements.capabilities
         if caps.checkpoint_cache and self.cache is not None:
             proposer.bind_checkpoint_cache(self.state_pool)
-        if getattr(proposer, "pages", False):  # DFlash2 far pages are ranked against the target's cached keys
+        if getattr(proposer, "pages", False):  # HiDraft ranks its pages against the target's cached keys
             proposer.bind_kv_pool(self.kv_pool)
         self.spec = SpecDecoder(self, proposer, state_strategy)
 
@@ -327,7 +326,7 @@ class Executor:
         self.state.admit(req, req.prefill_ids)
         req.state = State.PREFILL
         if self.spec is not None and getattr(self.spec.proposer, "pages", False):
-            self.spec.proposer.prefetch(req)  # DFlash2 far pages: a prefix hit starts reading its pages back
+            self.spec.proposer.prefetch(req)  # HiDraft: a prefix hit starts reading its pages back
         if req.media:
             if self.mrope:
                 req.rope = RopeLayout(req.media)
@@ -362,12 +361,12 @@ class Executor:
             # resumes whose drafter found the matched snapshot's metadata (hits) or not (fallbacks: MTP drafts on from a
             # stand-in row, DFlash2 stops drafting)
             stats['draft_resumes'] = {'hits': proposer.cache_hits, 'fallbacks': proposer.cache_fallbacks}
-        if getattr(proposer, "pages", False):  # DFlash2 far pages: drafts past the budget on picked pages / on the window, and the page store
-            stats['draft_pages'] = {'page_drafts': proposer.page_drafts, 'window_drafts': proposer.window_drafts,
-                                    'host_ms': round(proposer.page_seconds * 1e3, 1), 'scan_wait_ms': round(proposer.scan_seconds * 1e3, 1),
-                                    'early_picks': proposer.early_picks, 'early_missed': proposer.early_missed,
-                                    'early_wait_ms': round(proposer.early_seconds * 1e3, 1),
-                                    **proposer.store.stats(), **proposer.page_profile()}
+        if getattr(proposer, "pages", False):  # HiDraft: drafts past the budget on picked pages / on the window, and the page store
+            stats['hidraft'] = {'page_drafts': proposer.page_drafts, 'window_drafts': proposer.window_drafts,
+                                'host_ms': round(proposer.page_seconds * 1e3, 1), 'scan_wait_ms': round(proposer.scan_seconds * 1e3, 1),
+                                'early_picks': proposer.early_picks, 'early_missed': proposer.early_missed,
+                                'early_wait_ms': round(proposer.early_seconds * 1e3, 1),
+                                **proposer.store.stats(), **proposer.page_profile()}
         features = self.spec.proposer.feature_cache if self.spec is not None and self.spec.proposer.requirements.capabilities.checkpoint_cache else None
         if features is not None:
             stats['draft_features'] = {'entries': len(features.entries), 'bytes': features.bytes,
@@ -404,14 +403,15 @@ class Executor:
 
     def enable_ssd_tier(self, log=None) -> None:
         """With HIBANA_SSD=1, put the SSD tier (`cache/ssd.py`) under the prefix
-        cache, up to HIBANA_SSD_GIB in HIBANA_SSD_DIR, and list the prefixes it
-        already holds. Call after the proposer exists so its auxiliary state
-        travels with stored prefixes. The tier runs on every tensor-parallel
-        rank or on none; without it, the cache drops evicted prefixes and their
-        next requests prefill again."""
+        cache, up to HIBANA_SSD_GIB in HIBANA_SSD_DIR, capped to stay out of
+        the drive's reserve, and list the prefixes it already holds. Call
+        after the proposer exists so its auxiliary state travels with stored
+        prefixes. The tier runs on every tensor-parallel rank or on none;
+        without it, the cache drops evicted prefixes and their next requests
+        prefill again."""
         from hibana.cache.ledger import GIB
-        from hibana.cache.ssd import SsdTier
-        from hibana.cache.ssd_store import SsdStore
+        from hibana.cache.ssd import SsdTier, drive_budget, drive_reserve
+        from hibana.cache.ssd_store import SsdStore, drive_space
         from hibana.engine.config import current
 
         cfg = current()
@@ -433,19 +433,23 @@ class Executor:
             return
         if proposer is not None and proposer.requirements.capabilities.stored_payload:
             tier.register_codec(*proposer.auxiliary_codec())
-        self.cache.ssd = tier
         listed = tier.rebuild(self.cache)
-        # never fill the drive: at most what is stored plus the free space beyond a reserve (a tenth of the drive, at
-        # most 64 GiB), the same on every rank (each trims its own copy of the same tree)
-        fs = os.statvfs(store.base)
-        reserve = min(fs.f_blocks * fs.f_frsize // 10, 64 * GIB)
-        room = tier.used + max(0, fs.f_bavail * fs.f_frsize - reserve)
-        budget = all_reduce_min(min(tier.budget, room) // 2**20)[0] * 2**20  # in MiB
+        store.wait()  # rebuild's deletes and the removal of old epochs free their space before it is measured
+        # at most what is stored plus the drive's free space beyond its reserve (`drive_budget`), measured once, the
+        # same on every rank (each trims its own copy of the same tree)
+        free, size = drive_space(store.base)
+        budget = all_reduce_min(drive_budget(tier.budget, tier.used, free, size))[0]
+        room = f"{free / GIB:.1f} GiB free, {drive_reserve(size) / GIB:.1f} GiB kept free"
+        if not listed and budget < tier.min_budget:  # nothing stored, so rebuild added nothing to the cache
+            if log:
+                log(f"  ssd tier: disabled (a {budget / GIB:.1f} GiB budget holds no prefix: {room})")
+            return
         if budget < tier.budget and log:
-            log(f"  ssd tier: budget {tier.budget / GIB:.0f} -> {budget / GIB:.0f} GiB, what the drive has free")
+            log(f"  ssd tier: budget {tier.budget / GIB:.1f} -> {budget / GIB:.1f} GiB ({room})")
         tier.budget = budget
+        self.cache.ssd = tier
         if log:
-            log(f"  ssd tier: {listed} stored prefixes, {tier.used / GIB:.1f} of {tier.budget / GIB:.0f} GiB, {tier.block}-token blocks")
+            log(f"  ssd tier: {listed} stored prefixes, {tier.used / GIB:.1f} of {tier.budget / GIB:.1f} GiB, {tier.block}-token blocks")
 
     def cache_step(self, prefilling: bool = False) -> None:
         """Once per engine loop iteration: the prefix cache's background work
@@ -458,7 +462,7 @@ class Executor:
         """At shutdown, with the engine stopped: write every cached prefix to
         the SSD tier so it survives the restart. Returns how many it wrote."""
         proposer = self.spec.proposer if self.spec is not None else None
-        if getattr(proposer, "store", None) is not None:  # DFlash2 far pages: the sealed pages and their journal
+        if getattr(proposer, "store", None) is not None:  # HiDraft: the sealed pages and their journal
             proposer.store.drain()
         if self.cache is None or self.cache.ssd is None:
             return 0
@@ -757,6 +761,7 @@ class Executor:
             done = [chunks[i][0] for i in finishing]
             tokens = self.sampler.sample(logits, [r.params for r in done], [r.generator for r in done],
                                          sample_masks(done, logits.shape[-1])).tolist()
+            logprobs = request_logprobs(done, logits, [[t] for t in tokens])
         for req, n_new in chunks:
             self._chunk_checkpoint(req, req.prefill_pos + n_new)
         if self.spec is not None:
@@ -775,8 +780,8 @@ class Executor:
         elapsed = time.perf_counter() - started
         for req, _ in chunks:
             req.prefill_seconds += elapsed
-        for i, tok in zip(finishing, tokens or []):
-            chunks[i][0].push(int(tok))
+        for j, (i, tok) in enumerate(zip(finishing, tokens or [])):
+            chunks[i][0].push(int(tok), logprobs[j][0] if logprobs[j] else None)
             if self.spec is not None:
                 self.spec.start(chunks[i][0], int(tok))
 
@@ -794,13 +799,14 @@ class Executor:
         if end == n:
             logits = self.model.logits(out["norm"][-1:])
             token = int(self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1])).item())
+            logprob = request_logprobs([req], logits, [[token]])[0]
             if self.spec is not None:
                 self.spec.start(req, token)
         if self.timing:
             torch.cuda.synchronize()
         req.prefill_seconds += time.perf_counter() - started
         if token is not None:
-            req.push(token)
+            req.push(token, logprob[0] if logprob else None)
         return token
 
     def warmup(self, log=None) -> None:
@@ -926,15 +932,16 @@ class Executor:
             logits = self.model.logits(out["norm"])
         next_tokens = self.sampler.sample(logits, [r.params for r in reqs], [r.generator for r in reqs],
                                           sample_masks(reqs, logits.shape[-1])).tolist()
+        logprobs = request_logprobs(reqs, logits, [[t] for t in next_tokens])
         if self.spec is not None and self.spec.proposer.requirements.capabilities.batched_commit:
             pending = [[r.output_ids[-1]] for r in reqs]
             for r in reqs:
                 self.state.commit(r, 1)
             layers = {lid: value.unsqueeze(1) for lid, value in out.get("features", {}).items()}
             self.spec.proposer.accepted_batch(reqs, pending, VerifiedFeatures(norm=out["norm"].unsqueeze(1), layers=layers or None))
-            for r, tok in zip(reqs, next_tokens):
+            for r, tok, lp in zip(reqs, next_tokens, logprobs):
                 self.spec.start(r, int(tok))
-                r.push(int(tok))
+                r.push(int(tok), lp[0] if lp else None)
             return next_tokens
         for i, (r, tok) in enumerate(zip(reqs, next_tokens)):
             pending = r.output_ids[-1]
@@ -945,7 +952,7 @@ class Executor:
                     rows["features"] = {lid: value[i:i + 1] for lid, value in out["features"].items()}
                 self.spec.ingest_prefill(r, [pending], r.committed_len - 1, rows)
                 self.spec.start(r, int(tok))
-            r.push(int(tok))
+            r.push(int(tok), logprobs[i][0] if logprobs[i] else None)
         return next_tokens
 
     # ---- convenience ----

@@ -96,16 +96,16 @@ def budget(spec, batch, *, cache_slots=96, target=None):
         # pools pass their actual count before allocation. This is a prospective cap.
         fixed += (batch + cache_slots + 2) * window * cfg['hidden_size'] * 2
         from hibana.engine.config import current
-        from hibana.proposers.parallel import far_pages
+        from hibana.proposers.parallel import hidraft_on
         pages = current()
         row = cfg['num_hidden_layers'] * 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2  # a token's draft K/V
         import torch
-        if far_pages(pages, cfg, t, torch.cuda.is_available()):  # far pages: the page pool instead of the rings, and the slots' target queries
-            from hibana.proposers.draft_pages import PAGE, PagedKV, pool_pages
-            picked = -(-((pages.draft_budget or window - 1) - pages.draft_recent) // PAGE)
-            fixed += int(pages.draft_pool_gib * 2**30) or pool_pages(batch, window // PAGE + 2, picked) * PAGE * row
+        if hidraft_on(pages, cfg, t, torch.cuda.is_available()):  # HiDraft: the page pool instead of the rings, and the slots' target queries
+            from hibana.proposers.hidraft import PAGE, PagedKV, pool_pages
+            picked = -(-((pages.hidraft_budget or window - 1) - pages.hidraft_recent) // PAGE)
+            fixed += int(pages.hidraft_pool_gib * 2**30) or pool_pages(batch, window // PAGE + 2, picked) * PAGE * row
             fixed += (PagedKV.head_rows(batch, spec.depth) + PAGE) * row  # the drafted blocks' rows and the unread ones
-            fixed += (batch + 1) * pages.draft_queries * t.num_attention_heads * t.head_dim * 2
+            fixed += (batch + 1) * pages.hidraft_queries * t.num_attention_heads * t.head_dim * 2
         else:
             fixed += (batch + 1) * (window + spec.depth + 1) * row
         fixed += weights + 2 * largest + 128 * 2**20 * max(1, -(-batch // 32))  # the draft attention's workspace

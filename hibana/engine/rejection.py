@@ -76,6 +76,9 @@ def distribution(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
         kth = row.topk(top_k, dim=-1).values[..., -1:]
         row = row.masked_fill(row < kth, float('-inf'))
     probs = row.softmax(-1)
+    if params.min_p > 0:
+        probs = probs.masked_fill(probs < params.min_p * probs.amax(-1, keepdim=True), 0)
+        probs = probs / probs.sum(-1, keepdim=True)
     if params.top_p < 1:
         probs = _nucleus(probs, params.top_p, top_k)
     return probs
@@ -210,19 +213,22 @@ def candidate_laws(logits, params):
     dev = logits.device
     top_k = [p.top_k if 0 < p.top_k < v else 0 for p in params]
     sampled = [not p.greedy for p in params]
-    if any(s and not tk and p.top_p >= 1 for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
+    if any(s and not tk and p.top_p >= 1 and p.min_p <= 0 for s, p, tk in zip(sampled, params, top_k)) and v > NUCLEUS_CANDIDATES:
         return None  # an untruncated law has the whole vocabulary as support
     c = min(v, max(tk + 64 if tk else NUCLEUS_CANDIDATES for tk in top_k))
     values, index = logits.topk(c, dim=-1)  # descending
-    # one upload: temperature, top_k - 1, top_p and whether the row's law must fit its candidates
-    rows = _rows("laws", [[max(p.temperature, 1e-6), max(tk - 1, 0), p.top_p, float(s)] for p, tk, s in zip(params, top_k, sampled)],
-                 dev).view(b, 1, 4)
-    temp, top_p, checked = rows[..., 0:1], rows[..., 2:3], rows[..., 3:4] > 0
+    # one upload: temperature, top_k - 1, top_p, min_p and whether the row's law must fit its candidates
+    rows = _rows("laws", [[max(p.temperature, 1e-6), max(tk - 1, 0), p.top_p, float(s), float(p.min_p)] for p, tk, s in zip(params, top_k, sampled)],
+                 dev).view(b, 1, 5)
+    temp, top_p, checked, min_p = rows[..., 0:1], rows[..., 2:3], rows[..., 3:4] > 0, rows[..., 4:5]
+    any_min_p = any(p.min_p > 0 for p in params)
     cand = values.float() / temp  # the tempered logits `distribution` computes, at the candidates
     every_k = all(tk for tk in top_k)
     if every_k:  # the usual case: every row truncates to its top_k (ties included, as distribution's mask)
         kth = cand.gather(-1, rows[..., 1:2].long().expand(b, t, 1))
         keep = cand >= kth
+        if any_min_p:
+            keep = keep & ((min_p <= 0) | ((cand - cand[..., :1]).exp() >= min_p))
         probs = cand.masked_fill(~keep, float('-inf')).softmax(-1)
         nucleus = probs.cumsum(-1) - probs < top_p
         bad = (cand[..., -1:] >= kth) & checked if c < v else None  # a tie of the k-th value past the candidates
@@ -230,10 +236,18 @@ def candidate_laws(logits, params):
         has_k = _rows("has_k", [[float(tk > 0)] for tk in top_k], dev).view(b, 1, 1) > 0
         kth = cand.gather(-1, rows[..., 1:2].long().expand(b, t, 1))
         keep = ~has_k | (cand >= kth)
-        full = torch.logsumexp(logits.float() / temp, dim=-1, keepdim=True)  # no top_k: normalize over the vocabulary
-        probs = torch.where(has_k, cand.masked_fill(~keep, float('-inf')).softmax(-1), (cand - full).exp())
+        if any_min_p:
+            keep = keep & ((min_p <= 0) | ((cand - cand[..., :1]).exp() >= min_p))
+        use_full = ~has_k & (min_p <= 0)
+        if bool(use_full.any()):
+            full = torch.logsumexp(logits.float() / temp, dim=-1, keepdim=True)  # no top_k/min_p: normalize over the vocabulary
+            probs = torch.where(use_full, (cand - full).exp(), cand.masked_fill(~keep, float('-inf')).softmax(-1))
+        else:
+            probs = cand.masked_fill(~keep, float('-inf')).softmax(-1)
         nucleus = probs.cumsum(-1) - probs < top_p
-        bad = ((has_k & (cand[..., -1:] >= kth)) | (~has_k & nucleus[..., -1:])) & checked if c < v else None
+        min_bad = ~has_k & (min_p > 0) & ((cand[..., -1:] - cand[..., :1]).exp() >= min_p)
+        nuc_bad = ~has_k & (min_p <= 0) & nucleus[..., -1:]
+        bad = ((has_k & (cand[..., -1:] >= kth)) | min_bad | nuc_bad) & checked if c < v else None
     nucleus |= top_p >= 1
     if bad is not None and bool(bad.any()):
         return None
@@ -264,7 +278,7 @@ def verify_batch(tokens, logits, params, generators, q=None, support=None, rng=N
     b, k = tokens.shape
     dev = logits.device
     v = logits.shape[-1]
-    if rng is not None and logits.is_cuda and all(p.greedy or 0 < p.top_k < v for p in params):
+    if rng is not None and logits.is_cuda and all(p.greedy or 0 < p.top_k < v or (p.top_k <= 0 and p.min_p > 0) for p in params):
         fused = _verify_fused(tokens, logits, params, rng, q, support)
         if fused is not None:
             return fused
@@ -328,12 +342,14 @@ def small_laws(scores, params):
     """`distribution` for each row of a few scores at once: scores [B, W] (W draft candidates), one SamplingParams per
     row (greedy rows get the point mass at their argmax)."""
     b, w = scores.shape
-    rows = _rows("small", [[max(p.temperature, 1e-6), p.top_k if 0 < p.top_k < w else w, p.top_p, float(p.greedy)] for p in params],
+    rows = _rows("small", [[max(p.temperature, 1e-6), p.top_k if 0 < p.top_k < w else w, p.top_p, float(p.greedy), float(p.min_p)] for p in params],
                  scores.device)
     x = scores.float() / rows[:, :1]
     ordered, order = x.sort(dim=-1, descending=True)
     kth = ordered.gather(1, (rows[:, 1:2].long() - 1))
-    probs = x.masked_fill(x < kth, float('-inf')).softmax(-1)  # top-k with ties, then the softmax
+    min_p = rows[:, 4:5]
+    keep_k = (x >= kth) & ((min_p <= 0) | ((x - ordered[:, :1]).exp() >= min_p))
+    probs = x.masked_fill(~keep_k, float('-inf')).softmax(-1)  # top-k + min_p, then the softmax
     sorted_p = probs.gather(1, order)
     keep = (sorted_p.cumsum(-1) - sorted_p < rows[:, 2:3]) | (rows[:, 2:3] >= 1)  # the nucleus in descending order
     law = torch.zeros_like(probs).scatter(1, order, sorted_p * keep)
@@ -365,23 +381,24 @@ def sample_lattice(candidates, scores, params, generators):
 
 def gate_slots(p):
     """A sampled row's row_params[4:8] for kernels/sampled_verify.py: (gate top_k or 0, e^-accept_soft, gate margin,
-    0)."""
+    min_p)."""
     gate = p.soft_gate if p.relaxed else None
-    return (float(gate[0]) if gate else 0.0, p.soft_scale, gate[1] if gate else 0.0, 0.0)
+    return (float(gate[0]) if gate else 0.0, p.soft_scale, gate[1] if gate else 0.0, float(p.min_p))
 
 
 def _verify_fused(tokens, logits, params, rng, q, support):
     """verify_batch through kernels/sampled_verify.py: one vocabulary top-k, then one program per row. None when a
-    row's top-k ties run past its candidates (the caller takes the candidate-law path)."""
+    row's top-k ties or min_p tail run past its candidates (the caller takes the candidate-law path)."""
     from hibana.engine import sampling_rng
     from hibana.kernels.sampled_verify import verify_candidates
     b, k = tokens.shape
     dev = logits.device
-    c = min(logits.shape[-1], max((p.top_k for p in params if not p.greedy), default=1) + 64)
+    v = logits.shape[-1]
+    c = min(v, max((p.top_k + 64 if 0 < p.top_k < v else 128 for p in params if not p.greedy), default=65))
     values, index = logits.topk(c, dim=-1)
     row_params = sampling_rng.rows("verify-params", [[1.0, 1, 1.0, 0.0, 0.0, 0, 0, 0] if p.greedy else
-                                                     [max(p.temperature, 1e-6), p.top_k, p.top_p, float(p.relaxed),
-                                                      *gate_slots(p)] for p in params], torch.float32, dev)
+                                                     [max(p.temperature, 1e-6), p.top_k if 0 < p.top_k < v else 0,
+                                                      p.top_p, float(p.relaxed), *gate_slots(p)] for p in params], torch.float32, dev)
     rng_t = sampling_rng.rows("verify-rng", rng, torch.int64, dev)
     accepted, correction, flags, fit = verify_candidates(values, index, tokens, row_params, rng_t, q, support)
     greedy = [p.greedy for p in params]

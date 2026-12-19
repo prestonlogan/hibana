@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from hibana.distributed import get_tp_info
+from hibana.distributed import all_gather, get_tp_info
 from hibana.engine.config import current
 from hibana.kernels import ggml_bf16, ops
 from hibana.model.bolt import tuning
@@ -32,19 +32,29 @@ from hibana.weights.safetensors import SnapshotWeights
 
 class BoltMoe:
     def __init__(self, w, prefix, spec, device):
+        """Tensor parallel: this rank holds its range of the block's experts (`sharding.expert_range`; every block's
+        count divides by four) and its whole 256-column IQ2 blocks of the shared expert (`sharding.chunk_range`: 6, 5,
+        5 and 5 of 21 on four ranks), so the block's output is a partial sum the caller all-reduces; the router and the
+        latent projections stay whole."""
+        from hibana.weights.sharding import REPLICATED, ChunkColumnParallel, ChunkRowParallel, expert_range
         self.experts, self.inter, self.topk = spec.experts, spec.intermediate, spec.topk
         self.router = w.get(f"{prefix}.gate.weight").to(device).contiguous()
         self.bias = w.get(f"{prefix}.gate.e_score_correction_bias").to(device).float().contiguous()
         self.fc1 = PackedLinear.load(w, [f"{prefix}.fc1_latent_proj"], device)
         self.fc2 = PackedLinear.load(w, [f"{prefix}.fc2_latent_proj"], device)
-        self.shared_up = PackedLinear.load(w, [f"{prefix}.shared_experts.up_proj"], device)
-        self.shared_down = PackedLinear.load(w, [f"{prefix}.shared_experts.down_proj"], device)
-        names = [f"{prefix}.experts.{e}.{proj}_proj.weight" for e in range(self.experts) for proj in ("up", "down")]
+        split = get_tp_info().size > 1
+        shared = BOLT.shared_intermediate
+        up, down = (ChunkColumnParallel(shared, 256), ChunkRowParallel(shared, 256)) if split else (REPLICATED, REPLICATED)
+        self.shared_up = PackedLinear.load(w, [f"{prefix}.shared_experts.up_proj"], device, up)
+        self.shared_down = PackedLinear.load(w, [f"{prefix}.shared_experts.down_proj"], device, down)
+        self.lo, self.hi = expert_range(self.experts) if split else (0, self.experts)
+        local = range(self.lo, self.hi)
+        names = [f"{prefix}.experts.{e}.{proj}_proj.weight" for e in local for proj in ("up", "down")]
         tensors = w.get_whole(names, device)
-        self.w1 = torch.stack([tensors[f"{prefix}.experts.{e}.up_proj.weight"] for e in range(self.experts)])
-        self.w2 = torch.stack([tensors[f"{prefix}.experts.{e}.down_proj.weight"] for e in range(self.experts)])
-        if self.w1.shape != (self.experts, self.inter, BOLT.latent // 256, 66) or self.w2.shape != (
-                self.experts, BOLT.latent, self.inter // 256, 66):
+        self.w1 = torch.stack([tensors[f"{prefix}.experts.{e}.up_proj.weight"] for e in local])
+        self.w2 = torch.stack([tensors[f"{prefix}.experts.{e}.down_proj.weight"] for e in local])
+        if self.w1.shape != (len(local), self.inter, BOLT.latent // 256, 66) or self.w2.shape != (
+                len(local), BOLT.latent, self.inter // 256, 66):
             raise ValueError(f"{prefix}: encoded expert shapes differ from the pinned Puzzle block")
         if self.router.shape != (self.experts, BOLT.hidden) or self.bias.shape != (self.experts,):
             raise ValueError(f"{prefix}: router shape differs from the pinned Puzzle block")
@@ -66,6 +76,7 @@ class BoltMoe:
 
     @property
     def expert_bytes(self):
+        """Resident bytes of this rank's experts."""
         packed = self.iq2 if self.iq2 is not None else self.b12x
         return packed.bytes if packed is not None else self.w1.numel() + self.w2.numel()
 
@@ -103,6 +114,9 @@ class BoltMoe:
                                                 fallback=self.fallback(fused.shape[0], steps))
         else:
             ids, weights, latent = route_topk(fused, self.bias, self.topk, BOLT.latent, slots, steps, repeat=True)
+        if self.hi - self.lo != self.experts:  # tensor parallel: another rank's expert becomes this rank's first at weight 0
+            mine = (ids >= self.lo) & (ids < self.hi)
+            ids, weights = torch.where(mine, ids - self.lo, 0), torch.where(mine, weights, 0.0)
         if self.b12x is not None:
             routed = self.b12x(latent, ids, weights * BOLT.route_scale)
         elif self.iq2 is not None:
@@ -120,6 +134,7 @@ class BoltMoe:
 
 class BoltBlock(Block):
     def __init__(self, w, index, device, ragged, target):
+        """`target`: this rank's share (`Target.shard`) for the Mamba and attention mixers."""
         self.index, self.kind = index, target.layer_types[index]
         p = f"{BACKBONE}.layers.{index}"
         self.norm = RMSNorm(w.get(f"{p}.norm.weight").to(device), target.rms_norm_eps)
@@ -136,8 +151,10 @@ class Bolt(Nemotron):
         from hibana.cache.ledger import check_load_headroom
         from hibana.target import NEMOTRON_BOLT
         target = target or NEMOTRON_BOLT
-        if get_tp_info().size != 1:
-            raise ValueError("Bolt serves on one Spark")
+        tp = get_tp_info()
+        # this rank's share for the Mamba and attention blocks and the pools; each MoE block splits by its own spec
+        self.full_target = target
+        target = target.shard(tp.size)
         cfg = current()
         self.bolt_experts = cfg.bolt_experts
         # the SSD store keys recurrent state by the arithmetic that produced it: b12x's linears, their launch
@@ -179,7 +196,10 @@ class Bolt(Nemotron):
                     log(f"  loaded {i + 1}/{target.num_layers} Bolt blocks ({time.perf_counter() - started:.0f}s, "
                         f"{torch.cuda.memory_allocated() / 2**30:.1f} GiB)")
             self.final_norm = RMSNorm(w.get(f"{BACKBONE}.norm_f.weight").to(self.device), target.rms_norm_eps)
-            self.lm_head = PackedLinear.load(w, ["language_model.lm_head"], self.device)
+            # vocabulary-parallel: each rank its rows, the logits all-gathered (`logits`)
+            from hibana.weights.sharding import REPLICATED, ColumnParallel
+            self.lm_head = PackedLinear.load(w, ["language_model.lm_head"], self.device,
+                                             ColumnParallel((BOLT.vocab // tp.size,)) if tp.size > 1 else REPLICATED)
             self.vision = self.load_vision(w, log) if cfg.vision else None
             if calibrated is not None:
                 self.w3_identity = self.attach_calibrated(calibrated, log)
@@ -226,9 +246,10 @@ class Bolt(Nemotron):
         missing = sorted(set(calibrated.weights) - set(linears))
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
-        loads = [(name, linears[name], REPLICATED) for name in linears if name in calibrated.weights]
+        loads = [(name, linears[name], linears[name].shard or REPLICATED) for name in linears if name in calibrated.weights]
         for (_, lin, _), copy in zip(loads, calibrated.load_many(loads)):
-            lin.w3, lin.w3_rows = copy, w3.NARROW_ROWS
+            # a tensor-parallel share's rows need not fill the kernel's 128-row blocks (Mamba in_proj: 4640 at TP=4)
+            lin.w3, lin.w3_rows = w3.pad_rows(copy), w3.NARROW_ROWS
         torch.cuda.synchronize()
         if log:
             kept = [name for name in linears if name not in calibrated.weights]
@@ -238,7 +259,7 @@ class Bolt(Nemotron):
 
     @torch.inference_mode()
     def logits(self, hidden):
-        return self.lm_head(hidden.contiguous())
+        return all_gather(self.lm_head(hidden.contiguous()))  # the whole vocabulary on every rank
 
     @torch.inference_mode()
     def head_logits(self, hidden):
@@ -248,4 +269,4 @@ class Bolt(Nemotron):
             return self.logits(hidden)
         from hibana.kernels import w3
         parts = [w3.w3_linear(part.contiguous(), self.draft_lm_head) for part in hidden.reshape(-1, hidden.shape[-1]).split(w3.MAX_ROWS)]
-        return parts[0] if len(parts) == 1 else torch.cat(parts)
+        return all_gather(parts[0] if len(parts) == 1 else torch.cat(parts))  # the copy holds this rank's rows

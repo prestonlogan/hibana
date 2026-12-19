@@ -54,7 +54,7 @@ uv run hibana serve flashnext --tp 2    # on two Sparks linked by their ConnectX
 ```
 
 - **Download:** 186 GB, the model (135 GB) and its 3-bit copy (51 GB)
-- **Input:** text
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** its own MTP head, or the DFlash2 drafter on one Spark (`HIBANA_PROPOSER=dflash2`)
 - **Checkpoints:** [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4),
   [3-bit copy](https://huggingface.co/yemara/Qwen3.8-Flash-Next-NVFP4-sharar-w3-qad)
@@ -73,7 +73,7 @@ uv run hibana serve 27b --tp 2          # on two Sparks linked by their ConnectX
 ```
 
 - **Download:** 36 GB, the model (26 GB) and its 3-bit copy (10 GB)
-- **Input:** text
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** the DFlash2 drafter ([incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2))
 - **Checkpoints:** [RadixArk/Qwen3.8-27B-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4),
   [3-bit copy](https://huggingface.co/yemara/Qwen3.8-27B-NVFP4-sharar-w3)
@@ -135,15 +135,33 @@ uv run hibana serve inkling             # http://127.0.0.1:30007
 
 </details>
 
+<details>
+<summary><h3><img src="https://cdn.jsdelivr.net/npm/@lobehub/icons-static-svg@1.102.0/icons/qwen-color.svg" width="24" height="24" alt=""> Qwen4-35B-A3B</h3></summary>
+
+Qwen's 35B mixture-of-experts model (3B active), on one Spark.
+
+```bash
+uv run hibana serve qwen4               # http://127.0.0.1:30008
+```
+
+- **Download:** 47 GB
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
+- **Draft:** [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) in `exact` and `fast`, its own MTP head in `throughput` (`HIBANA_PROPOSER=dflash2` or `mtp` for either everywhere)
+- **Checkpoint:** [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
+- **More:** [Qwen4-35B-A3B](docs/qwen4.md)
+
+</details>
+
 Not sure which to pick? Side by side:
 
 | Model | Size | Download | Sparks | Images | Command |
 |---|---|---|---|---|---|
-| Qwen3.8-Flash-Next | 125B MoE | 186 GB | 1 or 2 | | `hibana serve flashnext` |
-| Qwen3.8-27B | 27B dense | 36 GB | 1 or 2 | | `hibana serve 27b` |
+| Qwen3.8-Flash-Next | 125B MoE | 186 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve flashnext` |
+| Qwen3.8-27B | 27B dense | 36 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve 27b` |
 | Nemotron 3.5 Super | 120B MoE, 12B active | 124 GB | 1 | yes | `hibana serve nemotron` |
 | Nemotron 3.5 Bolt | 74B MoE, 9B active | 25 GB | 1 | yes | `hibana serve bolt` |
 | Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |
+| Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | with `HIBANA_VISION=1` | `hibana serve qwen4` |
 
 ## Requirements
 
@@ -159,10 +177,11 @@ Not sure which to pick? Side by side:
 
 | | |
 |---|---|
-| `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `bolt`, `inkling`) |
+| `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `bolt`, `inkling`, `qwen4`) |
 | `hibana serve <model> --detach` | The same as a background service; `hibana stop`, `hibana logs -f` |
 | `hibana serve <model> --exact` | The model's own outputs, for benchmarks (the default `fast` profile is faster and slightly lossy; also `--throughput`) |
 | `hibana serve <model> --tp 2` | The Qwen models on two Sparks linked by their ConnectX ports ([tensor parallel](docs/tensor-parallel.md)) |
+| `hibana serve <model> --dp N` | A copy of any model on each of N Sparks behind one endpoint ([data parallel](docs/data-parallel.md)) |
 | `hibana status` | What is serving, with which settings |
 | `hibana cache` | What is cached on the GPU and on the SSD tier (`$HIBANA_RESULTS/ssd/<target>`, up to `HIBANA_SSD_GIB`) |
 | `hibana chat`, `hibana launch claude\|opencode\|aider\|show` | Use the serving model |
@@ -176,7 +195,7 @@ For more details:
 - [Operations](docs/operations.md): settings, serving profiles and the SSD tier
 - [API](docs/api.md): endpoints, tool calls, images and constrained output
 - [Tensor parallel](docs/tensor-parallel.md): serving on two Sparks
-- Models: [Flash-Next](docs/flashnext.md), [Nemotron Super](docs/nemotron.md), [Nemotron Bolt](docs/bolt.md), [Inkling 2 Mini](docs/inkling.md)
+- Models: [Flash-Next](docs/flashnext.md), [Nemotron Super](docs/nemotron.md), [Nemotron Bolt](docs/bolt.md), [Inkling 2 Mini](docs/inkling.md), [Qwen4-35B-A3B](docs/qwen4.md)
 - [Evaluation](docs/evaluation.md): measuring quality and speed
 - [All documentation](docs/README.md) and [contributing](CONTRIBUTING.md)
 

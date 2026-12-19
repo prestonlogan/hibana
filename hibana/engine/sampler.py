@@ -24,6 +24,7 @@ class SamplingParams:
     temperature: float = 0.0
     top_k: int = 20
     top_p: float = 0.95
+    min_p: float = 0.0
     seed: int | None = None
     stop_token_ids: tuple[int, ...] | None = None  # None: the served target's (`Target.stop_token_ids`, Executor.admit)
     ignore_eos: bool = False
@@ -46,6 +47,9 @@ class SamplingParams:
     # unknown, e.g. a raw /generate prompt). The prefix cache snapshots there, rounded down to the prefill forward's
     # 64-token grid (`Executor._checkpoint_positions`): a conversation's next turn keeps the messages before its last.
     message_boundary: int = 0
+    # Report each emitted token's log-probability under the model's own distribution (`token_logprobs`) in
+    # Request.output_logprobs, whatever temperature, top-k and top-p the token was sampled with.
+    logprobs: bool = False
 
     def validate(self) -> None:
         if type(self.max_new_tokens) is not int or self.max_new_tokens < 1:
@@ -53,6 +57,7 @@ class SamplingParams:
         for name, value, valid in (
             ("temperature", self.temperature, lambda x: x >= 0),
             ("top_p", self.top_p, lambda x: 0 < x <= 1),
+            ("min_p", self.min_p, lambda x: 0 <= x <= 1),
         ):
             if type(value) not in (int, float) or not math.isfinite(value) or not valid(value):
                 raise InvalidRequest(f"invalid {name}: {value!r}")
@@ -72,6 +77,11 @@ class SamplingParams:
             raise InvalidRequest("accept_soft must be a finite number >= 0")
         if type(self.message_boundary) is not int or self.message_boundary < 0:
             raise InvalidRequest("message_boundary must be an integer >= 0")
+        if type(self.logprobs) is not bool:
+            raise InvalidRequest("logprobs must be a boolean")
+        if self.logprobs and self.constraint is not None:
+            # the paths mask a grammar's tokens in different places (a copy in decode, in place in verify)
+            raise InvalidRequest("logprobs are not reported for constrained output")
 
     @property
     def greedy(self) -> bool:
@@ -94,6 +104,38 @@ class SamplingParams:
     def soft_scale(self) -> float:
         """e^-accept_soft, the factor on a sampled draft's uniform in the relaxed test (1: exact)."""
         return math.exp(-self.accept_soft)
+
+
+LOGPROB_ROWS = 256  # rows a call normalizes at once: 254 MB of FP32 at the 248K vocabulary
+
+
+def token_logprobs(logits: torch.Tensor, rows: list[int], tokens: list[int], row_map: torch.Tensor | None = None) -> list[float]:
+    """log softmax(logits[row])[token] for each (row, token) pair, in FP32 at temperature 1: the model's distribution
+    before temperature, top-k and top-p. logits: [R, V]; `row_map` (device, int64) maps `rows` to logits rows."""
+    out = []
+    for i in range(0, len(rows), LOGPROB_ROWS):
+        r = torch.tensor(rows[i:i + LOGPROB_ROWS], dtype=torch.int64).to(logits.device, non_blocking=True)
+        if row_map is not None:
+            r = row_map.index_select(0, r)
+        t = torch.tensor(tokens[i:i + LOGPROB_ROWS], dtype=torch.int64).to(logits.device, non_blocking=True)
+        sel = logits.index_select(0, r).float()
+        out.append(sel.gather(1, t[:, None]).squeeze(1) - torch.logsumexp(sel, dim=-1))
+    return torch.cat(out).tolist() if out else []
+
+
+def request_logprobs(reqs, logits: torch.Tensor, outputs: list[list[int]], width: int = 1,
+                     row_map: torch.Tensor | None = None) -> list[list[float] | None]:
+    """Per request, the logprobs of its emitted tokens outputs[i], token j predicted by logits row i * width + j
+    (`row_map` maps that to a packed row), when it reports them (`token_logprobs`), else None. No work when none does."""
+    want = [i for i, r in enumerate(reqs) if r.params.logprobs]
+    if not want:
+        return [None] * len(reqs)
+    flat = token_logprobs(logits, [i * width + j for i in want for j in range(len(outputs[i]))],
+                          [t for i in want for t in outputs[i]], row_map)
+    out: list[list[float] | None] = [None] * len(reqs)
+    for i in want:
+        out[i], flat = flat[:len(outputs[i])], flat[len(outputs[i]):]
+    return out
 
 
 class Sampler:
@@ -124,6 +166,9 @@ class Sampler:
                 kth = row.topk(p.top_k).values[-1]
                 row = torch.where(row < kth, torch.full_like(row, float("-inf")), row)
             probs = torch.softmax(row, dim=-1)
+            if p.min_p > 0.0:
+                probs = torch.where(probs >= p.min_p * probs.amax(), probs, torch.zeros_like(probs))
+                probs = probs / probs.sum()
             if 0.0 < p.top_p < 1.0:
                 sorted_probs, sorted_idx = probs.sort(descending=True)
                 cum = sorted_probs.cumsum(dim=-1)

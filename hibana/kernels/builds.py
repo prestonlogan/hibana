@@ -25,7 +25,8 @@ _builds: list[threading.Thread] = []
 def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
-    from hibana.kernels import fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, verify_attn_cuda, w3
+    from hibana.kernels import (fp8_gemv_cuda, gdn_verify, inkling, iq2_moe, kv_copy, nemotron_moe, nvfp4_moe,
+                                verify_attn_cuda, w3)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
     if target.family == "inkling":
@@ -34,13 +35,17 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         loaders.append(nemotron_moe._module)
         if not cfg.w3_decode or (spec and cfg.proposer == "mtp"):  # the FP8 trunk's decode rows, or the MTP layer's
             loaders.append(fp8_gemv_cuda._module)
+    # the NVFP4 experts' decode and verify (`MoeLayer.small_rows`); Qwen4 has no published 3-bit experts to serve instead
+    w3_experts = cfg.w3_decode and cfg.flashnext_experts == "w3" and target.name != "qwen4"
+    if target.family == "flashnext" and tp_size == 1 and not w3_experts:
+        loaders.append(nvfp4_moe._module)
     if target.name == "bolt" and cfg.bolt_experts == "fp8":
         loaders.append(iq2_moe._module)
     if target.family == "flashnext":
         from hibana.model.flashnext import ple
-        if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode rows (TrunkLinear); a BF16 trunk never calls it
-            loaders.append(fp8_gemv_cuda._module)
-        if tp_size == 1 or cfg.ple_resident == "0":  # two Sparks hold the PLE table in device memory
+        if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode and verify rows (`small_rows`), the MTP head's decode rows
+            loaders += [inkling._module, fp8_gemv_cuda._module]
+        if not ple.resident_on(cfg.ple_resident, tp_size):  # a table in device memory never reads the host maps
             loaders.append(ple._native)
     if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
         loaders.append(w3._module)

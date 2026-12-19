@@ -35,6 +35,10 @@ KV pool and the state pool, from what is available, so that everything it alloca
   same way.
 - **Headroom rule**: the pools plus the post-plan allocations must leave the host floor. An explicit
   `HIBANA_KV_POOL_TOKENS` is held to the same rule, and the server refuses to start with an error naming it otherwise.
+- **Available memory** (`ledger.mem_available_bytes`): `MemAvailable` with the kernel's watermark boost added back. A
+  large GPU allocation fragments memory, and the kernel raises its reclaim watermark until kswapd has reclaimed page
+  cache a second or so later; `MemAvailable` drops by the raise meanwhile, which would make the plan and the checks
+  after the pools disagree about the same free memory.
 - **`memory_gib`** (`/get_server_info`): PyTorch's allocated and reserved bytes, now and at their peak, and the
   process's resident memory.
 - **Retired**: the prefill reserve (a flat 8 GiB) and the plan margin (a flat 4 GiB, or half of what was left): both

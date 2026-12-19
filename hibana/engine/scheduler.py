@@ -16,7 +16,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from hibana.engine.request import Request
+from hibana.engine.request import Request, State
 from hibana.engine.contracts import ExecutionBackend
 from hibana.engine.sampler import SamplingParams
 
@@ -118,16 +118,16 @@ class Scheduler:
         self.queue.append(req)
         return req
 
-    def cancel(self, req: Request) -> None:
+    def cancel(self, req: Request, reason: str = "cancelled") -> None:
         if req.finished:
             return
-        req.cancel()
+        req.cancel(reason)
         if req in self.queue:
             self.queue.remove(req)
             forget = getattr(self.ex, "forget", None)  # not in ExecutionBackend: test executors lack it
             if forget is not None:
                 forget(req)  # a restore may hold its path
-            req._finish("cancelled")
+            req._finish(req.cancel_reason)
             req.released = True  # queued requests own no resources
             self.metrics.cancelled += 1
 
@@ -191,12 +191,12 @@ class Scheduler:
             for req in list(lst):
                 if req.finished or req.cancel_requested:
                     if req.cancel_requested and not req.finished:
-                        req._finish("cancelled")
+                        req._finish(req.cancel_reason)
                     self.ex.release(req)
                     lst.remove(req)
                     if req.trace_rounds is not None and self.sink is not None and req.output_ids:
                         self.sink.record(req)
-                    if req.finish_reason == "cancelled":
+                    if req.state is State.CANCELLED:
                         self.metrics.cancelled += 1
                     else:
                         self.metrics.finished += 1

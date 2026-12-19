@@ -87,13 +87,15 @@ def verify_add_norm(x, residual, weight, eps):
 
 
 @triton.jit
-def _gated_norm(X, Z, W, Y, M: tl.constexpr, N: tl.constexpr,
+def _gated_norm(X, Z, W, Y, M: tl.constexpr, N: tl.constexpr, HV: tl.constexpr, Z0: tl.constexpr,
                 EPS: tl.constexpr, ROWS: tl.constexpr):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, N)
     mask = row[:, None] < M
     x = tl.load(X + row[:, None] * N + col[None, :], mask, 0).to(tl.float32)
-    z = tl.load(Z + row[:, None] * N + col[None, :], mask, 0).to(tl.float32)
+    tok = row // HV
+    head = row % HV
+    z = tl.load(Z + tok[:, None] * Z0 + head[:, None] * N + col[None, :], mask, 0).to(tl.float32)
     weight = tl.load(W + col).to(tl.float32)
     variance = tl.sum(x * x, 1) / N
     rstd = tl.rsqrt(variance.to(tl.float64) + tl.full((), EPS, tl.float64))
@@ -104,12 +106,17 @@ def _gated_norm(X, Z, W, Y, M: tl.constexpr, N: tl.constexpr,
 
 def verify_gated_norm(core, z, weight, eps, head_dim=128):
     """GDN norm with the compiled reference's FP64 scalar promotion."""
-    assert core.is_contiguous() and z.is_contiguous()
+    assert core.is_contiguous() and z.numel() == core.numel()
+    if z.is_contiguous():
+        hv, z_stride = 1, head_dim
+    else:
+        assert z.ndim == 2 and z.stride(1) == 1 and z.shape[1] % head_dim == 0
+        hv, z_stride = z.shape[1] // head_dim, z.stride(0)
     rows = core.numel() // head_dim
     out = torch.empty_like(core)
     # 48 SMs on GB10; this is also the reference's per-head launch layout.
     block = min(triton.next_power_of_2(triton.cdiv(rows, 96)), 4)
     _gated_norm[(triton.cdiv(rows, block),)](
-        core, z, weight, out, rows, head_dim, eps, block, num_warps=1, num_stages=3,
+        core, z, weight, out, rows, head_dim, hv, z_stride, eps, block, num_warps=1, num_stages=3,
     )
     return out

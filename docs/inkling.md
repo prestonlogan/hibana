@@ -16,8 +16,8 @@ serve the calibrated [3-bit checkpoint](#3-bit-checkpoint) (the routed experts, 
 decode), quantize the rest of the attention projections and the vocabulary head to FP8 at load, share experts within a budget ([expert
 sharing](#expert-sharing)) and accept sampled requests' drafts softly within a gate ([relaxed
 verification](#relaxed-verification)), and accept greedy requests' drafts within the target's top 2 and 0.5 logits;
-`throughput` decodes up to 16 requests together.
-Every profile keeps the SSD tier on, as the other targets do.
+`exact` and `fast` decode up to 32 requests together and `throughput` up to 64, drafting at every batch ([requests
+together](#requests-together)). Every profile keeps the SSD tier on, as the other targets do.
 
 ## The model
 
@@ -167,8 +167,7 @@ request that resumes from a cached prefix finds its draft context in the pages i
 (`proposers/dspark.py`) keeps one row a request.
 
 A round drafts the block and verifies the first 3 drafts (`HIBANA_SPEC_DEPTHS`): each verified row reads its own
-experts, and the drafts past the third are rarely reached. Past four requests `exact` decodes plainly and `throughput`
-keeps drafting (at 16 streams, FP8 trunk with keep 6 at 16:64 and exact acceptance: 243.3 tokens/s against 196.0 without
+experts, and the drafts past the third are rarely reached. Every profile keeps drafting past four requests (at 16 streams, FP8 trunk with keep 6 at 16:64 and exact acceptance: 243.3 tokens/s against 196.0 without
 the drafter, [DFlash2](#dflash2)'s second table); the drafter's context for each step's rows is then one batched commit
 (16 requests: 79.7 ms a step, against 83.4 a request at a time and 79.6 without the drafter). Drafts are the draft's
 argmax; a sampled request verifies them by rejection sampling. The draft runs in a CUDA graph per batch bucket and
@@ -202,8 +201,8 @@ before the softcap (`Inkling.head_logits`). Its context is a 2,048-position wind
 kept with each cached prefix and stored with it by the SSD tier, as for the 27B. With it the bundled DSpark drafter is
 not loaded.
 
-A round verifies all 7 drafts at one to four requests (`HIBANA_SPEC_DEPTHS=1:7,2:7,4:7,8:0,16:0`; `throughput` at
-every batch). On six chat, code and math prompts (greedy, 128 tokens) it emits 3.63 tokens a round against DSpark's
+A round verifies all 7 drafts at every batch (`HIBANA_SPEC_DEPTHS=1:7,2:7,4:7,8:7,16:7,32:7`). On six chat, code
+and math prompts (greedy, 128 tokens) it emits 3.63 tokens a round against DSpark's
 2.39 at the same depth (2.57 and 2.20 at depth 3), and every emitted token agrees with a stand-alone prefill as often
 as DSpark's. Served on one GB10 over the 18 h2h prompts (as [DSpark](#dspark)'s table; one run each), `exact`:
 
@@ -278,7 +277,7 @@ requests a server, LiveCodeBench v6 at 256K with 4 seeds, GPQA Diamond at 120K w
 +0.73) and -0.51 (-2.36 to +1.35), DFlash2 -0.07 (-1.89 to +1.69) and -0.51 (-2.86 to +2.02). At s = 0.5 the same
 stack lost LiveCodeBench 2.1 points with DSpark (-3.89 to -0.44) and 2.8 with DFlash2 (-4.77 to -0.73), its answers
 20-24% longer and more of them at the cap. At temperature 1.0 over the 18 h2h prompts (thinking off, 1,024 tokens, one
-Spark, drafts at every batch; 8 and 16 requests are `throughput`) it decodes, against the FP8 trunk with exact
+Spark, drafts at every batch) it decodes, against the FP8 trunk with exact
 acceptance and no sharing:
 
 | tokens/s | 1 | 4 | 8 | 16 requests |
@@ -335,6 +334,23 @@ Expert sharing still pays with the 3-bit experts: without it they decode 9-22% s
 Against `exact`, the lossy-change gate's first layer (decode step, one row a step) puts the 3-bit experts at KL 0.036
 and 92.6% argmax agreement, and the experts with the attention copies at 0.050 and 91.3%, against the floor's 0.016
 and 95.0%; both keep DFlash2's tokens a round (x1.035 and x1.019).
+
+## Requests together
+
+`exact` and `fast` decode up to 32 requests together, `throughput` up to 64; the KV pool holds about 0.8M tokens, past
+the four 32K requests every cap guarantees. Thinking load on one Spark (the spark-bench harness's `think_load.py`:
+effort high, T 0.8, 4,096 tokens, twice as many requests as streams), aggregate tokens/s:
+
+| Streams | 1 | 4 | 8 | 16 | 24 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| `fast`, up to 4 requests | | | 311 | | 312 | | |
+| `fast`, up to 32 | 141 | 294 | 448 | 659 | 732 | 860 | |
+| `exact`, up to 32, drafting past four | | 158 | 241 | 380 | 454 | 545 | |
+| `exact`, up to 32, plain decode past four | | | 100 | 147 | 185 | 217 | |
+| `throughput`, up to 64 | | | | 680 | | 879 | 1,016 |
+
+With 4 requests at a time the rest queue: at 24 streams the median first token came after 209 s (`fast`) and 373 s
+(`exact`), under 1 s with 32. Twenty-four streams pad to the 32-request graphs.
 
 ## Memory
 

@@ -2,7 +2,8 @@
 
 [Nemotron Bolt](bolt.md) uses the same Mamba runtime with a separate packed checkpoint and per-block expert geometry.
 
-A serving target (`hibana serve nemotron`, `hibana/model/nemotron/`), on one Spark. Checkpoint:
+A serving target (`hibana serve nemotron`, `hibana/model/nemotron/`), on one Spark or tensor-parallel on two or four in
+`fast` and `throughput` ([tensor parallel](tensor-parallel.md#nemotron)). Checkpoint:
 `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` at `6aae0d6` (NVIDIA's ModelOpt export: NVFP4 routed and shared
 experts, FP8 Mamba, attention and lm_head projections, BF16 embeddings, router and latent projections). The text model
 and its MTP head are served, and the C-RADIO vision tower and its projector for image input ([images](#images)).

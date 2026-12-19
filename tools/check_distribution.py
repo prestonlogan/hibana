@@ -42,6 +42,7 @@ def main():
         required = ['hibana/kernels/csrc/fp8_gemv.cu', 'hibana/kernels/csrc/w3_gemm.cu',
                     'hibana/kernels/csrc/ple_gather.cpp',
                     'hibana/kernels/csrc/ggml_codec.cuh', 'hibana/kernels/csrc/iq2_moe.cu',
+                    'hibana/kernels/csrc/nvfp4.cuh', 'hibana/kernels/csrc/nvfp4_moe.cu',
                     'hibana/kernels/qsa/csrc/query_prep.cu',
                     'hibana/kernels/qsa/csrc/compression.cu',
                     'hibana/kernels/qsa/csrc/topk_pages.cu',

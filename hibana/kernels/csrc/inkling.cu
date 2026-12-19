@@ -771,10 +771,46 @@ __global__ void __launch_bounds__(kGemvMaxSplit * kGemvPerBlock * 32) gemv_kerne
 // contiguous along the row; the products are the same. One to three segments. Its NF12 copy's rows too: a thread reads
 // a 384-byte chunk's meta words 2 j, 2 j + 1 and 16 + 2 j, 17 + 2 j and their groups' low bytes, and rebuilds the BF16
 // values on the way to shared memory, so the copy gives the matrix's bits from three quarters of the bytes.
+// An E4M3 matrix's input may come before its activation (ACT): F.silu's bits or `silu_mul`'s of a [gate | up] row,
+// computed once a block as the input is staged. A matrix of few output rows splits K over blockIdx.y (`splits`): each
+// slice's unscaled sums go to `ws`, and the last of a tile's slices to finish (`done`, which it resets) adds them in
+// slice order, so a row's bits depend on the split but not on M.
 constexpr int kQkvTile = 32;   // output rows a block
 constexpr int kQkvK = 256;     // columns a step
 constexpr int kQkvSplit = 4;   // warp groups splitting a step's columns
 constexpr int kQkvThreads = kQkvTile * 2 * kQkvSplit;
+
+constexpr int kActNone = 0, kActSilu = 1, kActSiluMul = 2;  // `flashnext_fused.ACT_*`
+
+// F.silu on CUDA: x / (1 + exp(-x)) in FP32 with the precise expf and an IEEE division
+__device__ __forceinline__ float silu_torch(float v) { return __fdiv_rn(v, 1.f + expf(-v)); }
+
+// `flashnext_fused.silu_mul`'s instructions (Triton's sigmoid: ex2.approx and div.full), so its bits
+__device__ __forceinline__ float silu_mul_triton(float g, float u) {
+  float t, e, d, s, y;
+  asm("mul.rn.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g));
+  asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(t));
+  asm("add.rn.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
+  asm("div.full.f32 %0, %1, %2;" : "=f"(s) : "f"(1.f), "f"(d));
+  asm("mul.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(s), "f"(g));
+  asm("mul.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(y), "f"(u));
+  return y;
+}
+
+// Eight BF16 inputs after the activation, rounded to BF16 as the unfused chain stores them; `up`: SiLU-mul's.
+template <int ACT>
+__device__ __forceinline__ uint4 activate(uint4 x, uint4 up) {
+  const uint16_t* xh = reinterpret_cast<const uint16_t*>(&x);
+  const uint16_t* uh = reinterpret_cast<const uint16_t*>(&up);
+  uint4 out;
+  __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&out);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float v = bf16_to_float(xh[j]);
+    oh[j] = __float2bfloat16_rn(ACT == kActSilu ? silu_torch(v) : silu_mul_triton(v, bf16_to_float(uh[j])));
+  }
+  return out;
+}
 
 __device__ __forceinline__ unsigned load_pair(const uint16_t* p) { return *reinterpret_cast<const unsigned*>(p); }
 __device__ __forceinline__ void mma_bf16(float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
@@ -782,12 +818,12 @@ __device__ __forceinline__ void mma_bf16(float* c, unsigned a0, unsigned a1, uns
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <int NT, int F>  // 8-row groups of inputs: rows <= 8 NT; F: how the matrix is stored
+template <int NT, int F, int ACT = kActNone>  // 8-row groups of inputs: rows <= 8 NT; F: how the matrix is stored
 __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
                                                           const float* __restrict__ scales, uint16_t* __restrict__ y, int rows, int k,
                                                           int n, int first, int second, int64_t set_stride,
-                                                          const uint4* __restrict__ escapes) {
-  constexpr bool RAW = F == kBf16, NF12 = F == kNf12;
+                                                          const uint4* __restrict__ escapes, float* __restrict__ ws, int* __restrict__ done) {
+  constexpr bool RAW = F == kBf16, NF12 = F == kNf12, GATED = ACT == kActSiluMul;
   grid_launch();
   int tile = blockIdx.x, seg = 0, begin = 0, end = first;
   const int tiles0 = (first + kQkvTile - 1) / kQkvTile, tiles1 = (second - first + kQkvTile - 1) / kQkvTile;
@@ -804,13 +840,14 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
   float c[NT][4] = {};
   constexpr int WP = NF12 ? 2 : RAW ? 4 : kQkvK / (32 * kQkvSplit);     // 16-byte weight loads a thread a step
   constexpr int XP = (NT * 8 * kQkvK + kQkvThreads * 8 - 1) / (kQkvThreads * 8);  // and input loads
-  uint4 wr[WP], xr[XP];
+  uint4 wr[WP], xr[XP], xu[GATED ? XP : 1];  // xu: SiLU-mul's up halves
   uint2 wm[2];  // NF12: the meta words of the groups in wr
   const int own = tid / (kQkvThreads / kQkvTile), j8 = tid % (kQkvThreads / kQkvTile);  // BF16, NF12: the thread's row, its place in it
-  const int steps = k / kQkvK;
-  for (int step = -1; step < steps; ++step) {
+  const int steps = k / kQkvK, s0 = blockIdx.y * steps / gridDim.y, s1 = (blockIdx.y + 1) * steps / gridDim.y;  // this K slice's steps
+  const int64_t ld = GATED ? 2 * k : k;  // an input row's length
+  for (int step = s0 - 1; step < s1; ++step) {
     const int kb = (step + 1) * kQkvK;
-    if (kb < k) {  // the next step's bytes into registers
+    if (step + 1 < s1) {  // the next step's bytes into registers
 #pragma unroll
       for (int j = 0; j < WP; ++j) {
         const int i = tid * 16 + j * kQkvThreads * 16, rr = RAW || NF12 ? own : i / kQkvK, kk = i % kQkvK;
@@ -829,19 +866,23 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
         wr[j] = v;
         if constexpr (NF12) wm[j] = u;
       }
-      if (step < 0) grid_wait();  // the inputs are the previous kernel's
+      if (step < s0) grid_wait();  // the inputs are the previous kernel's
 #pragma unroll
       for (int j = 0; j < XP; ++j) {
         const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
-        uint4 v = make_uint4(0, 0, 0, 0);
+        uint4 v = make_uint4(0, 0, 0, 0), u = make_uint4(0, 0, 0, 0);
         if (t < rows) {
-          const uint16_t* p = xs + static_cast<int64_t>(t) * k + kb + kk;
+          const uint16_t* p = xs + t * ld + kb + kk;
           asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+          if constexpr (GATED) {
+            asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(p + k));
+          }
         }
         xr[j] = v;
+        if constexpr (GATED) xu[j] = u;
       }
     }
-    if (step >= 0) {  // this step's products from shared memory
+    if (step >= s0) {  // this step's products from shared memory
 #pragma unroll
       for (int ki = 0; ki < kQkvK / kQkvSplit; ki += 16) {
         const int kc = part * (kQkvK / kQkvSplit) + ki;
@@ -852,7 +893,7 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
       }
       __syncthreads();
     }
-    if (kb < k) {  // the next step into shared memory, the weights as BF16 (exact from E4M3 and from NF12)
+    if (step + 1 < s1) {  // the next step into shared memory, the weights as BF16 (exact from E4M3 and from NF12)
 #pragma unroll
       for (int j = 0; j < WP; ++j) {
         if constexpr (NF12) {
@@ -880,7 +921,7 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
 #pragma unroll
       for (int j = 0; j < XP; ++j) {
         const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
-        if (t < NT * 8) *reinterpret_cast<uint4*>(&sx[t][kk]) = xr[j];
+        if (t < NT * 8) *reinterpret_cast<uint4*>(&sx[t][kk]) = ACT == kActNone ? xr[j] : activate<ACT>(xr[j], xu[GATED ? j : 0]);  // act(0) = 0
       }
       __syncthreads();
     }
@@ -893,22 +934,45 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
     for (int z = 0; z < 4; ++z) partial[part][token + z % 2][warp * 16 + r + (z / 2) * 8] = c[t][z];
   }
   __syncthreads();
-  if (part != 0) return;
   const float scale = RAW ? 1.f : scales[seg];
+  const int slices = gridDim.y;
+  if (part == 0) {
 #pragma unroll
-  for (int t = 0; t < NT; ++t) {
-    const int token = t * 8 + lane % 4 * 2;
+    for (int t = 0; t < NT; ++t) {
+      const int token = t * 8 + lane % 4 * 2;
 #pragma unroll
-    for (int z = 0; z < 4; ++z) {
-      const int row = base + warp * 16 + r + (z / 2) * 8, tt = token + z % 2;
-      if (row < end && tt < rows) {
-        float v = partial[0][tt][row - base];
+      for (int z = 0; z < 4; ++z) {
+        const int row = base + warp * 16 + r + (z / 2) * 8, tt = token + z % 2;
+        if (row < end && tt < rows) {
+          float v = partial[0][tt][row - base];
 #pragma unroll
-        for (int p = 1; p < kQkvSplit; ++p) v += partial[p][tt][row - base];
-        y[static_cast<int64_t>(tt) * n + row] = float_to_bf16(v * scale);
+          for (int p = 1; p < kQkvSplit; ++p) v += partial[p][tt][row - base];
+          if (slices == 1) {
+            y[static_cast<int64_t>(tt) * n + row] = float_to_bf16(v * scale);
+          } else {
+            ws[(static_cast<int64_t>(blockIdx.y) * rows + tt) * n + row] = v;
+          }
+        }
       }
     }
   }
+  if (slices == 1) return;
+  __shared__ int last;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(done + blockIdx.x, 1) == slices - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  for (int i = tid; i < rows * kQkvTile; i += kQkvThreads) {  // the tile's sums, slice by slice
+    const int tt = i / kQkvTile, row = base + i % kQkvTile;
+    if (row < end) {
+      float v = __ldcg(ws + static_cast<int64_t>(tt) * n + row);
+      for (int p = 1; p < slices; ++p) v += __ldcg(ws + (static_cast<int64_t>(p) * rows + tt) * n + row);
+      y[static_cast<int64_t>(tt) * n + row] = float_to_bf16(v * scale);
+    }
+  }
+  if (tid == 0) done[blockIdx.x] = 0;
 }
 
 // -------------------------------------------------------------------------------------------------- experts
@@ -1768,7 +1832,8 @@ __global__ void __launch_bounds__(kThreads, 2) swa_kernel(
 
 // The decode glue's entry points (the kernels' comments have the arithmetic). An empty tensor stands for "none".
 torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes = {});
-torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes = {});
+torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes = {},
+                  int64_t splits = 1, int64_t act = 0, torch::Tensor workspace = {}, torch::Tensor done = {});
 
 torch::Tensor mix(torch::Tensor states, int64_t count, torch::Tensor partial, torch::Tensor queries, int64_t outputs,
                   torch::Tensor down, torch::Tensor forget, torch::Tensor gain, torch::Tensor sources,
@@ -2067,13 +2132,17 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t seco
 // x [M, K] or [S, M, K] BF16 and w [N, K], E4M3 with an FP32 scale a segment or BF16, or a BF16 matrix's NF12 copy
 // (uint8 [N, 3K / 2], its scales and its side buffer `escapes`): one to three stacked matrices (rows from `first` and
 // `second`, N for none), 5 <= M <= 24, K a multiple of 256 -> [M, N] BF16 (`qkv_kernel`). Programmatic dependent
-// launch as `gemv`.
-torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes) {
+// launch as `gemv`. One E4M3 matrix may take its input before `act` (1 F.silu, 2 SiLU-mul of x [M, 2K]) and split K
+// in `splits` slices, whose sums go through `workspace` (FP32, >= splits M N) and `done` (int32, a counter an output
+// tile, zero between calls: the kernel resets it).
+torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales, torch::Tensor escapes,
+                  int64_t splits, int64_t act, torch::Tensor workspace, torch::Tensor done) {
   check(x.is_cuda() && (x.dim() == 2 || x.dim() == 3) && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x must be contiguous BF16 [(S,) M, K]");
-  const int sets = x.dim() == 3 ? x.size(0) : 1, m = x.size(-2), k = x.size(-1), n = w.size(0);
   const bool fp8 = w.scalar_type() == torch::kFloat8_e4m3fn, nf12 = w.scalar_type() == torch::kUInt8;
-  check(w.dim() == 2 && w.is_contiguous() && (fp8 || nf12 || w.scalar_type() == torch::kBFloat16) && w.size(1) == (nf12 ? k / 2 * 3 : k),
-        "w must be contiguous E4M3 or BF16 [N, K], or NF12 [N, 3K / 2]");
+  check(w.dim() == 2 && w.is_contiguous() && (fp8 || nf12 || w.scalar_type() == torch::kBFloat16), "w must be contiguous E4M3 or BF16 [N, K], or NF12 [N, 3K / 2]");
+  const int sets = x.dim() == 3 ? x.size(0) : 1, m = x.size(-2), k = nf12 ? w.size(1) / 3 * 2 : w.size(1), n = w.size(0);
+  check(act >= 0 && act <= 2 && (act == 0 || (fp8 && sets == 1)), "an activation goes with one input set and an E4M3 matrix");
+  check(x.size(-1) == (act == 2 ? 2 * k : k) && (!nf12 || w.size(1) % 3 == 0), "x does not match w's columns");
   const int segments = 1 + (first < n) + (second < n);
   check(0 < first && first <= second && second <= n && (sets == 1 || sets == segments), "the segments do not match w or x's sets");
   check(!(fp8 || nf12) || (scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.numel() == segments),
@@ -2081,6 +2150,11 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
   check(!nf12 || (escapes.is_cuda() && escapes.scalar_type() == torch::kInt16 && escapes.is_contiguous() && escapes.dim() == 2 &&
                   escapes.size(0) >= 1 && escapes.size(1) == 8), "an NF12 matrix has an int16 [E, 8] side buffer");
   check(m >= 5 && m <= 24 && k % kQkvK == 0, "unexpected projection shape");
+  const int tiles = (first + kQkvTile - 1) / kQkvTile + (second - first + kQkvTile - 1) / kQkvTile + (n - second + kQkvTile - 1) / kQkvTile;
+  check(splits >= 1 && (k / kQkvK) % splits == 0, "splits must divide K's 256-column steps");
+  check(splits == 1 || (segments == 1 && sets == 1 && workspace.scalar_type() == torch::kFloat32 && workspace.is_contiguous() &&
+                        workspace.numel() >= splits * m * n && done.scalar_type() == torch::kInt32 && done.is_contiguous() && done.numel() >= tiles),
+        "a split call takes one matrix, an FP32 workspace of splits M N and an int32 counter a tile");
   auto out = torch::empty({m, n}, x.options());
   const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
   const auto* wp = reinterpret_cast<const uint8_t*>(w.data_ptr());
@@ -2088,8 +2162,10 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
   const auto* ep = nf12 ? reinterpret_cast<const uint4*>(escapes.data_ptr()) : nullptr;
   auto* op = reinterpret_cast<uint16_t*>(out.data_ptr());
   const int fi = first, si = second;
+  float* wsp = splits > 1 ? workspace.data_ptr<float>() : nullptr;
+  int* dp = splits > 1 ? done.data_ptr<int>() : nullptr;
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3((fi + kQkvTile - 1) / kQkvTile + (si - fi + kQkvTile - 1) / kQkvTile + (n - si + kQkvTile - 1) / kQkvTile);
+  cfg.gridDim = dim3(tiles, splits);
   cfg.blockDim = dim3(kQkvThreads);
   cfg.stream = c10::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute attr[1];
@@ -2098,10 +2174,12 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   const int64_t stride = sets > 1 ? static_cast<int64_t>(m) * k : 0;
-#define LAUNCH_QKV(NT_)                                                                                                 \
-  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8>, xp, wp, sp, op, m, k, n, fi, si, stride, ep)     \
-                 : nf12 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kNf12>, xp, wp, sp, op, m, k, n, fi, si, stride, ep) \
-                        : cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kBf16>, xp, wp, sp, op, m, k, n, fi, si, stride, ep))
+#define LAUNCH_QKV(NT_)                                                                                                            \
+  C10_CUDA_CHECK(act == 1 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8, kActSilu>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, wsp, dp)    \
+                 : act == 2 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8, kActSiluMul>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, wsp, dp) \
+                 : fp8 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kFp8>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, wsp, dp)                   \
+                 : nf12 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kNf12>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, wsp, dp)                \
+                        : cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, kBf16>, xp, wp, sp, op, m, k, n, fi, si, stride, ep, wsp, dp))
   if (m <= 8) {
     LAUNCH_QKV(1);
   } else if (m <= 16) {
@@ -2276,6 +2354,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route_logits", &route_logits);
   m.def("gemv", &gemv);
   m.def("qkv", &qkv);
+  m.attr("GEMV_ROW_BYTES") = kGemvMaxSplit * kGemvChunks * 512;  // the longest matrix row `gemv` takes
   m.def("rms", &rms);
   m.def("state", &state);
   m.def("prefill_swa", &prefill_swa);

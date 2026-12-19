@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from hibana.distributed import broadcast_pyobj, expect_peer_exit, get_tp_info
+from hibana.distributed import broadcast_step, expect_peer_exit, get_tp_info
 from hibana.engine.config import current
 from hibana.engine.grammar import Grammars
 from hibana.engine.request import Request
@@ -126,9 +126,10 @@ class EngineLoop:
             raise
         return ticket
 
-    def cancel(self, ticket: Ticket) -> None:
+    def cancel(self, ticket: Ticket, reason: str = "cancelled") -> None:
+        """Stop a request; `reason` is the finish reason it records (engine/request.py CANCEL_REASONS, or "stop")."""
         try:
-            self._enqueue(("cancel", ticket))
+            self._enqueue(("cancel", ticket, reason))
         except EngineUnavailable:
             pass  # failure/shutdown owns cleanup
 
@@ -145,7 +146,7 @@ class EngineLoop:
 
     # ---- engine thread ----
     def _apply(self, cmd: tuple):
-        """Apply one scheduler command, alike on every rank: ("submit", ids, params, media), ("cancel", request_id),
+        """Apply one scheduler command, alike on every rank: ("submit", ids, params, media), ("cancel", request_id, reason),
         ("flush",) or ("stop",). The primary records it for the other ranks."""
         kind, result = cmd[0], None
         if kind == "submit":
@@ -153,7 +154,7 @@ class EngineLoop:
         elif kind == "cancel":
             req = next((r for r in (*self.sched.queue, *self.sched.prefilling, *self.sched.running) if r.request_id == cmd[1]), None)
             if req is not None:
-                self.sched.cancel(req)
+                self.sched.cancel(req, cmd[2])
         elif kind == "flush":
             self.sched.ex.flush_cache()
         elif kind == "stop":
@@ -174,14 +175,14 @@ class EngineLoop:
 
     def _recv_commands_rank1(self) -> None:
         """Apply what the primary applied since the last call."""
-        for cmd in broadcast_pyobj(None):
+        for cmd in broadcast_step(None):
             if cmd[0] == "submit" and cmd[2].constraint is not None:
                 cmd[2].constraint = self.grammars.recompile(cmd[2].constraint)
             self._apply(cmd)
 
     def _broadcast_applied(self) -> None:
         if self.tp.size > 1:
-            broadcast_pyobj(self._applied)
+            broadcast_step(self._applied)
         self._applied = []
 
     def _handle(self, cmd) -> None:
@@ -202,9 +203,9 @@ class EngineLoop:
             self.tickets[req.request_id] = ticket
             _notify(ticket.loop, _resolve, ticket.ready, True)
         elif kind == "cancel":
-            ticket = cmd[1]
+            _, ticket, reason = cmd
             if ticket.req is not None:
-                self._apply(("cancel", ticket.req.request_id))
+                self._apply(("cancel", ticket.req.request_id, reason))
         elif kind == "flush":
             _, fut, loop = cmd
             try:

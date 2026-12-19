@@ -66,6 +66,18 @@ def test_inkling_softcapped_experts(m):
     matches_reference(experts, x, ids, weights)
 
 
+@pytest.mark.parametrize("m", [1, 5, 16, 64, 200])
+def test_qwen4_experts(m):
+    """Qwen4's geometry (2048 wide, 512 inner, top 8): Flash-Next's gated experts in the kernel's `Qwen4Shape`."""
+    experts = random_experts(2048, 512, seed=11)
+    assert w3_moe.gated(experts) and not w3_moe.softcapped(experts)
+    torch.manual_seed(700 + m)
+    x = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:8] for _ in range(m)]).to(torch.int32)
+    weights = torch.softmax(torch.randn(m, 8, device="cuda"), -1)
+    matches_reference(experts, x, ids, weights)
+
+
 @pytest.mark.parametrize("k", [1, 5, 9])
 @pytest.mark.parametrize("m", [1, 5, 64, 200])  # 200 rows x 5: 1,000 pairs, sorted outside the kernel
 def test_fewer_experts_per_row(experts, m, k):
@@ -223,3 +235,29 @@ def test_sum_of_bf16_pairs(m):
     assert float((got - expected).norm() / expected.norm()) < 2e-3
     fp32 = w3_moe.w3_moe(experts, x, ids, weights).float()
     assert float((got - fp32).norm() / fp32.norm()) < 4e-3
+
+
+@pytest.mark.parametrize("na,nb,k", [(2560, 1536, 2560), (2560, 1536, 5120)])
+def test_w3_cat_rows_matches_separate_bitwise(na, nb, k):
+    """`w3.cat_rows` fuses two W3 matrices with zero-copy slice views and bitwise-identical outputs at equal splits."""
+    from hibana.kernels import w3
+    torch.manual_seed(77)
+    wa = w3.pack(torch.randn(na, k, device="cuda"))
+    wb = w3.pack(torch.randn(nb, k, device="cuda"))
+    fused, va, vb = w3.cat_rows(wa, wb)
+    assert va.planes.data_ptr() == fused.planes.data_ptr()
+    assert vb.planes.data_ptr() == fused.planes.data_ptr() + va.planes.numel() * 4
+    for m in (1, 16, 32, 64):
+        xq, xs = w3.quant_groups(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+        qa, qb = w3.w3_linear(xq, va, xs, splits=4), w3.w3_linear(xq, vb, xs, splits=4)
+        fa, fb = w3.w3_linear(xq, fused, xs, splits=4).split([na, nb], dim=-1)
+        assert torch.equal(fa.contiguous().view(torch.int16), qa.view(torch.int16))
+        assert torch.equal(fb.contiguous().view(torch.int16), qb.view(torch.int16))
+    if (na, nb, k) == (2560, 1536, 2560):
+        # Default splits match the separate projections across all narrow row buckets (1..64)
+        for m in (1, 16, 32, 64):
+            xq, xs = w3.quant_groups(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+            qa, qb = w3.w3_linear(xq, va, xs), w3.w3_linear(xq, vb, xs)
+            fa, fb = w3.w3_linear(xq, fused, xs).split([na, nb], dim=-1)
+            assert torch.equal(fa.contiguous().view(torch.int16), qa.view(torch.int16))
+            assert torch.equal(fb.contiguous().view(torch.int16), qb.view(torch.int16))

@@ -60,7 +60,8 @@ class FlashNextIndexer:
         tp_size = get_tp_info().size
         geometry = (target.num_attention_heads, target.num_kv_heads, target.head_dim)
         supported = ((tp_size == 1 and geometry == (24, 2, 256))
-                     or (tp_size == 2 and geometry == (12, 1, 256)))
+                     or (tp_size == 2 and geometry == (12, 1, 256))
+                     or (tp_size == 4 and geometry == (6, 1, 256)))
         index_geometry = (self.heads, self.dim, self.ratio, self.budget, self.rotary_dim)
         reason = None
         if cfg.stable_numerics:

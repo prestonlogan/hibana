@@ -65,6 +65,19 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
             from hibana.model.lilicorr import LiLiCorrDraftModel
             cls = LiLiCorrDraftModel
         adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
+        from hibana.engine.config import current
+        cfg = current()
+        if cfg.draft_head != "fp8" and not cfg.w3_decode and cls is ParallelDraftModel and model.target.name == "qwen4":
+            # Qwen4 (no 3-bit decode copies): the selector's top-k from a low-bit copy of the lm_head, its shortlist
+            # rescored by the FP8 rows; the shortlist is 4x the top-k, so the exact top-k is nearly always on it
+            # (verification is unchanged). Tensor-parallel ranks each hold a slice of the vocabulary and agree on the
+            # shortlist through the vocabulary-parallel head. Flash-Next's DFlash2 keeps the head the verify reads.
+            from hibana.distributed import get_tp_info
+            from hibana.proposers.draft_head import ShortlistHead, VocabParallelHead
+            top_k = json.loads((snapshot / 'config.json').read_text())['dflash_config']['selector_top_k']
+            rescore = max(cfg.draft_head_rescore, 4 * top_k)
+            adapter.model.draft_head = (VocabParallelHead(model.lm_head, cfg.draft_head, rescore) if get_tp_info().size > 1
+                                        else ShortlistHead(model.lm_head, None, cfg.draft_head, rescore))
         calibration = dict(model.target.draft_calibration).get(proposer)
         if draft_dir is None and calibration is not None:  # the pinned draft's own fit; --draft checkpoints score raw
             adapter.calibration = calibration

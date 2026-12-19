@@ -1,4 +1,4 @@
-"""DFlash2 far pages (HIBANA_DRAFT_PAGES): the target's page ranking in every KV format, the page store's round trip
+"""HiDraft (HIBANA_HIDRAFT): the target's page ranking in every KV format, the page store's round trip
 through the drive, and a round's pick, read-back and in-place read against keys rotated at the packed positions."""
 import os
 import types
@@ -10,7 +10,7 @@ import torch
 from hibana.cache.kv_pool import KvPool
 from hibana.kernels.kv_fp4 import nvfp4_round
 from hibana.model.parallel_draft import frequencies, rotate
-from hibana.proposers.draft_pages import DraftPages, PagedKV, chain
+from hibana.proposers.hidraft import DraftPages, PagedKV, chain
 from hibana.proposers.parallel import PAGE, DraftState, ParallelProposer
 from hibana.target import QWEN38
 
@@ -25,7 +25,7 @@ DEV = torch.device("cuda")
 def test_the_scan_matches_the_targets_softmax_per_page(fmt):
     """Each kept query attends the cached keys at or before its position; a page's mass is that softmax summed over its
     keys, heads and queries, the page the recent tokens start in counted up to them."""
-    from hibana.kernels.draft_scan import page_mass
+    from hibana.kernels.hidraft_scan import page_mass
     t, layer = QWEN38, QWEN38.attention_layer_ids[8]
     heads, kv, d, nq = t.num_attention_heads, t.num_kv_heads, t.head_dim, 8
     g = torch.Generator(device=DEV).manual_seed(0)
@@ -58,7 +58,7 @@ def test_the_scan_matches_the_targets_softmax_per_page(fmt):
 
 
 def store(tmp_path, monkeypatch, blocks, records, shape=(2, 2, PAGE, 8, 128), identity="draft", rows=0):
-    monkeypatch.setattr("hibana.proposers.draft_pages.memory_backed", lambda path: None)  # the test directory may be a tmpfs
+    monkeypatch.setattr("hibana.proposers.hidraft.memory_backed", lambda path: None)  # the test directory may be a tmpfs
     stride = 2 * int(np.prod(shape))
     return DraftPages(tmp_path, identity, shape, blocks * stride, records * stride, DEV, rows=rows)
 
@@ -99,7 +99,7 @@ def fill(pages_store, keys, g):
 
 @torch.inference_mode()
 def test_pages_leave_the_pool_for_the_drive_and_come_back(tmp_path, monkeypatch):
-    monkeypatch.setattr("hibana.proposers.draft_pages.STAGING", 1)
+    monkeypatch.setattr("hibana.proposers.hidraft.STAGING", 1)
     s = store(tmp_path, monkeypatch, blocks=4, records=6)
     g = torch.Generator(device=DEV).manual_seed(1)
     keys, _ = chain("draft", list(range(8 * PAGE)))
@@ -328,12 +328,12 @@ def test_served_requests_draft_on_target_picked_pages(qwen38, tmp_path, monkeypa
     from hibana.engine.prompts import PARAGRAPH
     from hibana.engine.sampler import SamplingParams
     from hibana.tokenizer import SnapshotTokenizer
-    monkeypatch.setattr("hibana.proposers.draft_pages.memory_backed", lambda path: None)
+    monkeypatch.setattr("hibana.proposers.hidraft.memory_backed", lambda path: None)
     tape = SnapshotTokenizer(config.snapshot_dir()).encode(PARAGRAPH * 64)
     prompts = [[100 + i] + tape[:5000 + 700 * i] for i in range(2)]
     gc.collect()
     torch.cuda.empty_cache()
-    with engine_config.using(engine_config.current().replace(draft_pages=True, draft_pages_wait=True, ssd_dir=str(tmp_path))):
+    with engine_config.using(engine_config.current().replace(hidraft=True, hidraft_wait=True, ssd_dir=str(tmp_path))):
         ex = Executor(qwen38, num_pages=35000, num_slots=12)
         ex.enable_spec(7, proposer='dflash2', state_strategy='reconstruct', draft_precision='fp8')
         ex.capture_graphs()
@@ -357,7 +357,7 @@ def test_served_requests_draft_on_target_picked_pages(qwen38, tmp_path, monkeypa
         reqs = ex.generate_batch([(ids, SamplingParams(max_new_tokens=200, ignore_eos=True)) for ids in prompts])
         assert all(len(r.output_ids) == 200 and r.spec_rounds == 0 for r in reqs)
         assert 0 < max(own) <= p.kv.own_pages and not p.store.pinned and not p.store.owned
-        # device-resident acceptance (`AcceptGraphs` + `feedback_device`) with far pages and early picks
+        # device-resident acceptance (`AcceptGraphs` + `feedback_device`) with HiDraft and early picks
         monkeypatch.setattr(ex.spec.depth_policy, "choose", lambda requests: 7)
         ex.spec.device_accept = True
         before_da = p.page_drafts

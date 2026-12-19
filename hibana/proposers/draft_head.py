@@ -243,7 +243,7 @@ class VocabParallelHead:
         mine = (cand >= self.offset) & (cand < self.offset + self.local)
         rows = self.lm_head.weight[(cand - self.offset).clamp(0, self.local - 1)].float()  # [M, r, K]
         exact = torch.bmm(rows, flat.float().unsqueeze(-1)).squeeze(-1) * mine  # each candidate's logit on its own rank
-        exact = all_reduce(exact)  # FP32: NCCL; exactly one rank adds each candidate's logit to zeros
+        exact = all_reduce(exact)  # FP32: exactly one rank adds each candidate's logit to zeros
         return cand.gather(-1, exact.argmax(-1, keepdim=True)).squeeze(-1)
 
     def argmax(self, x: torch.Tensor) -> torch.Tensor:
@@ -271,6 +271,11 @@ class VocabParallelHead:
             out_v, order = (exact * (scale.float().reshape(()) if scale is not None else 1.0)).topk(r, dim=-1)
             out_ids = cand.gather(-1, order)
         return out_ids.view(*x.shape[:-1], r), out_v.view(*x.shape[:-1], r)
+
+    def topk(self, x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """`ShortlistHead.topk` across the ranks (a block drafter's selector): (BF16 values, global ids), each [..., k]."""
+        ids, values = self.candidates(x, k)
+        return values.to(torch.bfloat16), ids
 
     def argmax_confidence(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The argmax and the softmax top-1 probability and margin over the whole vocabulary: each rank's

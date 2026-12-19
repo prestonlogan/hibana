@@ -75,3 +75,49 @@ def test_rescored_shortlist_picks_the_fp8_heads_argmax(fmt):
     sub = ShortlistHead(lm_head, ids, fmt, 16).argmax(x)
     assert torch.isin(sub, ids).all()
     assert (sub == ids[(x.float() @ lm_head.weight[ids].float().T).argmax(-1)]).float().mean() > floor
+
+
+@pytest.mark.parametrize("fmt", ["w3", "w2"])
+def test_vocab_parallel_topk_is_the_whole_heads_on_every_rank(fmt, monkeypatch):
+    """Two ranks, each holding half the vocabulary, agree on a block drafter's top-k and it is the whole head's: every
+    rank must draft the same tokens, as global ids, or their verifications sum partials of different rows."""
+    import threading
+    from hibana import distributed
+    from hibana.distributed import set_tp_info
+    from hibana.model.flashnext.linear import TrunkLinear
+    from hibana.proposers.draft_head import ShortlistHead, VocabParallelHead
+    from hibana.weights.sharding import ColumnParallel
+    lm_head, w = _fp8_head(8192, 2560)
+    heads = []
+    for rank in (0, 1):
+        set_tp_info(rank, 2)
+        try:
+            heads.append(VocabParallelHead(TrunkLinear.from_bf16(w, "fp8", ColumnParallel((4096,))), fmt, 32))
+        finally:
+            set_tp_info(0, 1)
+    torch.manual_seed(2)
+    x = torch.randn(12, 2560, device="cuda").to(torch.bfloat16)
+    sent, barrier = [None, None], threading.Barrier(2)
+
+    def exchange(rank, t, combine):
+        sent[rank] = t
+        barrier.wait()
+        out = combine(sent)
+        barrier.wait()
+        return out
+    local = threading.local()
+    monkeypatch.setattr(distributed, "all_gather", lambda t: exchange(local.rank, t, lambda s: torch.cat(s, -1)))
+    monkeypatch.setattr(distributed, "all_reduce", lambda t: exchange(local.rank, t, lambda s: s[0] + s[1]))
+    out = [None, None]
+
+    def run(rank):
+        local.rank = rank
+        out[rank] = heads[rank].topk(x, 8)
+    threads = [threading.Thread(target=run, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    values, ids = ShortlistHead(lm_head, None, fmt, 32).topk(x, 8)
+    for v, i in out:
+        assert torch.equal(i, ids) and torch.allclose(v.float(), values.float(), rtol=1e-2)

@@ -13,11 +13,15 @@ NVFP4 experts (intermediate 640) plus a sigmoid-gated shared expert. A prefix-lo
 before layer 1 reads 16 rows of a 320M-row FP8 table per token (bigram and trigram hashes, 8 heads each) and
 adds a gated, causally convolved projection to the streams; a global mixer feeds the BF16 head. The checkpoint
 also ships a one-layer MTP head (the default drafter; a DFlash2 drafter can serve instead, [below](#the-dflash2-draft))
-and a vision tower (not loaded).
+and a vision tower, served with `HIBANA_VISION=1` ([images](api.md#images)).
 
 Serving formats: the trunk is quantized to FP8 at load (per-tensor, dynamic activation scale), with calibrated
-3-bit decode copies in `fast` and `throughput`. The routed experts are 3-bit too when those copies are on and the W3
-checkpoint carries them, as the pinned one does: GPTQ-calibrated on routed activations, read by `kernels/w3_moe.py`
+3-bit decode copies in `fast` and `throughput`. Trunk calls no 3-bit copy takes keep their BF16 activations up to four
+rows, and up to 24 when the input width is a multiple of 256 (`kernels/inkling.py`'s `gemv` and `qkv`); wider calls
+quantize them to FP8, so a row's trunk arithmetic depends on its call's row count (`HIBANA_STABLE_NUMERICS=1` quantizes
+every call). The routed
+experts are 3-bit too when those copies are on and the W3 checkpoint carries them,
+as the pinned one does: GPTQ-calibrated on routed activations, read by `kernels/w3_moe.py`
 in decode and prefill, and the only resident expert copy (46.1 GiB instead of 63.3; 53 GiB of weights in all). On two
 Sparks each rank holds half of them, whole experts ([tensor parallel](tensor-parallel.md#flash-next)). In `exact` (no
 3-bit copies), without a W3 checkpoint or its expert entries, or with `HIBANA_FLASHNEXT_EXPERTS=nvfp4`, the experts
@@ -38,7 +42,7 @@ prompt's first prefill chunk starts reading the rows of the rest of the prompt i
 | `linear.py` | `TrunkLinear`: FP8 at load (`HIBANA_FLASHNEXT_TRUNK=bf16` for parity) with its 3-bit copy |
 | `gdn.py`, `attention.py` | the 27B modules with these projections and the sigmoid gate; attention runs the indexer |
 | `indexer.py` | sparse-attention indexer: index keys in page aux rows, group compression, top-512 selection |
-| `moe.py` | routed experts: the 3-bit experts through `kernels/w3_moe.py`, or `cutlass_fused_moe` on the checkpoint's NVFP4 packing (fc1 rows are `[up; gate]`); never both resident |
+| `moe.py` | routed experts: the 3-bit experts through `kernels/w3_moe.py`, or `cutlass_fused_moe` on the checkpoint's NVFP4 packing (fc1 rows are `[up; gate]`); never both resident. NVFP4 decode and verify calls up to a shape's row limit (`nvfp4_moe.SHAPES`) use `kernels/nvfp4_moe.py` |
 | `ple.py` | the table as memory maps of its 128 shards; hash, gather, gate, convolution; window state in `StatePool.aux` |
 | `extras.py` | the side inputs a forward needs (PLE history and rows, indexer bookkeeping) on `ForwardContext.extras` |
 | `model.py` | `FlashNext`: the model contract; `norm` is the hyper stream, `logits()` applies the mixer, `head_logits()` the lm_head alone; a drafter's feature taps |
@@ -152,6 +156,17 @@ draft and feedback graphs, device-resident acceptance, and retained features thr
   position through the target's lm_head, which with 3-bit decode copies on (`fast`, `throughput`) is the lm_head's
   3-bit copy the verify reads too. A DFlash2 round is about 85% verification at one request (a draft is 4.4 ms of
   38.5), so a cheaper draft head would gain under 1%.
+
+## Adapters
+
+`FlashNext.attach_adapters` adds low-rank updates (`linear.Adapter`: y += scale * (x a^T) b^T in BF16, on the
+projection's input after its activation) to the attention and GDN projections and the shared expert
+(`FlashNext.ADAPTER_TARGETS`), by `linears()` name, for Flash-Next and Qwen4. Every call adds them: prefill, decode
+and verify, eager and in CUDA graphs, and the 3-bit paths that skip `TrunkLinear.__call__` (the GDN input projections
+add theirs; the GDN output projection then takes its BF16 input instead of the grouped E4M3 one). Graphs captured after
+attaching read the adapter tensors, so their owner updates them in place. The hyper-connection mixers take none: their
+wide prefill kernels read the matrices directly. `tests/gpu/test_flashnext_adapters.py` checks the emitted tokens'
+logprobs against the merged weights.
 
 ## Tools
 

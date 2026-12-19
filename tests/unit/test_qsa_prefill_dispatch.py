@@ -27,15 +27,16 @@ def test_prefill_scope(monkeypatch,mode,first,length,expected):
     assert PrefillKernels.eligible(x,ctx,ix)==expected
 
 
-def test_tp2_configuration_enables_sharded_attention(monkeypatch):
+@pytest.mark.parametrize('tp_size,q_heads,kv_heads', [(2, 12, 1), (4, 6, 1)])
+def test_tp_configuration_enables_sharded_attention(monkeypatch, tp_size, q_heads, kv_heads):
     from hibana.engine.config import EngineConfig,using
     import hibana.distributed as distributed
-    monkeypatch.setattr(distributed,'get_tp_info',lambda:SimpleNamespace(size=2))
+    monkeypatch.setattr(distributed,'get_tp_info',lambda:SimpleNamespace(size=tp_size))
     monkeypatch.setattr('hibana.kernels.qsa.prefill.PrefillKernels',lambda table:table)
     ix=fake_indexer()
     monkeypatch.setattr(torch.cuda,'get_device_capability',lambda device:(12,1))
     with using(EngineConfig(qsa_prefill_backend='auto')):
-        ix.configure_prefill(SimpleNamespace(num_attention_heads=12,num_kv_heads=1,head_dim=256),'rope')
+        ix.configure_prefill(SimpleNamespace(num_attention_heads=q_heads,num_kv_heads=kv_heads,head_dim=256),'rope')
     assert ix._prefill == 'rope'
 
 

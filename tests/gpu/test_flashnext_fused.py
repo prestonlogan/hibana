@@ -1,4 +1,6 @@
 """Fused Flash-Next kernels against their torch definitions (hibana/model/flashnext math)."""
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -343,30 +345,40 @@ def test_inject_combine_norm_with_the_gemv_bitwise(t):
     assert all(torch.equal(a, b) for a, b in zip(out, want))
 
 
-@pytest.mark.parametrize("rows", [1, 3, 4, 5, 16])
+@pytest.mark.parametrize("w8a16", [False, True])
+@pytest.mark.parametrize("rows", [1, 3, 4, 5, 16, 24, 25])
 @pytest.mark.parametrize("shape,act", [((320, 10240), fk.ACT_NONE), ((10240, 320), fk.ACT_SILU), ((2560, 640), fk.ACT_SILU_MUL), ((13312, 2560), fk.ACT_NONE),
-                                       ((2560, 2560), fk.ACT_SILU)])
-def test_trunk_linear_fused_paths_bitwise(rows, shape, act):
-    """TrunkLinear's fused FP8 calls equal the unfused chain they replaced: act, quantize, then GEMV or cuBLAS."""
+                                       ((2560, 2560), fk.ACT_SILU), ((256, 8192), fk.ACT_NONE), ((8192, 256), fk.ACT_SILU),
+                                       ((2048, 512), fk.ACT_SILU_MUL)])
+def test_trunk_linear_fused_paths_bitwise(w8a16, rows, shape, act):
+    """TrunkLinear's fused FP8 calls equal the unfused chain they replaced: act, quantize, then GEMV or cuBLAS; with
+    `w8a16`, act and then `gemv` or `qkv` on the BF16 input for the calls those take."""
+    from hibana.kernels import inkling
     from hibana.kernels.fp8_gemv_cuda import fp8_gemv_cuda
     from hibana.model.flashnext.linear import TrunkLinear
     n, k = shape
     lin = TrunkLinear.from_bf16((torch.randn(n, k, device="cuda") * 0.02).to(torch.bfloat16), "fp8")
+    lin.w8a16 = w8a16
     x = _act_input(rows, 2 * k if act == fk.ACT_SILU_MUL else k, 10)
     a = F.silu(x) if act == fk.ACT_SILU else fk.silu_mul(x) if act == fk.ACT_SILU_MUL else x
     a = a.contiguous()
-    if a.numel() <= 65536:
-        q, scale, alpha = fk.quant_fp8_small(a, lin.scale)
+    if w8a16 and rows <= inkling.GEMV_ROWS:
+        ref = inkling.gemv(a, lin.weight, scales=lin.scale.reshape(1))
+    elif w8a16 and rows <= inkling.QKV_ROWS and k % 256 == 0:
+        ref = inkling.qkv(a, lin.weight, scales=lin.scale.reshape(1), splits=inkling.qkv_splits(n, k))
     else:
-        from hibana.kernels.draft_fp8 import quant_dynamic
-        q, scale = quant_dynamic(a)
-        alpha = (scale * lin.scale).reshape(1)
-    if rows <= 4 and k % 512 == 0 and k <= 8192:
-        ref = fp8_gemv_cuda(q, lin.weight, alpha)
-    elif rows <= 4:
-        ref = fk.fp8_gemv_any(q, lin.weight, alpha)
-    else:
-        ref = torch._scaled_mm(q, lin.weight.T, scale_a=scale, scale_b=lin.scale, out_dtype=torch.bfloat16)
+        if a.numel() <= 65536:
+            q, scale, alpha = fk.quant_fp8_small(a, lin.scale)
+        else:
+            from hibana.kernels.draft_fp8 import quant_dynamic
+            q, scale = quant_dynamic(a)
+            alpha = (scale * lin.scale).reshape(1)
+        if rows <= 4 and k % 512 == 0 and k <= 8192:
+            ref = fp8_gemv_cuda(q, lin.weight, alpha)
+        elif rows <= 4:
+            ref = fk.fp8_gemv_any(q, lin.weight, alpha)
+        else:
+            ref = torch._scaled_mm(q, lin.weight.T, scale_a=scale, scale_b=lin.scale, out_dtype=torch.bfloat16)
     assert torch.equal(_bits(lin(x, act=act)), _bits(ref))
     if act == fk.ACT_NONE and k == HC * H:  # with the producer's block maxima
         parts = a.float().abs().view(rows * HC, H).amax(-1)
@@ -396,3 +408,215 @@ def test_silu_mul_quant_groups_pairs_torch_chain_bitwise(m):
         q, s = w3.quant_groups(ops.silu_and_mul(gu, 64))
         q2, s2 = fk.silu_mul_quant_groups(gu, 64, torch_chain=True)
         assert torch.equal(q.view(torch.uint8), q2.view(torch.uint8)) and torch.equal(s, s2)
+
+
+# ---- the NVFP4 routed experts (MoeLayer): every decode/verify path against the CUTLASS chain at the default tactic ----
+
+class _Snapshot:
+    """The two SnapshotWeights calls MoeLayer makes, from a dict."""
+    def __init__(self, t):
+        self.t = t
+
+    def get(self, name):
+        return self.t[name]
+
+    def get_whole(self, names, device):
+        return {n: self.t[n] for n in names}
+
+
+@functools.lru_cache(maxsize=4)
+def _moe_layer(name: str, tp: int = 1):
+    """A Qwen4 or Flash-Next MoE layer through its constructor: random NVFP4 codes, block scales over several octaves
+    (FP32 sums round), global and input scales at the checkpoint's magnitudes (activations and the intermediate fill the
+    E4M3 block scales' range), FP8 shared expert, the fast profile's expert sharing."""
+    from hibana.model.flashnext.linear import TrunkLinear
+    from hibana.model.flashnext.moe import MoeLayer
+    from hibana.target import TARGETS
+    target = TARGETS[name].shard(tp) if tp > 1 else TARGETS[name]
+    e, h, i = target.num_experts, target.hidden_size, target.moe_intermediate_size
+    g = torch.Generator(device="cuda").manual_seed(4)
+    p = "mlp"
+    scale2 = [(torch.rand(e, device="cuda", generator=g) + 0.5) * 7e-3 for _ in range(2)]  # gate and up share one
+    t = {f"{p}.gate.weight": (torch.randn(e, h, device="cuda", generator=g) * 0.03).bfloat16(),
+         f"{p}.shared_expert_gate.weight": (torch.randn(1, h, device="cuda", generator=g) * 0.02).bfloat16()}
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        n, k = (h, i) if proj == "down_proj" else (i, h)
+        t[f"{p}.shared_expert.{proj}.weight"] = (torch.randn(n, k, device="cuda", generator=g) * 0.02).bfloat16()
+        codes = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device="cuda", generator=g)
+        scales = torch.exp2(torch.randn(e, n, k // 16, device="cuda", generator=g) * 1.5).to(torch.float8_e4m3fn)
+        for j in range(e):
+            t.update({f"{p}.experts.{j}.{proj}.weight": codes[j], f"{p}.experts.{j}.{proj}.weight_scale": scales[j],
+                      f"{p}.experts.{j}.{proj}.weight_scale_2": scale2[proj == "down_proj"][j],
+                      f"{p}.experts.{j}.{proj}.input_scale": torch.tensor(1e-3 if proj == "down_proj" else 1e-2, device="cuda")})
+    layer = MoeLayer(_Snapshot(t), p, torch.device("cuda:0"), target, TrunkLinear, "fp8")
+    layer.shared_gate_up.w8a16 = layer.shared_down.w8a16 = True
+    layer.keep, layer.budget, layer.per_request = 4, 64, 24
+    return layer
+
+
+def _moe_call(layer, rows: int, slots: list[int], seed: int):
+    """x [rows, H] (each request's rows correlated, as a draft's are; channels over several octaves) and the forward
+    context of `slots` requests."""
+    from types import SimpleNamespace
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    reqs, steps, hidden = len(slots), rows // len(slots), layer.hidden
+    x = (torch.randn(reqs, 1, hidden, device="cuda", generator=g)
+         + 0.7 * torch.randn(reqs, steps, hidden, device="cuda", generator=g))
+    x = x * torch.exp2(torch.randn(hidden, device="cuda", generator=g) * 1.5)
+    s = torch.tensor(slots, dtype=torch.int32, device="cuda")
+    ctx = (SimpleNamespace(mode="decode", slots=s, routing=None) if steps == 1 else
+           SimpleNamespace(mode="verify", seq_slots=s, verify_steps=steps, routing=None))
+    return x.reshape(rows, hidden).bfloat16().contiguous(), ctx
+
+
+def _cutlass(layer, x, ids, w):
+    from flashinfer.fused_moe import cutlass_fused_moe
+    out = cutlass_fused_moe(input=x, token_selected_experts=ids, token_final_scales=w, fc1_expert_weights=layer.w13_long,
+                            fc2_expert_weights=layer.w2_long, output_dtype=torch.bfloat16, quant_scales=layer.quant_scales,
+                            use_fused_finalize=False, tune_max_num_tokens=max(1, 1 << (x.shape[0] - 1).bit_length()))
+    return out[0] if isinstance(out, (list, tuple)) else out
+
+
+def _cutlass_pairs(layer, x, ids):
+    """CUTLASS's output of each pair alone, for the pairs that name an expert: x's row once per pair at weight 1, so the
+    finalize's one product is exact. Returns the mask of those pairs (flattened ids) and their outputs."""
+    k = ids.shape[1]
+    flat = ids.reshape(-1)
+    named = (flat >= 0) & (flat < layer.experts)
+    q = named.nonzero().flatten()
+    pair_ids = flat[q].reshape(-1, 1).contiguous()
+    return named, _cutlass(layer, x[q // k].contiguous(), pair_ids, torch.ones(pair_ids.shape, device="cuda"))
+
+
+def _nvfp4_moe(layer, x, ids, max_experts):
+    from hibana.kernels import nvfp4_moe
+    return nvfp4_moe.moe(x, ids, layer.w13, layer.s13, layer.w2, layer.s2, layer.g1, layer.g2, layer.a13, layer.a2,
+                         max_experts)
+
+
+@pytest.mark.parametrize("name", ["qwen4", "flashnext"])
+@pytest.mark.parametrize("m", [1, 3, 10, 40])
+def test_nvfp4_moe_tactics_bitwise(name, m, monkeypatch):
+    """Every CUTLASS tactic the autotuner may pick (without the fused, atomic finalize) gives the default tactic's
+    bits at both NVFP4 expert shapes, so tuning changes speed only. Red when FlashInfer brings split-K, stream-K or
+    atomic tactics."""
+    from flashinfer.autotuner import AutoTuner
+    layer = _moe_layer(name)
+    x, ctx = _moe_call(layer, m, [1, 2, 3, 4] if m == 40 else [1], 7)
+    ids, w = layer.route(x, ctx)
+    valid, forced = {}, {}
+
+    def choose(self, op, runners, config, inputs, **kw):
+        stage = 1 if op.endswith("gemm1") else 2
+        if stage not in valid:
+            runners[0].gemm_idx_for_tuning = stage
+            valid[stage] = runners[0].get_valid_tactics(inputs, None)
+        return runners[0], forced.get(stage, -1)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", choose)
+    ref = _cutlass(layer, x, ids, w)
+    assert ref.float().abs().amax() > 0
+    for stage in (1, 2):
+        ran = 0
+        for tactic in valid[stage]:
+            forced.clear()
+            forced[stage] = tactic
+            try:
+                out = _cutlass(layer, x, ids, w)
+            except RuntimeError:  # a tactic this shape does not support
+                continue
+            ran += 1
+            assert torch.equal(_bits(out), _bits(ref)), (stage, tactic)
+        assert ran >= 2, (stage, valid[stage])
+
+
+_LAYOUTS = {"one": [1], "four": [1, 2, 3, 4], "padded": [3, 0], "all_padded": [0, 0]}
+
+
+def _path_cases(name, rows, layouts, exact_rows):
+    return ([(name, r, lay, True) for r in rows for lay in layouts if r % len(_LAYOUTS[lay]) == 0]
+            + [(name, r, lay, False) for r in exact_rows for lay in ("one", "padded") if r % len(_LAYOUTS[lay]) == 0])
+
+
+@pytest.mark.parametrize("name,rows,layout,sharing",
+                         _path_cases("qwen4", (1, 3, 8, 10, 16, 24, 40, 64), _LAYOUTS, (3, 10, 40))
+                         # Flash-Next: one request of 64 rows faults inside FlashInfer's CUTLASS MoE (every tactic)
+                         + _path_cases("flashnext", (1, 3, 10, 40), ("one", "four", "padded"), (10, 40))
+                         + [("flashnext", 64, "four", True)])
+def test_nvfp4_moe_paths_bitwise(name, rows, layout, sharing, monkeypatch):
+    """MoeLayer's decode/verify call, eager and replayed from a CUDA graph (the shared expert on its own stream;
+    `nvfp4_moe` up to the shape's row limit, else the tuned CUTLASS tactic), equals the serial CUTLASS chain at the
+    default tactic, bit for bit. Each call takes other x than the one before it, so a buffer read before its writer
+    finished holds the last call's bits, not these. Red when a launch reads its inputs before they are written (PDL,
+    the side stream's join) or a slot with no expert is read. Within the row limit `nvfp4_moe`'s pairs also equal
+    CUTLASS's one pair at a time, with any grid height."""
+    from flashinfer.autotuner import AutoTuner
+
+    from hibana.kernels import nvfp4_moe
+    layer = _moe_layer(name)
+    shape = nvfp4_moe.supports(layer.w13, layer.w2, layer.topk)
+    assert shape == nvfp4_moe.SHAPES.get(name) and layer.small_rows == (shape.max_rows if shape else 0)
+    if not sharing:  # the exact profile: every row's top k
+        monkeypatch.setattr(layer, "keep", 0)
+        monkeypatch.setattr(layer, "budget", 0)
+    xs = [_moe_call(layer, rows, _LAYOUTS[layout], 100 * rows + i)[0] for i in range(5)]
+    ctx = _moe_call(layer, rows, _LAYOUTS[layout], 0)[1]
+
+    def reference(x):
+        with monkeypatch.context() as mp:
+            mp.setattr(AutoTuner, "choose_one", lambda self, op, runners, *a, **kw: (runners[0], -1))
+            ids, w = layer.route(x, ctx)
+            routed = _cutlass(layer, x, ids, w)
+            shared = layer.shared_down(layer.shared_gate_up(x), act=fk.ACT_SILU_MUL)
+            assert layout == "all_padded" or routed.float().abs().amax() > 0
+            return fk.moe_combine(routed, shared, x, layer.shared_gate_vec)
+
+    layer(xs[0], ctx)  # warm-up: tunes the bucket's tactic
+    # an eager call whose buffers reuse a block of NaN: a slot with no expert must not be read
+    torch.full((rows * layer.topk, layer.hidden), float("nan"), dtype=torch.bfloat16, device="cuda")
+    got = [(xs[1], layer(xs[1], ctx))]
+    torch.cuda.synchronize()
+    x_in = xs[0].clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer(x_in, ctx)
+    for x in xs[2:]:
+        x_in.copy_(x)
+        graph.replay()
+        torch.cuda.synchronize()
+        got.append((x, out.clone()))
+    for x, o in got:
+        assert torch.equal(_bits(o), _bits(reference(x)))
+    if rows <= layer.small_rows and layout != "all_padded":
+        # an x no eager call has seen, the strided grid first: its buffers hold another call's bits
+        ids, _ = layer.route(xs[2], ctx, repeat=False)
+        one = _nvfp4_moe(layer, xs[2], ids, 1)
+        full = _nvfp4_moe(layer, xs[2], ids, layer.expert_bound(rows, ctx))
+        named, pairs = _cutlass_pairs(layer, xs[2], ids)
+        assert torch.equal(_bits(full[named]), _bits(one[named])) and torch.equal(_bits(full[named]), _bits(pairs))
+
+
+@pytest.mark.parametrize("name,tp", [("qwen4", 1), ("qwen4", 2), ("qwen4", 4), ("flashnext", 1)])
+def test_nvfp4_moe_pairs_bitwise(name, tp):
+    """`nvfp4_moe` at its row limit on ids routing rarely gives: one expert named by every row (several passes), a row
+    naming an expert twice, the first and last expert (the plan bitmap's ends), and empty slots (id E). Each named
+    pair equals CUTLASS's alone, bit for bit; an empty slot's row of the output is never written. Red when the plan
+    drops a bitmap word's end, an expert's second pass rereads or skips pairs, a row's repeated expert loses a pair, or
+    an empty slot is written."""
+    from hibana.kernels import nvfp4_moe
+    layer = _moe_layer(name, tp)
+    expected_key = name if tp == 1 else f"{name}-tp{tp}"
+    assert nvfp4_moe.supports(layer.w13, layer.w2, layer.topk) == nvfp4_moe.SHAPES[expected_key]
+    rows, e = nvfp4_moe.MAX_ROWS, layer.experts
+    g = torch.Generator(device="cuda").manual_seed(11)
+    ids = torch.randint(1, e - 1, (rows, layer.topk), device="cuda", generator=g, dtype=torch.int32)
+    ids[:, 0] = 5  # every row
+    ids[0::2, 1], ids[1::2, 1] = 0, e - 1
+    ids[3, 2] = ids[3, 3] = 7  # twice in one row
+    ids[:10, -1] = e  # empty slots
+    x = _moe_call(layer, rows, [1, 2, 3, 4], 12)[0]
+    nan = torch.full((ids.numel(), layer.hidden), float("nan"), dtype=torch.bfloat16, device="cuda").data_ptr()
+    y = _nvfp4_moe(layer, x, ids, layer.experts)
+    assert y.data_ptr() == nan  # y reuses the freed NaN block, so an unwritten row reads NaN
+    named, pairs = _cutlass_pairs(layer, x, ids)
+    assert torch.equal(_bits(y[named]), _bits(pairs)) and y[~named].isnan().all()

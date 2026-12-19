@@ -4,7 +4,8 @@
 Each token reads 16 rows of a 320M-row FP8 table (8 heads for bigrams, 8 for trigrams; 160 bytes
 per row): hash(token, previous tokens) mod the head's vocabulary plus the head's offset. The table
 stays on the host as memory maps of the checkpoint's shards; the page cache holds the hot rows. On two Sparks
-each rank instead holds its half of the heads in device memory and the ranks all-gather the rows.
+each rank instead holds its half of the heads in device memory and the ranks all-gather the rows, and with
+HIBANA_PLE_RESIDENT=1 one Spark holds them all (Qwen4's DFlash2 profiles).
 The rows project to a key per residual stream and one value; a per-stream gate from the key and
 the stream's own norm scales the value, and a depth-wise causal convolution over time (kernel 4,
 dilation 3) adds a short-range mix. The convolution's nine-row window per sequence is per-slot
@@ -25,7 +26,7 @@ import torch
 import torch.nn.functional as F
 
 
-ROW_BYTES = 160
+ROW_BYTES = 160  # Flash-Next's row (2,560 / 16 heads); PleTable reads each checkpoint's own
 _PAGE = mmap.PAGESIZE
 _NATIVE_SRC = Path(__file__).resolve().parents[2] / "kernels" / "csrc" / "ple_gather.cpp"
 _native_module = None
@@ -58,6 +59,7 @@ class PleTable:
         self._prefetcher = None  # one background thread for `prefetch`, started on first use
         starts = []
         rows = 0
+        self.row_bytes = 0  # bytes a row: the PLE width over its heads (Flash-Next 160, Qwen4 128), from the shards
         opened: dict[str, tuple[int, dict]] = {}
         for i in range(shards):
             tensor = f"{name}.shard_{i}.weight"
@@ -69,13 +71,14 @@ class PleTable:
                 opened[file] = (8 + n, header)
             base, header = opened[file]
             meta = header[tensor]
-            if meta["dtype"] != "F8_E4M3" or meta["shape"][1] != ROW_BYTES:
+            self.row_bytes = self.row_bytes or meta["shape"][1]
+            if meta["dtype"] != "F8_E4M3" or meta["shape"][1] != self.row_bytes:
                 raise ValueError(f"unexpected PLE shard layout for {tensor}: {meta}")
             begin, end = meta["data_offsets"]
             count = meta["shape"][0]
-            if end - begin != count * ROW_BYTES:
+            if end - begin != count * self.row_bytes:
                 raise ValueError(f"PLE shard {tensor} byte extent mismatch")
-            self.maps.append(np.memmap(snap / file, dtype=np.uint8, mode="r", offset=base + begin, shape=(count, ROW_BYTES)))
+            self.maps.append(np.memmap(snap / file, dtype=np.uint8, mode="r", offset=base + begin, shape=(count, self.row_bytes)))
             self.fds.append(os.open(snap / file, os.O_RDONLY))
             self.offsets.append(base + begin)
             starts.append(rows)
@@ -88,13 +91,13 @@ class PleTable:
         self._offsets_t = torch.tensor(self.offsets, dtype=torch.int64)
 
     def gather(self, rows: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
-        """rows: int64 array of any shape -> uint8 [..., ROW_BYTES] (into `out` when given, contiguous), read by the
+        """rows: int64 array of any shape -> uint8 [..., row_bytes] (into `out` when given, contiguous), read by the
         native pool without the GIL (kernels/csrc/ple_gather.cpp): `preadv2(RWF_NOWAIT)` copies the rows the page cache
         holds, then the others are read blocking, one per pool thread, so their NVMe latencies overlap. A filesystem
         that refuses RWF_NOWAIT (ZFS) sends every row to the blocking pass."""
         flat = rows.reshape(-1)
         n = flat.shape[0]
-        out = np.empty((n, ROW_BYTES), dtype=np.uint8) if out is None else out.reshape(n, ROW_BYTES)
+        out = np.empty((n, self.row_bytes), dtype=np.uint8) if out is None else out.reshape(n, self.row_bytes)
         if n:
             shard = np.searchsorted(self.starts, flat, side="right") - 1
             local = flat - self.starts[shard]
@@ -104,7 +107,7 @@ class PleTable:
                 raise OSError(f"PLE gather: {errors} of {n} rows could not be read")
             self.hits += hits
             self.misses += misses
-        return out.reshape(*rows.shape, ROW_BYTES)
+        return out.reshape(*rows.shape, self.row_bytes)
 
     def prefetch(self, rows: np.ndarray) -> None:
         """Start reading `rows` into the page cache without waiting: `POSIX_FADV_WILLNEED` on each distinct page
@@ -122,20 +125,20 @@ class PleTable:
         """The distinct pages of `rows` (both pages of a row across a page boundary), each advised once."""
         flat = np.unique(rows)
         shard = np.searchsorted(self.starts, flat, side="right") - 1
-        first = np.asarray(self.offsets, dtype=np.int64)[shard] + (flat - self.starts[shard]) * ROW_BYTES
-        pages = np.concatenate([first & -_PAGE, (first + ROW_BYTES - 1) & -_PAGE])
+        first = np.asarray(self.offsets, dtype=np.int64)[shard] + (flat - self.starts[shard]) * self.row_bytes
+        pages = np.concatenate([first & -_PAGE, (first + self.row_bytes - 1) & -_PAGE])
         keys = np.unique(np.stack([np.concatenate([shard, shard]), pages], 1), axis=0)
         fds, advise, page, need = self.fds, os.posix_fadvise, _PAGE, os.POSIX_FADV_WILLNEED
         for s, offset in keys.tolist():
             advise(fds[s], offset, page, need)
 
     def copy_rows(self, first: int, out: torch.Tensor, chunk_bytes: int = 256 << 20) -> None:
-        """Rows first .. first + len(out) into `out` (uint8 [n, ROW_BYTES], any device), shard by shard: large sequential
+        """Rows first .. first + len(out) into `out` (uint8 [n, row_bytes], any device), shard by shard: large sequential
         reads into a pinned buffer (the maps are MADV_RANDOM, which would fault one page at a time), and each range's
         pages leave the page cache once copied."""
         n = out.shape[0]
-        step = max(1, chunk_bytes // ROW_BYTES)
-        stage = torch.empty((step, ROW_BYTES), dtype=torch.uint8, pin_memory=out.is_cuda)
+        step = max(1, chunk_bytes // self.row_bytes)
+        stage = torch.empty((step, self.row_bytes), dtype=torch.uint8, pin_memory=out.is_cuda)
         flat = memoryview(stage.numpy().reshape(-1))
         done = 0
         for s in range(len(self.maps)):
@@ -143,35 +146,40 @@ class PleTable:
             a, b = max(first, lo), min(first + n, lo + count)
             if a >= b:
                 continue
-            fd, start = self.fds[s], self.offsets[s] + (a - lo) * ROW_BYTES
-            os.posix_fadvise(fd, start, (b - a) * ROW_BYTES, os.POSIX_FADV_SEQUENTIAL)
+            fd, start = self.fds[s], self.offsets[s] + (a - lo) * self.row_bytes
+            os.posix_fadvise(fd, start, (b - a) * self.row_bytes, os.POSIX_FADV_SEQUENTIAL)
             for i in range(a, b, step):
                 j = min(i + step, b)
-                want, got = (j - i) * ROW_BYTES, 0
+                want, got = (j - i) * self.row_bytes, 0
                 while got < want:
-                    r = os.preadv(fd, [flat[got:want]], start + (i - a) * ROW_BYTES + got)
+                    r = os.preadv(fd, [flat[got:want]], start + (i - a) * self.row_bytes + got)
                     if r <= 0:
                         raise OSError(f"PLE shard {s}: short read at row {i}")
                     got += r
                 out[i - first:j - first].copy_(stage[:j - i])
                 done += j - i
-            os.posix_fadvise(fd, start, (b - a) * ROW_BYTES, os.POSIX_FADV_DONTNEED)
+            os.posix_fadvise(fd, start, (b - a) * self.row_bytes, os.POSIX_FADV_DONTNEED)
         if done != n:
             raise ValueError(f"PLE rows {first}..{first + n} run past the table ({self.rows} rows)")
 
     def gather_mapped(self, rows: np.ndarray) -> np.ndarray:
         """The memory-map gather (serial page faults); kept as the reference for tests."""
         flat = rows.reshape(-1)
-        out = np.empty((flat.shape[0], ROW_BYTES), dtype=np.uint8)
+        out = np.empty((flat.shape[0], self.row_bytes), dtype=np.uint8)
         shard = np.searchsorted(self.starts, flat, side="right") - 1
         for s in np.unique(shard):
             sel = np.nonzero(shard == s)[0]
             out[sel] = self.maps[s][flat[sel] - self.starts[s]]
-        return out.reshape(*rows.shape, ROW_BYTES)
+        return out.reshape(*rows.shape, self.row_bytes)
+
+
+def resident_on(setting: str, tp_size: int) -> bool:
+    """HIBANA_PLE_RESIDENT: the table in device memory on two Sparks unless 0, on one only when 1."""
+    return setting == "1" or (tp_size > 1 and setting != "0")
 
 
 class ResidentRows:
-    """A tensor-parallel rank's share of the PLE heads in device memory. Rank r of n holds heads
+    """A tensor-parallel rank's share (on one Spark, all) of the PLE heads in device memory. Rank r of n holds heads
     [r * heads / n, (r + 1) * heads / n), whose rows are one contiguous region of the table (each head's vocabulary
     follows the last's): 23.8 GiB of the 47.7 on each of two Sparks. A forward's rows gather on the device and the
     ranks all-gather them, so every rank sees the bytes the host gather reads and nothing waits on the disk."""
@@ -188,18 +196,19 @@ class ResidentRows:
         self.base = int(offsets[self.h0])
         n = int(offsets[h1 - 1] + vocab_sizes[h1 - 1]) - self.base
         started = time.perf_counter()
-        self.rows = torch.empty((n, ROW_BYTES), dtype=torch.uint8, device=device)
+        self.row_bytes = table.row_bytes
+        self.rows = torch.empty((n, self.row_bytes), dtype=torch.uint8, device=device)
         table.copy_rows(self.base, self.rows)
-        log(f"  PLE: heads {self.h0}-{h1 - 1} resident on this rank ({n * ROW_BYTES / 2**30:.1f} GiB, "
+        log(f"  PLE: heads {self.h0}-{h1 - 1} resident on this rank ({n * self.row_bytes / 2**30:.1f} GiB, "
             f"{time.perf_counter() - started:.0f}s)")
 
     def gather(self, ids: torch.Tensor) -> torch.Tensor:
-        """ids int64 [N, heads] (table rows, host or device) -> device uint8 [N, heads, ROW_BYTES]: this rank's heads
+        """ids int64 [N, heads] (table rows, host or device) -> device uint8 [N, heads, row_bytes]: this rank's heads
         from its rows, the others' through one all-gather."""
         from hibana.distributed import all_gather
         local = ids[:, self.h0:self.h0 + self.per].to(self.rows.device, non_blocking=True) - self.base
-        part = self.rows.index_select(0, local.reshape(-1)).view(ids.shape[0], self.per * ROW_BYTES)
-        return all_gather(part).view(ids.shape[0], self.heads, ROW_BYTES)
+        part = self.rows.index_select(0, local.reshape(-1)).view(ids.shape[0], self.per * self.row_bytes)
+        return all_gather(part).view(ids.shape[0], self.heads, self.row_bytes)
 
 
 class PleLayer:
@@ -219,13 +228,16 @@ class PleLayer:
         self.multipliers = w.get(f"{e}.layer_multipliers").to(torch.int64)  # host
         self.vocab_sizes = w.get(f"{e}.ngram_heads_vocab_sizes").to(torch.int64)
         self.offsets = w.get(f"{e}.ngram_heads_offsets").to(torch.int64)
+        # for a verify block hashed on the device: a per-call copy from host memory would wait for the GPU
+        self._device_consts = self._hash_consts(device)
         self.scale = w.get(f"{e}.ngram_embedding.weight_scale").float().reshape(()).to(device)
         self.table = PleTable(snap, w._map, f"{e}.ngram_embedding", shards=128)
+        self.row_bytes = self.table.row_bytes
         self.resident = None
         from hibana.distributed import get_tp_info
         from hibana.engine.config import current
         tp = get_tp_info()
-        if tp.size > 1 and current().ple_resident != "0":
+        if resident_on(current().ple_resident, tp.size):
             self.resident = ResidentRows(self.table, self.offsets, self.vocab_sizes, tp.rank, tp.size, device)
         self.state_len = (self.kernel - 1) * self.ngram  # conv window rows kept per sequence
         self._scratch: torch.Tensor | None = None  # stand-alone (no pool) window
@@ -253,18 +265,22 @@ class PleLayer:
         int64 [N, heads]; the rows `ngram_ids` gives each token inside its sequence (a verification column)."""
         return self._hash(ids.to(torch.int64), histories[:, 1].to(torch.int64), histories[:, 0].to(torch.int64), eos)
 
+    def _hash_consts(self, device) -> tuple:
+        """The hash's multipliers, head vocabulary sizes and head offsets, on `device`."""
+        return tuple(t.to(device) for t in (self.multipliers, self.vocab_sizes, self.offsets))
+
     def _hash(self, cur: torch.Tensor, back1: torch.Tensor, back2: torch.Tensor, eos: int) -> torch.Tensor:
         if self.ngram != 3:
             raise NotImplementedError("the PLE hash is spelled out for 3-grams")
+        mult, sizes, offsets = self._hash_consts(cur.device) if cur.device.type == "cpu" else self._device_consts
         back2 = torch.where((back1 == eos) | (back2 == eos), torch.full_like(back2, eos), back2)
         shifted = [cur, back1, back2]
         blocks = []
-        for n in range(2, self.ngram + 1):
-            mix = shifted[0] * self.multipliers[0]
-            for pos in range(1, n):
-                mix = torch.bitwise_xor(mix, shifted[pos] * self.multipliers[pos])
+        mix = shifted[0] * mult[0]
+        for n in range(2, self.ngram + 1):  # each n-gram's mix extends the last one's, as `column_ids`
+            mix = torch.bitwise_xor(mix, shifted[n - 1] * mult[n - 1])
             lo, hi = (n - 2) * self.heads_per_ngram, (n - 1) * self.heads_per_ngram
-            blocks.append(torch.remainder(mix[:, None], self.vocab_sizes[lo:hi][None]) + self.offsets[lo:hi][None])
+            blocks.append(torch.remainder(mix[:, None], sizes[lo:hi][None]) + offsets[lo:hi][None])
         return torch.cat(blocks, dim=-1)
 
     def column_ids(self, cur: np.ndarray, back1: np.ndarray, back2: np.ndarray, eos: int) -> np.ndarray:
@@ -285,7 +301,7 @@ class PleLayer:
         return out
 
     def rows_for(self, ids: torch.Tensor, seqs: list[tuple[int, int]], histories: torch.Tensor | None, eos: int) -> torch.Tensor:
-        """Gather the table rows for `ids` (host int64 [T]) laid out as `seqs` (start, length) -> device uint8 [T, heads, ROW_BYTES]."""
+        """Gather the table rows for `ids` (host int64 [T]) laid out as `seqs` (start, length) -> device uint8 [T, heads, row_bytes]."""
         parts = []
         for i, (start, length) in enumerate(seqs):
             hist = None if histories is None else histories[i]
@@ -293,7 +309,7 @@ class PleLayer:
         return self.device_rows(torch.cat(parts))
 
     def device_rows(self, ids: torch.Tensor) -> torch.Tensor:
-        """Table rows ids (int64 [N, heads] on the host) -> device uint8 [N, heads, ROW_BYTES]: from the ranks'
+        """Table rows ids (int64 [N, heads] on the host) -> device uint8 [N, heads, row_bytes]: from the ranks'
         resident shares when they hold the table, else the host gather and an upload."""
         if self.resident is not None:
             return self.resident.gather(ids)
@@ -302,11 +318,11 @@ class PleLayer:
         # prefill: gathered into pinned memory, one fast upload (from pageable memory it took ~8 ms per 4K chunk)
         n = ids.numel()
         if self._pinned is None or self._pinned.shape[0] < n:
-            self._pinned, self._uploaded = torch.empty((n, ROW_BYTES), dtype=torch.uint8, pin_memory=True), torch.cuda.Event()
+            self._pinned, self._uploaded = torch.empty((n, self.row_bytes), dtype=torch.uint8, pin_memory=True), torch.cuda.Event()
         else:
             self._uploaded.synchronize()  # the previous upload has read the buffer
         self.table.gather(ids.numpy(), out=self._pinned[:n].numpy())
-        rows = self._pinned[:n].to(self.device, non_blocking=True).view(*ids.shape, ROW_BYTES)
+        rows = self._pinned[:n].to(self.device, non_blocking=True).view(*ids.shape, self.row_bytes)
         self._uploaded.record()
         return rows
 

@@ -71,14 +71,18 @@ def test_each_target_builds_what_its_settings_use():
     assert "hibana.kernels.nemotron_moe._module" in names("nemotron")
     assert "hibana.kernels.iq2_moe._module" in names("bolt", HIBANA_BOLT_EXPERTS="fp8")
     assert "hibana.kernels.iq2_moe._module" not in names("bolt")  # b12x experts
+    nvfp4 = "hibana.kernels.nvfp4_moe._module"
+    assert nvfp4 in names("flashnext") and nvfp4 in names("qwen4", HIBANA_W3_DECODE=1)  # Qwen4: no 3-bit experts
+    assert nvfp4 not in names("flashnext", HIBANA_W3_DECODE=1)  # the 3-bit experts
 
 
 def test_flashnext_builds_by_trunk_and_spark_count():
     def names(tp=1, **env):
         cfg = EngineConfig.from_env({k: str(v) for k, v in env.items()})
         return {f"{f.__module__}.{f.__qualname__}" for f in builds.needed(targets.get("flashnext"), cfg, tp)}
-    assert {"hibana.kernels.fp8_gemv_cuda._module", "hibana.model.flashnext.ple._native"} <= names()
-    assert "hibana.kernels.fp8_gemv_cuda._module" not in names(HIBANA_FLASHNEXT_TRUNK="bf16")  # TrunkLinear in BF16
+    gemv = {"hibana.kernels.inkling._module", "hibana.kernels.fp8_gemv_cuda._module"}
+    assert gemv | {"hibana.model.flashnext.ple._native"} <= names()
+    assert not gemv & names(HIBANA_FLASHNEXT_TRUNK="bf16")  # TrunkLinear in BF16
     assert "hibana.model.flashnext.ple._native" not in names(tp=2)  # two Sparks keep the PLE table on the device
     assert "hibana.model.flashnext.ple._native" in names(tp=2, HIBANA_PLE_RESIDENT=0)
 

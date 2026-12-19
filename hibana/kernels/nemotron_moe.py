@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 
 _SRC = Path(__file__).with_name("csrc") / "nemotron_moe.cu"
+_HEADER = _SRC.with_name("nvfp4.cuh")  # included by _SRC
 MAX_ROWS = 16
 
 
@@ -26,7 +27,7 @@ def _module():
 
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
-    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
+    revision = hashlib.sha256(_SRC.read_bytes() + _HEADER.read_bytes()).hexdigest()[:16]
     return load(name=f"hibana_nemotron_moe_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 

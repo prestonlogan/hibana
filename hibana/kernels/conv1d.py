@@ -343,9 +343,8 @@ def causal_conv1d_fn(
 
     out: same shape as `x`
     """
-    out = torch.empty_like(x)
-
     dim, cu_seqlen = x.shape
+    out = torch.empty((cu_seqlen, dim), dtype=x.dtype, device=x.device).transpose(0, 1)
     _, width = weight.shape
     assert width == 4, "the kernel is specialized for a width-4 convolution"
     state_len = width - 1
@@ -658,7 +657,7 @@ def causal_conv1d_update(
     # conv_state: (..., dim, state_len), where state_len >= width - 1
     num_cache_lines, _, state_len = conv_state.size()
 
-    out = torch.empty_like(x)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     stride_w_dim, stride_w_width = weight.stride()
 
     stride_x_seq, stride_x_dim, stride_x_token = x.stride()  # X (batch, dim, seqlen)

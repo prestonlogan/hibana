@@ -29,6 +29,7 @@ def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, co
     soft_scale = tl.load(row_params + row * 8 + 5)  # e^-accept_soft on a relaxed row's uniform
     gate_top = tl.load(row_params + row * 8 + 4)  # the soft gate's top k, 0: no gate
     gate_margin = tl.load(row_params + row * 8 + 6)
+    min_p = tl.load(row_params + row * 8 + 7)
     seed = tl.load(rng + row * 2)
     offset = tl.load(rng + row * 2 + 1).to(tl.int32)
     u_last = tl.rand(seed, offset + K + c * 0)  # the correction / bonus uniform (broadcast)
@@ -39,12 +40,17 @@ def _verify(values, index, drafts, q, support, row_params, rng, accepted_out, co
     for j in range(K + 1):
         x = tl.load(values + row * VS0 + j * VS1 + c, in_c, float('-inf')).to(tl.float32) / temperature
         tokens = tl.load(index + row * IS0 + j * IS1 + c, in_c, -1)
-        kth = tl.sum(tl.where(c == top_k - 1, x, 0.0), 0)
         last = tl.sum(tl.where(c == C - 1, x, 0.0), 0)
-        fit = fit & ((last < kth) | (kth == float('-inf'))).to(tl.int32)  # no finite tie of the k-th value past the candidates
-        keep = in_c & (x >= kth)
+        m_all = tl.max(tl.where(in_c, x, float('-inf')), 0)
+        has_k = top_k > 0
+        kth = tl.sum(tl.where(c == tl.maximum(top_k - 1, 0), x, 0.0), 0)
+        fit_k = (last < kth) | (kth == float('-inf'))
+        fit_minp = (min_p > 0.0) & (tl.exp(last - m_all) < min_p)
+        fit = fit & tl.where(has_k, fit_k, fit_minp).to(tl.int32)
+        keep = in_c & tl.where(has_k, x >= kth, True)
         m = tl.max(tl.where(keep, x, float('-inf')), 0)
         e = tl.where(keep, tl.exp(x - m), 0.0)
+        e = tl.where((min_p <= 0.0) | (e >= min_p), e, 0.0)
         p = e / tl.sum(e, 0)
         nucleus = (tl.cumsum(p, 0) - p < top_p) | (top_p >= 1)  # candidate order is the descending order
         law = tl.where(nucleus, p, 0.0)

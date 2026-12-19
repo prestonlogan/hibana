@@ -113,13 +113,53 @@ def gemv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None,
     return _module().gemv(x, *_operands(x, weight, first, second, scales))
 
 
+def gemv_row_bytes() -> int:
+    """The longest matrix row `gemv` takes, in bytes (its warps a row times the bytes each loads)."""
+    return _module().GEMV_ROW_BYTES
+
+
+_qkv_split: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+@lru_cache(maxsize=None)
+def _sm_count(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def qkv_splits(n: int, k: int, device: torch.device | None = None) -> int:
+    """The K slices `qkv` splits an [n, k] matrix into: none when its 32-row output tiles fill the SMs, else the most
+    that divide k's 256-column steps while tiles times slices stay one wave of two blocks an SM (what a block of 9-24
+    rows leaves room for; more slices only add partial sums). A block draws only a few GB/s alone, so a matrix of few
+    tiles needs the slices. A function of the matrix and the device's SM count, not of M, so a row's bits do not depend
+    on the call's other rows."""
+    tiles, steps = -(-n // 32), k // 256
+    sms = _sm_count(torch.cuda.current_device() if device is None or device.index is None else device.index)
+    if tiles >= sms:
+        return 1
+    return max(d for d in range(1, steps + 1) if steps % d == 0 and tiles * d <= 2 * sms)
+
+
 def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
-        scales: torch.Tensor | None = None) -> torch.Tensor:
+        scales: torch.Tensor | None = None, *, splits: int = 1, act: int = 0) -> torch.Tensor:
     """`gemv` of GEMV_ROWS + 1 to QKV_ROWS rows on the tensor cores, activations kept BF16: x [M, K] or [S, M, K] and
     one to three stacked matrices [N, K] (K a multiple of 256; rows from `first` and `second`), BF16 or E4M3 with
     their `scales`, or a BF16 matrix's 12-bit copy (its parts the segments; the matrix's bits) -> BF16 [M, N]. Its
-    sums differ from `gemv`'s and cuBLAS's in FP32's order."""
-    return _module().qkv(x, *_operands(x, weight, first, second, scales))
+    sums differ from `gemv`'s and cuBLAS's in FP32's order. A single matrix may split K in `splits` slices
+    (`qkv_splits`; a row's bits depend on it, not on M), whose sums meet in a per-device workspace: one stream at a
+    time, as `route`'s counters. A single E4M3 one takes `act` (`flashnext_fused.ACT_*`): F.silu of x, or `silu_mul` of
+    a [gate | up] x [M, 2K], with their bits."""
+    w, first, second, scales, escapes = _operands(x, weight, first, second, scales)
+    if splits == 1:
+        return _module().qkv(x, w, first, second, scales, escapes, 1, act, x.new_empty(0, dtype=torch.float32),
+                             x.new_empty(0, dtype=torch.int32))
+    split = _qkv_split.get(x.device)
+    if split is None:  # 1 MiB of partial sums and a counter an output tile (zero between calls), kept for the graphs that
+        # captured them: `qkv_splits` keeps tiles x slices within two blocks an SM, far inside both
+        if torch.cuda.is_current_stream_capturing():  # a captured zero fill would not have run before the first replay
+            raise RuntimeError("qkv's split workspace is allocated by an eager call: make one before capturing a graph")
+        split = _qkv_split[x.device] = (torch.empty(1 << 18, dtype=torch.float32, device=x.device),
+                                        torch.zeros(256, dtype=torch.int32, device=x.device))
+    return _module().qkv(x, w, first, second, scales, escapes, splits, act, *split)
 
 
 def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:

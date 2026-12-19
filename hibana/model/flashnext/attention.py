@@ -27,9 +27,11 @@ class FlashNextAttention(Attention):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         # q_proj rows are [head0: q(256) | gate(256), head1: ...], k/v follow. Head counts are this rank's
-        # (`Target.shard`): q|k|v column-parallel by head, o_proj row-parallel; the indexer reads the whole
-        # (replicated) input and stays whole on every rank. `sharded=False`: a replicated layer (the MTP draft's).
-        heads = ColumnParallel((2 * self.q_size, self.kv_size, self.kv_size)) if sharded else REPLICATED
+        # (`Target.shard`): q|k|v column-parallel by head (replicated across rank groups when tp > full KV heads),
+        # o_proj row-parallel; the indexer reads the whole (replicated) input and stays whole on every rank.
+        # `sharded=False`: a replicated layer (the MTP draft's).
+        repeat = (1, target.kv_head_repeat, target.kv_head_repeat) if target.kv_head_repeat > 1 else None
+        heads = ColumnParallel((2 * self.q_size, self.kv_size, self.kv_size), repeat) if sharded else REPLICATED
         self.qkv = TrunkLinear.load(w, [f"{prefix}.q_proj.weight", f"{prefix}.k_proj.weight", f"{prefix}.v_proj.weight"], device, precision, heads)
         self.o = TrunkLinear.load(w, [f"{prefix}.o_proj.weight"], device, precision, ROW_PARALLEL if sharded else REPLICATED)
         self.q_norm = GemmaRMSNorm(w.get(f"{prefix}.q_norm.weight").to(device), self.eps)

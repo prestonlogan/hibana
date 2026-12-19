@@ -157,7 +157,7 @@ def test_ssd_restores_mamba_state_and_continuation(model, tmp_path):
                                                ssd_block_tokens=64, kv_format="fp8", ssm_state="fp32")):
         ex = Executor(model, num_pages=4096, num_slots=10, max_batch=1, max_context=1024, use_cache=True)
         ex.enable_ssd_tier(log=print)
-        assert ex.cache.ssd is not None
+        assert ex.cache.ssd is not None and ex.cache.ssd.budget == 2**31
         ex.cache.ssd.min_tokens = ex.cache.ssd.min_hit = 1
         ids = [1001 + i % 20 for i in range(160)]
         params = SamplingParams(max_new_tokens=2, ignore_eos=True)
@@ -179,3 +179,45 @@ def test_ssd_restores_mamba_state_and_continuation(model, tmp_path):
         ex.state.check()
         tier.drain(ex.cache)
         ex.flush_cache()
+
+
+@pytest.mark.parametrize("backend", ["b12x", "fp8"])
+@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("m", [4, 40])
+def test_tensor_parallel_ranks_sum_to_the_whole_moe_block(snapshot, backend, size, m):
+    """Tensor parallel: each rank's Puzzle MoE block (its range of the block's experts, the others' routed pairs sent to
+    its first expert at weight 0; its whole 256-column IQ2 blocks of the shared expert) gives a partial sum, and the
+    ranks' sum is the whole block's output."""
+    from hibana.distributed import set_tp_info
+    from hibana.kernels import b12x_iq2_moe
+    from hibana.model.bolt.config import BOLT
+    from hibana.model.bolt.model import BoltMoe
+    from hibana.model.nemotron.model import BACKBONE
+    from hibana.weights.safetensors import SnapshotWeights
+    index = next(i for i, b in enumerate(BOLT.blocks) if b.kind == "moe")
+    prefix, spec, dev = f"{BACKBONE}.layers.{index}.mixer", BOLT.blocks[index], torch.device("cuda")
+    w = SnapshotWeights(snapshot)
+    torch.manual_seed(m)
+    x = (torch.randn(m, BOLT.hidden, device=dev) * 0.5).to(torch.bfloat16)
+
+    def block():
+        moe = BoltMoe(w, prefix, spec, dev)
+        if moe.b12x is not None:
+            b12x_iq2_moe.prepare([moe.b12x])
+        return moe
+    with config.using(config.current().replace(bolt_experts=backend)), torch.inference_mode():
+        expected = block()(x).float()
+        total, shared = torch.zeros_like(expected), 0
+        for rank in range(size):
+            set_tp_info(rank, size)
+            try:
+                part = block()
+                shared += part.shared_up.out_features
+                total += part(x).float()
+                del part
+            finally:
+                set_tp_info(0, 1)
+    gc.collect()
+    assert shared == w.get(f"{prefix}.shared_experts.up_proj.weight").shape[0]
+    cos = torch.nn.functional.cosine_similarity(total.flatten(), expected.flatten(), dim=0)
+    assert cos > 0.999, float(cos)

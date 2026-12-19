@@ -1,7 +1,8 @@
 # Nemotron 3.5 Bolt
 
 `hibana serve bolt` serves the text backbone of
-`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` on one Spark, on port 30006.
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` on one Spark or tensor-parallel on two or four
+([tensor parallel](tensor-parallel.md#bolt)), on port 30006.
 `nemotron-bolt` is an alias. The checkpoint is pinned in `hibana/model/bolt/config.py` and downloaded by
 the normal launcher. Image input runs Super's image path on Bolt's own vision weights (C-RADIO and the projector,
 without the final LayerNorm; [Super's images](nemotron.md#images), [API](api.md#images)).

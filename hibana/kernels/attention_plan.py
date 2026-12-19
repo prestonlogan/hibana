@@ -41,7 +41,7 @@ class AttentionGeometry:
     q_dtype: torch.dtype = torch.bfloat16
     window_left: int | None = None  # passed to FlashInfer only when set (the parallel draft's sliding window)
     # set: FlashInfer rotates the queries and keys itself (plain RoPE), a key at its index in the request's rows and the
-    # queries at the last ones, so the cache holds unrotated keys (the parallel draft's far pages)
+    # queries at the last ones, so the cache holds unrotated keys (the parallel draft's HiDraft pages)
     rope_theta: float | None = None
 
     @property

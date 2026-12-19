@@ -129,3 +129,26 @@ def test_the_guaranteed_slots_cover_each_request_and_its_prompt_end_snapshot(mon
     assert plan(monkeypatch, 32768, available_gib=(LEFT + must * cost + 64) / GIB).state_slots == 9
     with pytest.raises(MemoryError):
         plan(monkeypatch, 32768, available_gib=(LEFT + (must - 2 * state) * cost) / GIB)
+
+
+def test_the_watermark_boost_does_not_move_available_memory():
+    """MemAvailable subtracts min(page cache / 2, the zones' low watermark), and a fragmenting allocation boosts that
+    watermark for a second or so: the reading the plan and the checks share must not move with the boost."""
+    page = 4096
+    free, cache, low = 30 * GIB // page, 20 * GIB // page, 1 * GIB // page  # pages
+
+    def proc(boost):  # /proc/meminfo and /proc/zoneinfo as the kernel prints them (si_mem_available), two zones
+        kib = (free + cache - min(cache // 2, low + boost)) * page // 1024
+        meminfo = (f"MemTotal:       130000000 kB\nMemFree:        {free * page // 1024} kB\nMemAvailable:   {kib} kB\n"
+                   f"Active(file):   {cache // 4 * page // 1024} kB\nInactive(file): {cache * 3 // 4 * page // 1024} kB\n")
+        zones = "".join(f"Node 0, zone   {name}\n  pages free     {free // 2}\n        boost    {b}\n        min      {low // 4}\n"
+                        f"        low      {low // 2 + b}\n        high     {low}\n        promo    {low}\n        spanned  9\n"
+                        for name, b in (("DMA", boost // 3), ("Normal", boost - boost // 3)))
+        return meminfo, zones, kib * 1024
+
+    meminfo, zoneinfo, raw = proc(0)
+    assert ledger_mod.available_unboosted(meminfo, zoneinfo, page) == raw
+    for boost in (low // 2, 6 * low, cache):  # small, large, past what the page-cache term can take
+        meminfo, zoneinfo, boosted = proc(boost)
+        assert boosted < raw and ledger_mod.available_unboosted(meminfo, zoneinfo, page) == raw
+        assert ledger_mod.available_unboosted(meminfo, "Node 0, zone Normal\n        boost    x\n", page) == boosted

@@ -88,3 +88,24 @@ def test_fitted_copy_loads_and_serves_decode_only(tmp_path):
         y = ops.fp8_linear(None, lin, x_q=x_q[:4])
         lin.w3 = None
         assert torch.equal(y, ops.fp8_linear(None, lin, x_q=x_q[:4]))  # the copy is inert without HIBANA_W3_DECODE
+
+
+def test_a_padded_tensor_parallel_share_computes_its_rows():
+    """A rank's share of the Mamba in_proj (4640 rows at TP=4) is padded to whole 128-row blocks: its rows come out as
+    the unpadded matrix's, bit for bit, the padding as zeros, and `ops.fp8_linear` keeps only the share's columns."""
+    import dataclasses
+    from types import SimpleNamespace
+    from hibana.kernels import ops, w3
+    torch.manual_seed(0)
+    full = w3.pack(torch.randn(4736, 4096, device="cuda") * 0.02)
+    share = dataclasses.replace(full, planes=full.planes[:145].contiguous(), scales=full.scales[:145].contiguous(),
+                                row_scale=full.row_scale[:4640].contiguous(), out_features=4640)
+    padded = w3.pad_rows(share)
+    assert padded.out_features == 4736 and w3.pad_rows(full) is full
+    x = torch.randn(8, 4096, device="cuda", dtype=torch.bfloat16)
+    y = w3.w3_linear(x, padded)
+    assert torch.equal(y[:, :4640], w3.w3_linear(x, full)[:, :4640]) and not y[:, 4640:].any()
+    scale = torch.tensor(float(x.abs().max()) / 448.0, device="cuda")
+    lin = SimpleNamespace(w3=padded, w3_rows=w3.NARROW_ROWS, input_scale=scale, out_features=4640)
+    out = ops.fp8_linear(x, lin)
+    assert out.shape == (8, 4640) and out.is_contiguous()

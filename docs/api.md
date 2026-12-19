@@ -2,9 +2,9 @@
 
 The launcher exposes the API at `http://127.0.0.1:30001`; `hibana chat` is a terminal client for it. The supported target
 context is 262,144 tokens as launched (`HIBANA_MAX_CONTEXT`). At most the profile's batch size runs at once
-(`HIBANA_MAX_BATCH`: 4 in `fast` and `exact`; in `throughput` 16 on the 27B and 128 on Flash-Next, 64 with NVFP4
-experts), and at least two batches (and at least 16 requests) can queue. Admission also checks the output budget and
-speculative scratch capacity.
+(`HIBANA_MAX_BATCH`: 4 in `fast` and `exact`, 8 in Qwen4's `fast`, 32 on Inkling; in `throughput` 16 on the 27B, 64 on
+Inkling and 128 on Flash-Next, 64 with NVFP4 experts), and at least two batches (and at least 16 requests) can queue. Admission also checks the output
+budget and speculative scratch capacity.
 
 | Endpoint | Purpose |
 |---|---|
@@ -116,11 +116,12 @@ engine.
 
 ## Images
 
-Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both; `/get_server_info`
-reports `vision`). A chat message's content can then hold images: OpenAI `image_url` parts (or `input_image`) with a
-`data:` URL, and on Messages `image` blocks with a base64 source, in user turns and in `tool_result` content (an agent's
-screenshot is read, not replaced by a note). The server fetches nothing. Images decode as vLLM decodes them, pixel for
-pixel: Pillow's raster formats on vLLM's allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
+Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both), and the 27B and
+Flash-Next theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
+base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
+server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
+allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
 EPS or WMF), upright by their EXIF orientation, transparency composited over white. A 400 names the image that cannot be
 read: an `http(s)` URL, data that is not one of those formats or does not decode, more than 32 MiB encoded or 64
 megapixels, an image so narrow that its short side gets no patch (beyond about 13,000 : 1), or more than 100 images in a request. In a
@@ -141,15 +142,17 @@ are not served (`input_audio`, `file`, `video_url` and Messages `document` block
 result).
 
 The 27B and Flash-Next serve their checkpoints' vision tower with `HIBANA_VISION=1` (off by default; 0.86 GiB of BF16
-weights). An image is resized to multiples of 32 pixels between 65,536 pixels and `HIBANA_VISION_MAX_PIXELS` (default
-16,777,216, the checkpoints' own) as their processor does, and costs one prompt token per 32 x 32 pixels, plus
+weights), and Qwen4 its own tower under the same protocol ([Qwen4](qwen4.md#images)).
+An image is resized to multiples of 32 pixels between 65,536 pixels and `HIBANA_VISION_MAX_PIXELS` (default
+16,777,216, the checkpoints' own) as their processors do, and costs one prompt token per 32 x 32 pixels, plus
 `<|vision_start|>` and `<|vision_end|>`: 64 for a small image, about 2,040 for 1920 x 1080, at most 16,384. The
 template writes `<|vision_start|><|image_pad|><|vision_end|>` for each image part; those strings in a request's own text
 are read as text. Image tokens rotate by their row and column (the checkpoints' M-RoPE), so the text after an image
 continues from its larger side, not its token count; the positions follow from the images' content, so cached prefixes
 and the SSD tier resume them unchanged. An image must be followed by at least 4 prompt tokens (every template's turn
-end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10; a lower
-`HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no cached prefix crosses a change).
+end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10 (Qwen4's
+tower: 0.10, 0.81 and 9.3 s); a lower `HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no
+cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning
 parser does, everything is then content.
@@ -167,8 +170,8 @@ prompt length as `{"input_tokens": N}`.
 | `model` | Any string; the single target serves it and the response echoes it |
 | `max_tokens` | Required; capped at the context left after the prompt, since clients size it for a larger window |
 | `system` | A string or text blocks |
-| `messages` | `user`, `assistant` and `system` turns (see below). Text; in assistant turns `thinking` (rendered as reasoning; signatures are not checked), `redacted_thinking` (dropped) and `tool_use`; in user turns `tool_result` with string or text-block content, in order with the turn's text |
-| `tools` | Custom tools become the chat tool schemas; typed server tools (`web_search_*` and similar) are dropped |
+| `messages` | `user`, `assistant` and `system` turns (see below). Text; in assistant turns `thinking` (rendered as reasoning; signatures are not checked), `redacted_thinking` (dropped) and `tool_use`; in user turns `tool_result` with string or text-block content (a `tool_reference` block becomes the named tool's definition, a `<function>` line in a `<functions>` block), in order with the turn's text |
+| `tools` | Custom tools become the chat tool schemas; typed server tools (`web_search_*` and similar) are dropped. A `defer_loading` tool is callable but left out of the template's tool list (unless every tool is deferred): the model sees it once a `tool_reference` names it, so loading it keeps the cached prefix |
 | `tool_choice` | `auto` or omitted: unconstrained. `none`: as in chat. `any` / `{"type":"tool","name":...}`: constrained, as chat's `required` / named function (one or more calls to any tool / exactly one call to that tool, [constrained output](#constrained-output)); they need `tools`, and the name must be one of them |
 | `thinking` | `enabled` or `adaptive` turn thinking on (`budget_tokens` is not enforced), `disabled` turns it off; omitted, `chat_template_kwargs.enable_thinking` decides, else the effort as in chat (`output_config.effort`, then `HIBANA_REASONING_EFFORT`), for `count_tokens` too |
 | `output_config.effort` | As chat `reasoning_effort` (`none`: thinking off): Claude Code's default `high` is the template's `xhigh`, `/effort low` its `low` (the template's instruction only, not a token budget) |

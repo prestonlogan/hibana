@@ -31,8 +31,9 @@ class NemotronAttention(Attention):
         self.head_dim = target.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
+        repeat = (1, target.kv_head_repeat, target.kv_head_repeat) if target.kv_head_repeat > 1 else None
         self.qkv = load_linear(w, [f"{prefix}.q_proj", f"{prefix}.k_proj", f"{prefix}.v_proj"], device,
-                                   ColumnParallel((self.q_size, self.kv_size, self.kv_size)))
+                                   ColumnParallel((self.q_size, self.kv_size, self.kv_size), repeat))
         self.o = load_linear(w, [f"{prefix}.o_proj"], device, ROW_PARALLEL)
         self.rope = None
         self.ragged = ragged

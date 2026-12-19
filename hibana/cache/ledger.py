@@ -9,6 +9,7 @@ floor at any time.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -75,10 +76,36 @@ def after_plan_bytes(max_batch: int, target=None) -> dict[str, int]:
 
 
 def mem_available_bytes() -> int:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) * 1024
-    raise RuntimeError("MemAvailable missing from /proc/meminfo")
+    """MemAvailable with the zones' watermark boost added back (`available_unboosted`)."""
+    try:
+        zoneinfo = Path("/proc/zoneinfo").read_text()
+    except OSError:
+        zoneinfo = ""
+    return available_unboosted(Path("/proc/meminfo").read_text(), zoneinfo, os.sysconf("SC_PAGE_SIZE"))
+
+
+def available_unboosted(meminfo: str, zoneinfo: str, page_bytes: int) -> int:
+    """MemAvailable from /proc/meminfo's text, without the zones' watermark boost (from /proc/zoneinfo's). After an
+    unmovable allocation (CUDA memory on a Spark) fragments a zone, the kernel raises the zone's low watermark, which
+    MemAvailable subtracts from the page cache, until kswapd has reclaimed and cleared it a second or so later: read
+    during it, the pool plan and the checks after the pools see the same free memory differently by up to the boost.
+    Raw MemAvailable when the zones do not parse."""
+    mem = {}
+    for line in meminfo.splitlines():
+        if line.startswith(("MemAvailable:", "Active(file):", "Inactive(file):")):
+            key, value = line.split(":")
+            mem[key] = int(value.split()[0]) * 1024
+    if "MemAvailable" not in mem:
+        raise RuntimeError("MemAvailable missing from /proc/meminfo")
+    try:  # each zone's watermarks: boost, min, low (which includes the boost), ...
+        zones = [z.split(None, 5) for z in zoneinfo.split("\n        boost")[1:]]
+        boost = sum(int(z[0]) for z in zones) * page_bytes
+        low = sum(int(z[4]) if z[3] == "low" else 0 for z in zones) * page_bytes
+    except (ValueError, IndexError):
+        return mem["MemAvailable"]
+    half_cache = (mem.get("Active(file)", 0) + mem.get("Inactive(file)", 0)) // 2
+    # MemAvailable subtracts min(page cache / 2, low watermark): add back what the boost adds to it
+    return mem["MemAvailable"] + min(half_cache, low) - min(half_cache, low - boost)
 
 
 def check_load_headroom(peak_bytes: int) -> None:

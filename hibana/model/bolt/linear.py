@@ -64,6 +64,7 @@ class PackedLinear:
     b12x: object = None  # b12x's weight: NVFP4's borrows `weight` and `scales`
     plan: object = None  # the b12x plan `prepare` declares and compiles
     rows: PlanRows | None = None
+    shard: object = None  # the tensor-parallel part this rank holds (`weights/sharding.py`; None: the whole matrix)
 
     def __post_init__(self):
         self.shape = (self.weight.shape[0], self.weight.shape[1] * {"Q8_0": 32, "IQ2_XXS": 256, "NVFP4": 2}[self.quant])
@@ -76,17 +77,22 @@ class PackedLinear:
 
     @classmethod
     def load(cls, w, prefixes, device, shard=None):
+        """`shard` (tensor parallel) keeps this rank's rows and columns: Q8_0 / IQ2_XXS [N, K blocks, bytes] by rows
+        and by whole 32- / 256-value blocks along dim 1; NVFP4 [N, K/2] with its block scales [N, K/16] before they are
+        swizzled."""
+        from hibana.weights.sharding import REPLICATED
+        shard = shard or REPLICATED
         weights = [w.get(f"{p}.weight").to(device) for p in prefixes]
         if weights[0].ndim == 3:
             if any(v.ndim != 3 or v.shape[1:] != weights[0].shape[1:] for v in weights):
                 raise ValueError("fused Bolt projections must share their encoding and input width")
             quant = {34: "Q8_0", 66: "IQ2_XXS"}[weights[0].shape[-1]]
-            return cls(torch.cat(weights, dim=0).contiguous(), quant)
+            return cls(shard.cols(shard.rows(torch.cat(weights, dim=0)), dim=1).contiguous(), quant, shard=shard)
         if len(prefixes) != 1:
             raise ValueError("Bolt's NVFP4 projections are separate")
         p = prefixes[0]
-        return cls(weights[0].contiguous(), "NVFP4", w.get(f"{p}.weight_scale").to(device).contiguous(),
-                   w.get(f"{p}.weight_scale_2").to(device).float().reshape(()))
+        return cls(shard(weights[0]).contiguous(), "NVFP4", shard(w.get(f"{p}.weight_scale").to(device)).contiguous(),
+                   w.get(f"{p}.weight_scale_2").to(device).float().reshape(()), shard=shard)
 
     def prepare(self, rows: PlanRows = PlanRows()) -> None:
         """Declare and compile the b12x plan for `rows` (Q8_0/IQ2_XXS: packing first and releasing the checkpoint
@@ -149,6 +155,8 @@ class PackedLinear:
         if self.w3 is not None and x2.shape[0] <= self.w3_rows and w3.enabled():
             # the copy's kernel quantizes activations to E4M3 per row and 32-group
             y = w3.w3_linear(x2, self.w3)
+            if y.shape[-1] != self.out_features:  # a copy padded to whole row blocks (`w3.pad_rows`)
+                y = y[:, :self.out_features].contiguous()
         else:
             if self.plan is None:
                 self.prepare()

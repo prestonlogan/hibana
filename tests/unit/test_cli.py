@@ -140,7 +140,7 @@ def test_serve_needs_a_named_model(home, monkeypatch):
     started = []
     monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
     monkeypatch.setattr(cli, "run_engine", lambda args, parser: started.append(os.environ["HIBANA_TARGET"]) or 0)
-    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, bolt or inkling"):
+    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, bolt, inkling or qwen4"):
         cli.main(["serve"])
     assert started == []
     (home / "none.env").write_text("HIBANA_TARGET=bolt\n")
@@ -150,10 +150,10 @@ def test_serve_needs_a_named_model(home, monkeypatch):
 
 
 def test_nothing_serving_names_every_target(home, capsys):
-    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, bolt or inkling first"):
+    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, bolt, inkling or qwen4 first"):
         cli.main(["chat"])
     assert run.status(cli.build_parser().parse_args(["status"])) == 0
-    assert "hibana serve 27b, flashnext, nemotron, bolt or inkling" in capsys.readouterr().out
+    assert "hibana serve 27b, flashnext, nemotron, bolt, inkling or qwen4" in capsys.readouterr().out
 
 
 def test_serve_refuses_a_busy_port_and_bad_settings(home, monkeypatch):
@@ -198,7 +198,7 @@ def test_service_start_composes_systemd_run(home, monkeypatch, tmp_path):
 def test_stop_status_and_logs_follow_what_is_serving(home, monkeypatch, capsys):
     stopped = []
     monkeypatch.setattr(service, "stop", lambda unit: stopped.append(unit) or unit == "hibana-flashnext")
-    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-bolt", "hibana-inkling"]
+    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-bolt", "hibana-inkling", "hibana-qwen4"]
     assert "stopped hibana-flashnext" in capsys.readouterr().out
     monkeypatch.setattr(ctl, "server_info", lambda port: {"config": {"profile": "fast"}, "tp_size": 1, "context_length": 262144,
                                                            "max_running_requests": 4} if port == "30004" else None)
@@ -280,7 +280,7 @@ def test_rank0_gets_the_resolved_settings_not_the_callers(monkeypatch):
     monkeypatch.setenv("HIBANA_TRACES", "off")
     monkeypatch.setenv("HIBANA_SPEC", "9")
     monkeypatch.setenv("HOME_MARKER", "kept")
-    tp.Pair("peer-host", {"HIBANA_SPEC": "4", "HIBANA_TARGET": "qwen38"}, "hibana", ["engine"]).start()
+    tp.Group("peer-host", {"HIBANA_SPEC": "4", "HIBANA_TARGET": "qwen38"}, "hibana", ["engine"]).start()
     (_, rank1_env), (_, rank0_env) = started
     assert "HIBANA_TRACES" not in rank0_env and rank0_env["HIBANA_SPEC"] == "4" and rank0_env["HOME_MARKER"] == "kept"
 

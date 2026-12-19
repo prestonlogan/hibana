@@ -80,7 +80,34 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+FORMER_NAMES = {  # renamed settings, still read under their former names (HiDraft's were HIBANA_DRAFT_PAGES and its kin)
+    "HIBANA_DRAFT_PAGES": "HIBANA_HIDRAFT",
+    "HIBANA_DRAFT_PAGES_WAIT": "HIBANA_HIDRAFT_WAIT",
+    **{f"HIBANA_DRAFT_{k}": f"HIBANA_HIDRAFT_{k}"
+       for k in ("BUDGET", "RECENT", "QUERIES", "PICK_LAYER", "POOL_GIB", "SSD_GIB", "PICK_EARLY")},
+}
+
+
+def former_names(env: Mapping[str, str]) -> Mapping[str, str]:
+    """`env` with each name of FORMER_NAMES read as its new one, unless the new one is set itself."""
+    if not any(old in env for old in FORMER_NAMES):
+        return env
+    out = dict(env)
+    for old, new in FORMER_NAMES.items():
+        if old in env:
+            out.setdefault(new, env[old])
+    return out
+
+
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")  # a request's or the server's effort; none: thinking off
+
+def rehome(path: str, src_home: str, dst_home: str) -> str:
+    """`path` under `src_home` moved under `dst_home`; any other path as it is."""
+    src, dst = src_home.rstrip("/"), dst_home.rstrip("/")
+    if src and (path == src or path.startswith(src + "/")):
+        return dst + path[len(src):]
+    return path
+
 
 @dataclass(frozen=True)
 class EngineConfig:
@@ -96,7 +123,7 @@ class EngineConfig:
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
     reasoning_effort: str = ""                # HIBANA_REASONING_EFFORT: none (thinking off) | minimal | low | medium | high | xhigh | max for chat and Messages requests that set neither thinking nor an effort ("": on, the template's default)
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
-    tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
+    tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot/ring RDMA collective for tensor-parallel ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
@@ -120,15 +147,15 @@ class EngineConfig:
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
     draft_dir: str | None = None              # HIBANA_DRAFT
-    draft_pages: bool | None = None           # HIBANA_DRAFT_PAGES: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_DRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
-    draft_budget: int = 0                     # HIBANA_DRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
-    draft_recent: int = 512                   # HIBANA_DRAFT_RECENT: the latest context tokens it always reads, at their own positions
-    draft_queries: int = 8                    # HIBANA_DRAFT_QUERIES: the last committed tokens whose target queries rank the pages
-    draft_pick_layer: int = -1                # HIBANA_DRAFT_PICK_LAYER: the target full-attention layer (Inkling: visit) those queries come from (-1: the middle one)
-    draft_pool_gib: float = 0.0               # HIBANA_DRAFT_POOL_GIB: the draft's K/V in memory, a pool of 64-token pages (0: a window of them a request of the batch and room for two picks); every page is on the SSD (proposers/draft_pages.py)
-    draft_ssd_gib: float = 32.0               # HIBANA_DRAFT_SSD_GIB: the pages' file under HIBANA_SSD_DIR, least recently used first
-    draft_pick_early: bool = True             # HIBANA_DRAFT_PICK_EARLY: pick during the verification forward, on a second CUDA stream, as soon as the pick layer has run, so missing pages are read back while the rest of the forward runs (on one Spark; with tensor parallelism, and with 0, the pick is made after the forward)
-    draft_pages_wait: bool = False            # HIBANA_DRAFT_PAGES_WAIT: a draft waits for its pages' reads instead of drafting on the previous pick meanwhile (repeatable runs)
+    hidraft: bool | None = None               # HIBANA_HIDRAFT: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_HIDRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
+    hidraft_budget: int = 0                   # HIBANA_HIDRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
+    hidraft_recent: int = 512                 # HIBANA_HIDRAFT_RECENT: the latest context tokens it always reads, at their own positions
+    hidraft_queries: int = 8                  # HIBANA_HIDRAFT_QUERIES: the last committed tokens whose target queries rank the pages
+    hidraft_pick_layer: int = -1              # HIBANA_HIDRAFT_PICK_LAYER: the target full-attention layer (Inkling: visit) those queries come from (-1: the middle one)
+    hidraft_pool_gib: float = 0.0             # HIBANA_HIDRAFT_POOL_GIB: the draft's K/V in memory, a pool of 64-token pages (0: a window of them a request of the batch and room for two picks); every page is on the SSD (proposers/hidraft.py)
+    hidraft_ssd_gib: float = 32.0             # HIBANA_HIDRAFT_SSD_GIB: the pages' file under HIBANA_SSD_DIR, least recently used first
+    hidraft_pick_early: bool = True           # HIBANA_HIDRAFT_PICK_EARLY: pick during the verification forward, on a second CUDA stream, as soon as the pick layer has run, so missing pages are read back while the rest of the forward runs (on one Spark; with tensor parallelism, and with 0, the pick is made after the forward)
+    hidraft_wait: bool = False                # HIBANA_HIDRAFT_WAIT: a draft waits for its pages' reads instead of drafting on the previous pick meanwhile (repeatable runs)
     host_floor_gib: float = HOST_FLOOR_KIB / 2**20  # HIBANA_HOST_FLOOR_GIB: MemAvailable the pools leave for the OS and other programs; admission holds and the guard acts under half of it
     draft_vocab: int = 0                      # HIBANA_DRAFT_VOCAB: reduced MTP draft vocabulary rows (0: full)
     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
@@ -139,8 +166,8 @@ class EngineConfig:
     accept_soft: float = 0.0                  # HIBANA_ACCEPT_SOFT: accept_soft s for sampled requests that do not set it (0: exact)
     accept_soft_gate: str = "off"             # HIBANA_ACCEPT_SOFT_GATE: K:M gate on sampled accept_soft
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
-    qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
-    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off
+    qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2/TP4, <=32K)
+    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory (each tensor-parallel rank its share of the heads); auto: on tensor-parallel Sparks, 1: on one Spark too (Qwen4), 0: off
     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
     ssd: bool = False                         # HIBANA_SSD
     ssd_gib: float = 200.0                    # HIBANA_SSD_GIB: its capacity
@@ -181,7 +208,7 @@ class EngineConfig:
             raise ValueError(f"HIBANA_REASONING_EFFORT={self.reasoning_effort}: one of {', '.join(REASONING_EFFORTS)}, or unset")
         if self.max_queued < 0:
             raise ValueError(f"HIBANA_MAX_QUEUED={self.max_queued}: must be a non-negative integer")
-        for name, v in (("HIBANA_DRAFT_POOL_GIB", self.draft_pool_gib), ("HIBANA_DRAFT_SSD_GIB", self.draft_ssd_gib)):
+        for name, v in (("HIBANA_HIDRAFT_POOL_GIB", self.hidraft_pool_gib), ("HIBANA_HIDRAFT_SSD_GIB", self.hidraft_ssd_gib)):
             if v < 0:
                 raise ValueError(f"{name}={v}: must be non-negative")
 
@@ -192,7 +219,7 @@ class EngineConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> EngineConfig:
-        e = os.environ if env is None else env
+        e = former_names(os.environ if env is None else env)
         budget = _budget(e)  # (per request, cap)
         return cls(
             profile=_str(e, "HIBANA_PROFILE", "fast"),
@@ -228,15 +255,15 @@ class EngineConfig:
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
             draft_dir=_str(e, "HIBANA_DRAFT"),
-            draft_pages=None if _str(e, "HIBANA_DRAFT_PAGES") is None else _flag(e, "HIBANA_DRAFT_PAGES"),
-            draft_budget=_int(e, "HIBANA_DRAFT_BUDGET", 0),
-            draft_recent=_positive(e, "HIBANA_DRAFT_RECENT", 512),
-            draft_queries=_positive(e, "HIBANA_DRAFT_QUERIES", 8),
-            draft_pick_layer=_int(e, "HIBANA_DRAFT_PICK_LAYER", -1),
-            draft_pool_gib=float(_str(e, "HIBANA_DRAFT_POOL_GIB") or 0.0),
-            draft_ssd_gib=float(_str(e, "HIBANA_DRAFT_SSD_GIB") or 32.0),
-            draft_pick_early=_flag(e, "HIBANA_DRAFT_PICK_EARLY", True),
-            draft_pages_wait=_flag(e, "HIBANA_DRAFT_PAGES_WAIT"),
+            hidraft=None if _str(e, "HIBANA_HIDRAFT") is None else _flag(e, "HIBANA_HIDRAFT"),
+            hidraft_budget=_int(e, "HIBANA_HIDRAFT_BUDGET", 0),
+            hidraft_recent=_positive(e, "HIBANA_HIDRAFT_RECENT", 512),
+            hidraft_queries=_positive(e, "HIBANA_HIDRAFT_QUERIES", 8),
+            hidraft_pick_layer=_int(e, "HIBANA_HIDRAFT_PICK_LAYER", -1),
+            hidraft_pool_gib=float(_str(e, "HIBANA_HIDRAFT_POOL_GIB") or 0.0),
+            hidraft_ssd_gib=float(_str(e, "HIBANA_HIDRAFT_SSD_GIB") or 32.0),
+            hidraft_pick_early=_flag(e, "HIBANA_HIDRAFT_PICK_EARLY", True),
+            hidraft_wait=_flag(e, "HIBANA_HIDRAFT_WAIT"),
             host_floor_gib=floor_kib(e) / 2**20,
             draft_vocab=_int(e, "HIBANA_DRAFT_VOCAB", 0),
             draft_head=_str(e, "HIBANA_DRAFT_HEAD", "fp8"),
@@ -273,6 +300,12 @@ class EngineConfig:
 
     def replace(self, **changes) -> EngineConfig:
         return dataclasses.replace(self, **changes)
+
+    def remap_home(self, src_home: str, dst_home: str) -> EngineConfig:
+        """Paths inside the primary rank's home directory moved onto this rank's (peers may run as other users)."""
+        fields = ("hf_cache", "flashnext_cache", "results", "w3_checkpoint", "draft_dir", "ssd_dir", "traces")
+        changes = {f: rehome(getattr(self, f), src_home, dst_home) for f in fields if isinstance(getattr(self, f), str)}
+        return self.replace(**{f: v for f, v in changes.items() if v != getattr(self, f)}) if src_home != dst_home else self
 
     def describe(self) -> dict:
         """Every field, for `/get_server_info` and run records."""

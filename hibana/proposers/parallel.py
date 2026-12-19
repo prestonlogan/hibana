@@ -5,9 +5,9 @@ owns a fixed-size draft ring per active request. Cached projected features
 are bound to recurrent-slot lifetime when installed in a cached executor.
 Radix entries contain identity-keyed handles only.
 
-With HIBANA_DRAFT_PAGES a request past the draft's window drafts on the 64-token pages its target attends to most and
+With HIBANA_HIDRAFT a request past the draft's window drafts on the 64-token pages its target attends to most and
 its latest tokens (`_page_histories`). The draft's K/V then lives in one paged pool instead of the rings
-(proposers/draft_pages.py, `PagedKV`): a request's newest tokens in blocks of its own, the picked pages read back from
+(proposers/hidraft.py, `PagedKV`): a request's newest tokens in blocks of its own, the picked pages read back from
 the SSD, which holds every page, and each draft reads the rows its request lists. The keys are kept without RoPE, the attention
 rotating each at the position it reads it at, so a page is read in place wherever a pick puts it.
 """
@@ -84,7 +84,7 @@ class CheckpointFeatureCache(FeatureCache):
         return self.serial
 
 
-PAGE = 64  # tokens a far page (kernels.draft_scan.BLOCK, proposers.draft_pages.PAGE)
+PAGE = 64  # tokens a HiDraft page (kernels.hidraft_scan.BLOCK, proposers.hidraft.PAGE)
 
 
 @dataclass
@@ -93,11 +93,11 @@ class DraftState:
     end: int = 0
     valid: bool = True
     pending: int | None = None
-    # far pages (HIBANA_DRAFT_PAGES)
+    # HiDraft (HIBANA_HIDRAFT)
     low: int = 0  # the request's draft K/V starts at position `low` (a resumed request: its restored window's)
     blocks: dict = field(default_factory=dict)  # page number -> the pool block with the request's own K/V of it (its newest pages)
     kept: dict = field(default_factory=dict)  # those of `blocks` the store adopted: page number -> the Page, pinned for the request
-    stored: list = field(default_factory=list)  # each whole page of the context so far: its draft_pages.Page, or None if not stored
+    stored: list = field(default_factory=list)  # each whole page of the context so far: its hidraft.Page, or None if not stored
     chain: bytes | None = None  # the page hash after `stored`
     have: np.ndarray | None = None  # which of `stored` can be read, as of `epoch` of the store
     epoch: int = -1
@@ -139,9 +139,9 @@ def full_layers(target):
 PAGE_TARGETS = ('qwen38', 'flashnext', 'inkling')  # targets that return their attention queries (FeatureRequest.queries)
 
 
-def far_pages_unusable(draft_cfg, target, ssd_dir, cuda):
-    """Why far pages cannot serve this draft and target, or None. HIBANA_DRAFT_PAGES unset turns them on where this is
-    None and on one Spark (not run on two); HIBANA_DRAFT_PAGES=1 raises it."""
+def hidraft_unusable(draft_cfg, target, ssd_dir, cuda):
+    """Why HiDraft cannot serve this draft and target, or None. HIBANA_HIDRAFT unset turns it on where this is
+    None and on one Spark (not run on two); HIBANA_HIDRAFT=1 raises it."""
     layers = draft_cfg.get('layer_types') or []
     if not layers or any(t != 'sliding_attention' for t in layers):
         return 'a draft whose every layer is sliding-window attention'
@@ -157,25 +157,25 @@ def far_pages_unusable(draft_cfg, target, ssd_dir, cuda):
     return None
 
 
-def far_pages(cfg, draft_cfg, target, cuda):
-    """Whether this draft reads far pages: HIBANA_DRAFT_PAGES=1 or 0, or unset, where they apply on one Spark."""
+def hidraft_on(cfg, draft_cfg, target, cuda):
+    """Whether this draft uses HiDraft: HIBANA_HIDRAFT=1 or 0, or unset, where it applies on one Spark."""
     from hibana.distributed import get_tp_info
-    if cfg.draft_pages is False:
+    if cfg.hidraft is False:
         return False
-    missing = far_pages_unusable(draft_cfg, target, cfg.ssd_dir, cuda)
-    if cfg.draft_pages and missing:
-        raise ValueError(f'HIBANA_DRAFT_PAGES needs {missing}')
-    return missing is None and (bool(cfg.draft_pages) or get_tp_info().size == 1)
+    missing = hidraft_unusable(draft_cfg, target, cfg.ssd_dir, cuda)
+    if cfg.hidraft and missing:
+        raise ValueError(f'HIBANA_HIDRAFT needs {missing}')
+    return missing is None and (bool(cfg.hidraft) or get_tp_info().size == 1)
 
 
 class ParallelProposer:
     final_norm = False  # the draft also reads the target's final norm rows (set from the model)
-    pages = False  # HIBANA_DRAFT_PAGES: past its window a draft reads the pages the target attends to most
+    pages = False  # HIBANA_HIDRAFT: past its window a draft reads the pages the target attends to most
     store = kv_pool = None
     picks = None  # feature-window handle of a snapshot -> the pick of the request that left it: a resume reads it ahead
     page_drafts = window_drafts = 0  # drafts past the budget that read picked pages / still the window
     page_seconds = scan_seconds = 0.0  # the engine thread in `_page_histories`, and of that waiting for the scans
-    early = False  # HIBANA_DRAFT_PICK_EARLY: picks are made during the verification forward
+    early = False  # HIBANA_HIDRAFT_PICK_EARLY: picks are made during the verification forward
     early_picks = early_missed = 0  # picks made during a verification forward; forwards whose signal did not come
     early_seconds = 0.0  # the engine thread waiting for the pick layer and its scan, inside the forward's time
     early_timing = None  # per pick made during a forward: its phases (`pick_during_verify`, `_early_outcome`)
@@ -193,7 +193,7 @@ class ParallelProposer:
         self.window = model.window
         served = getattr(model.target, 'target', DEFAULT_TARGET)  # the draft's target model carries the serving target
         cfg = current()
-        self.pages = far_pages(cfg, getattr(model, 'cfg', {}), served, context.device.type == 'cuda')
+        self.pages = hidraft_on(cfg, getattr(model, 'cfg', {}), served, context.device.type == 'cuda')
         if self.pages:
             self._configure_pages(cfg, served)
         # A slot is its history ring, then the noise rows of the deepest block (the anchor, which is the last committed
@@ -205,20 +205,20 @@ class ParallelProposer:
         device = context.device
         shape = ((context.max_batch + 1) * self.pitch, 1, model.kv_heads, model.head_dim)
         if self.pages:  # no rings: the drafted blocks' rows, then the page pool, in one (keys, values) pair a layer
-            from hibana.proposers.draft_pages import STAGING, DraftPages, PagedKV, pool_pages
+            from hibana.proposers.hidraft import STAGING, DraftPages, PagedKV, pool_pages
             page, own = (model.layers, 2, PAGE, model.kv_heads, model.head_dim), self.window // PAGE + 2
             size = 2 * int(np.prod(page))  # a page's bytes
-            pool = int(cfg.draft_pool_gib * 2**30) or pool_pages(context.max_batch, own, self.pick_pages) * size
-            if cfg.draft_pool_gib and pool // size < context.max_batch * own + self.pick_pages + STAGING:
-                raise ValueError(f'HIBANA_DRAFT_POOL_GIB={cfg.draft_pool_gib} holds {pool // size} pages: {context.max_batch} '
+            pool = int(cfg.hidraft_pool_gib * 2**30) or pool_pages(context.max_batch, own, self.pick_pages) * size
+            if cfg.hidraft_pool_gib and pool // size < context.max_batch * own + self.pick_pages + STAGING:
+                raise ValueError(f'HIBANA_HIDRAFT_POOL_GIB={cfg.hidraft_pool_gib} holds {pool // size} pages: {context.max_batch} '
                                  f'requests need {own} each of their own, a pick of {self.pick_pages} and {STAGING} more')
             try:
                 self.store = DraftPages(cfg.ssd_dir, (self.cache_identity, 'keys-without-rope'), page, pool,
-                                        int(cfg.draft_ssd_gib * 2**30), device, rows=PagedKV.head_rows(context.max_batch, k))
+                                        int(cfg.hidraft_ssd_gib * 2**30), device, rows=PagedKV.head_rows(context.max_batch, k))
             except OSError as exc:
-                if cfg.draft_pages:
+                if cfg.hidraft:
                     raise
-                warnings.warn(f'DFlash2 far pages off: {exc}')  # unset HIBANA_DRAFT_PAGES: the window, as before
+                warnings.warn(f'HiDraft off: {exc}')  # unset HIBANA_HIDRAFT: the window, as before
                 self.pages = self.early = False
         if self.pages:
             self.kv = PagedKV(self.store, context.max_batch, k, self.window, self.recent, device)
@@ -235,7 +235,7 @@ class ParallelProposer:
             self.picks = OrderedDict()
             if self.early:
                 self._arm_signal(served, device)
-                from hibana.proposers.draft_pages import Timing
+                from hibana.proposers.hidraft import Timing
                 self.early_timing = {name: Timing() for name in
                                      ('stamp_wait', 'scan', 'pick', 'forward_left', 'reads_done_after_pick')}
             self.tq = torch.zeros((context.max_batch + 1, self.nq, served.num_attention_heads, served.head_dim),
@@ -258,25 +258,25 @@ class ParallelProposer:
         self.score_drafts = False  # set by a depth policy that reads `Proposal.acceptance` (engine/depth.RowBudget with packed graphs)
 
     def _configure_pages(self, cfg, served):
-        self.budget, self.recent, self.nq = cfg.draft_budget or self.window - 1, cfg.draft_recent, cfg.draft_queries
+        self.budget, self.recent, self.nq = cfg.hidraft_budget or self.window - 1, cfg.hidraft_recent, cfg.hidraft_queries
         if not PAGE <= self.recent < self.budget <= self.window - 1:
-            raise ValueError(f"HIBANA_DRAFT_BUDGET={self.budget} must hold HIBANA_DRAFT_RECENT={self.recent} (at least {PAGE}) and "
+            raise ValueError(f"HIBANA_HIDRAFT_BUDGET={self.budget} must hold HIBANA_HIDRAFT_RECENT={self.recent} (at least {PAGE}) and "
                              f"fit the draft's {self.window}-token window less one")
         self.pick_pages = -(-(self.budget - self.recent) // PAGE)  # the most a pick holds (its last one may be cut)
         full = full_layers(served)
-        self.pick_layer = full[len(full) // 2] if cfg.draft_pick_layer < 0 else cfg.draft_pick_layer
+        self.pick_layer = full[len(full) // 2] if cfg.hidraft_pick_layer < 0 else cfg.hidraft_pick_layer
         if self.pick_layer not in full:
-            raise ValueError(f'HIBANA_DRAFT_PICK_LAYER must name a full-attention layer of the target: {full}')
+            raise ValueError(f'HIBANA_HIDRAFT_PICK_LAYER must name a full-attention layer of the target: {full}')
         from hibana.distributed import get_tp_info
         # tensor-parallel ranks must draft alike: none may draft on while another's pages are still being read
-        self.wait = cfg.draft_pages_wait or get_tp_info().size > 1
+        self.wait = cfg.hidraft_wait or get_tp_info().size > 1
         # picking during the forward: on one rank (the ranks' scores are summed after the forward)
-        self.early = cfg.draft_pick_early and get_tp_info().size == 1
+        self.early = cfg.hidraft_pick_early and get_tp_info().size == 1
 
     def bind_kv_pool(self, kv_pool):
-        """The target's KV pool: far pages are ranked against its keys at `pick_layer`."""
+        """The target's KV pool: HiDraft ranks its pages against its keys at `pick_layer`."""
         if kv_pool.page_size != 1:
-            raise ValueError('HIBANA_DRAFT_PAGES needs a KV pool of one token a page')
+            raise ValueError('HIBANA_HIDRAFT needs a KV pool of one token a page')
         self.kv_pool = kv_pool
         self.key_format = 'nvfp4' if kv_pool.nvfp4 else 'bf16' if kv_pool.dtype == torch.bfloat16 else 'fp8'
 
@@ -310,7 +310,7 @@ class ParallelProposer:
         return req.proposer_state
 
     def _unrotated(self, positions):
-        """The positions the draft rotates its keys and queries at: with far pages none (position 0 is the identity),
+        """The positions the draft rotates its keys and queries at: with HiDraft none (position 0 is the identity),
         the attention rotates them where it reads them."""
         return torch.zeros_like(positions) if self.pages else positions
 
@@ -350,7 +350,7 @@ class ParallelProposer:
         if handle is not None:
             snap.auxiliary[self.cache_identity] = handle
             pick = state.wanted or state.held
-            if pick is not None:  # far pages: what a request resuming here reads ahead (`prefetch`)
+            if pick is not None:  # HiDraft: what a request resuming here reads ahead (`prefetch`)
                 self._remember(handle, pick[0].tolist(), pick[1].tolist())
         else:
             snap.auxiliary.pop(self.cache_identity, None)
@@ -424,7 +424,7 @@ class ParallelProposer:
             value = self.feature_cache.get(handle)  # (start, end, features on the device); the tier copies the tensor
             if value is None:
                 return None
-            pick = self.picks.get(handle) if self.pages else None  # far pages: the pick travels with the prefix
+            pick = self.picks.get(handle) if self.pages else None  # HiDraft: the pick travels with the prefix
             return (value[0], value[1], value[2]) if pick is None else (value[0], value[1], list(pick), value[2])
 
         def import_(payload, *, slot=None):
@@ -487,7 +487,7 @@ class ParallelProposer:
             from hibana.kernels.draft_selection import sampled_lattice
             w = candidates.shape[-1]
             params = sampling_rng.rows("lattice-params", [[max(r.params.temperature, 1e-6), r.params.top_k if 0 < r.params.top_k < w else 0,
-                                                           r.params.top_p, float(r.params.greedy)] for r in requests], torch.float32, device)
+                                                           r.params.top_p, float(r.params.greedy), r.params.min_p] for r in requests], torch.float32, device)
             rng = sampling_rng.rows("lattice-rng", [[r.rng_seed, o] for r, o in zip(requests, sampling_rng.offsets(requests, sampling_rng.DRAFT))],
                                     torch.int64, device)
             tokens_s, laws = sampled_lattice(candidates, scores, params, rng)
@@ -495,13 +495,13 @@ class ParallelProposer:
             tokens_s, laws = sample_lattice(candidates, scores, [r.params for r in requests], [r.generator for r in requests])
         return Proposal(tokens_s, laws, candidates)  # sampled rounds verify one depth for all: no scores
 
-    # ---- far pages: the target picks them, the page store holds them (proposers/draft_pages.py) ----
+    # ---- HiDraft: the target picks the pages, the page store holds them (proposers/hidraft.py) ----
     def _seal(self, req, state):
         """Hand the store the pages the request completed since the last call, as far as their tokens are known (a
         round's accepted tokens join the reply after their rows were committed): it adopts their blocks where they
         are, and a writer thread stores them. A page the request does not hold whole (a resumed request's history, or
         one the pool has from an earlier request) is looked up: stored, or not there."""
-        from hibana.proposers.draft_pages import chain
+        from hibana.proposers.hidraft import chain
         first = len(state.stored)
         whole = min(state.end, len(req.prompt_ids) + len(req.output_ids)) // PAGE
         if whole <= first or not state.valid:
@@ -528,7 +528,7 @@ class ParallelProposer:
         attention.signal = lambda: self.stamp_seen.copy_(self.stamp_next)
 
     def pick_during_verify(self, requests, kv_pages, features, steps, on_wait=None):
-        """Called right after a verification forward is launched (HIBANA_DRAFT_PICK_EARLY). Waits for the pick layer's
+        """Called right after a verification forward is launched (HIBANA_HIDRAFT_PICK_EARLY). Waits for the pick layer's
         stamp, then on the second stream scores the kept queries and the pending token's (row 0 of each request's
         rows: the one row sure to be committed) and picks, so pages that are not in the pool are read back while the
         forward's later layers run: the next draft finds them there. The pick after the forward is then skipped; it
@@ -540,7 +540,7 @@ class ParallelProposer:
                    if isinstance(req.proposer_state, DraftState) and req.proposer_state.valid and req.proposer_state.end >= self.budget]
         if not picking:
             return
-        from hibana.kernels.draft_scan import page_mass
+        from hibana.kernels.hidraft_scan import page_mass
         started, device = time.perf_counter(), self.context.device
         if on_wait is not None:  # the round's first wait for the GPU: the engine hands over the streamed tokens it holds
             on_wait()
@@ -548,7 +548,7 @@ class ParallelProposer:
             if time.perf_counter() - started > 0.5:
                 if not self.early_missed:
                     warnings.warn('the pick layer did not signal within 0.5 s: this round picks after the forward '
-                                  '(stats: draft_pages.early_missed)')
+                                  '(stats: hidraft.early_missed)')
                 self.early_missed += 1
                 return
             time.sleep(0.0001)
@@ -618,7 +618,7 @@ class ParallelProposer:
         last drafted on, so they are in the pool before this one's first draft (the target's own pick replaces them
         as soon as it has run)."""
         from hibana.distributed import all_reduce_min
-        from hibana.proposers.draft_pages import chain
+        from hibana.proposers.hidraft import chain
         match = getattr(req, 'match', None)
         snapshot = getattr(match, 'snapshot', None)
         pick = self.picks.get(snapshot.auxiliary.get(self.cache_identity)) if snapshot is not None else None
@@ -641,7 +641,7 @@ class ParallelProposer:
 
     def _keep(self, state, queries, end):
         """Keep the target's queries [n, heads x head_dim] of the committed positions end - n .. end - 1: the last
-        HIBANA_DRAFT_QUERIES of a request rank its pages."""
+        HIBANA_HIDRAFT_QUERIES of a request rank its pages."""
         n = min(len(queries), self.nq)
         positions = range(end - n, end)
         self.tq[state.slot, [p % self.nq for p in positions]] = queries[len(queries) - n:].view(n, *self.tq.shape[2:])
@@ -667,9 +667,9 @@ class ParallelProposer:
 
     def _select(self, picking):
         """One scan of the target's keys for every (request, state) of `picking`: each kept query's attention over the
-        keys at or before it, summed per 64-token page (kernels.draft_scan.page_mass), then each request's pick."""
+        keys at or before it, summed per 64-token page (kernels.hidraft_scan.page_mass), then each request's pick."""
         from hibana.distributed import all_reduce, get_tp_info
-        from hibana.kernels.draft_scan import page_mass
+        from hibana.kernels.hidraft_scan import page_mass
         device = self.context.device
         ends = [state.end for _, state in picking]
         blocks = max(-(-end // PAGE) for end in ends)
@@ -721,7 +721,7 @@ class ParallelProposer:
 
     def _settle(self, state):
         """Move the request to its next pick once the pool holds its pages (waiting for them with
-        HIBANA_DRAFT_PAGES_WAIT), and drop a pick that lost a page."""
+        HIBANA_HIDRAFT_WAIT), and drop a pick that lost a page."""
         from hibana.distributed import all_reduce_min, get_tp_info
         store, tp = self.store, get_tp_info().size > 1
         if state.wanted is not None:

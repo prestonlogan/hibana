@@ -18,6 +18,7 @@ import torch
 from hibana.engine.context import ForwardContext
 from hibana.kernels import mamba2, ops
 from hibana.weights.modelopt import load_fp8_linear
+from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 
 
 class NemotronMamba:
@@ -26,11 +27,17 @@ class NemotronMamba:
         self.index = list(target.gdn_layer_ids).index(layer_id)  # the stochastic rounding's layer key (`ssm_all` row)
         self.device = device
         g = lambda name: w.get(f"{prefix}.{name}").to(device)  # noqa: E731
-        self.params = mamba2.prepare_params(g("conv1d.weight"), g("conv1d.bias"), g("A_log"), g("D"), g("dt_bias"),
-                                            g("norm.weight"), target.rms_norm_eps, groups=target.linear_num_key_heads,
-                                            state=target.linear_key_head_dim)
-        self.in_proj = load_linear(w, [f"{prefix}.in_proj"], device)  # [z 8192 | xBC 10240 | dt 128, 4096]
-        self.out_proj = load_linear(w, [f"{prefix}.out_proj"], device)
+        # Tensor parallel (`target` a rank's share): whole heads and their B/C groups per rank, so the recurrence, the
+        # convolution and the gated norm's groups of 1024 stay local; out_proj is row-parallel (a partial sum).
+        heads, groups, state = target.linear_num_value_heads, target.linear_num_key_heads, target.linear_key_head_dim
+        inner, bc = heads * target.linear_value_head_dim, groups * state
+        xbc, per_head, per_inner = ColumnParallel((inner, bc, bc)), ColumnParallel((heads,)), ColumnParallel((inner,))
+        self.params = mamba2.prepare_params(xbc.rows(g("conv1d.weight")), xbc.rows(g("conv1d.bias")),
+                                            per_head.rows(g("A_log")), per_head.rows(g("D")), per_head.rows(g("dt_bias")),
+                                            per_inner.rows(g("norm.weight")), target.rms_norm_eps, groups=groups, state=state)
+        # [z 8192 | x 8192 | B 1024 | C 1024 | dt 128, 4096] whole
+        self.in_proj = load_linear(w, [f"{prefix}.in_proj"], device, ColumnParallel((inner, inner, bc, bc, heads)))
+        self.out_proj = load_linear(w, [f"{prefix}.out_proj"], device, ROW_PARALLEL)
         self.d_inner = self.params.d_inner
         self._scratch = None
 

@@ -387,9 +387,9 @@ def _start(tmp_path, times, **spec_args):
     return spec.depth_policy.costs, len(replays)
 
 
-def test_verify_costs_follow_the_state_strategy_and_far_pages(tmp_path, monkeypatch):
-    """Neither is a setting the identity's settings hold: the state strategy is the executor's argument, and far pages
-    turn on from the SSD directory's filesystem too; both change the verify graphs."""
+def test_verify_costs_follow_the_state_strategy_and_hidraft(tmp_path, monkeypatch):
+    """Neither is a setting the identity's settings hold: the state strategy is the executor's argument, and HiDraft
+    turns on from the SSD directory's filesystem too; both change the verify graphs."""
     from hibana.engine import startup_cache
     monkeypatch.setattr(startup_cache, "build_identity", lambda: {"source": "a"})
     first, n = _start(tmp_path, [50.0] * 4)

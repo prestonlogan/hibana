@@ -1,4 +1,4 @@
-"""The DFlash2 draft's K/V for far pages (HIBANA_DRAFT_PAGES): every page on the SSD, the ones drafts read in a device pool.
+"""The DFlash2 draft's K/V for HiDraft (HIBANA_HIDRAFT): every page on the SSD, the ones drafts read in a device pool.
 
 A page is 64 context positions' K/V of every draft layer, the keys without RoPE: the draft's attention rotates a key at
 the position it reads it at (kernels/attention_plan.AttentionGeometry.rope_theta), so a page is read in place wherever a
@@ -63,8 +63,8 @@ class Page:
 
 
 def pool_pages(batch, own, picked):
-    """The pool's pages unless HIBANA_DRAFT_POOL_GIB sets its size: `own` a request for its window of newest tokens
-    (what the draft reads without far pages; with a pick it keeps fewer, the recent ones, and the pick's instead), and
+    """The pool's pages unless HIBANA_HIDRAFT_POOL_GIB sets its size: `own` a request for its window of newest tokens
+    (what the draft reads without HiDraft; with a pick it keeps fewer, the recent ones, and the pick's instead), and
     room for two picks on their way in."""
     return batch * own + 2 * picked
 
@@ -139,8 +139,8 @@ class DraftPages:
         self.inflight = self.pinned = 0  # transfers in flight; pages a pick or a request's recent context pins
         self.owned = 0  # blocks requests hold outside the store: their newest, incomplete pages
         # reads have their own threads: in one queue a pick's read waits behind a prefill's writes for a thread
-        self.readers = ThreadPoolExecutor(readers, thread_name_prefix='hibana-draft-pages-read')
-        self.writers = ThreadPoolExecutor(writers, thread_name_prefix='hibana-draft-pages-write')
+        self.readers = ThreadPoolExecutor(readers, thread_name_prefix='hibana-hidraft-read')
+        self.writers = ThreadPoolExecutor(writers, thread_name_prefix='hibana-hidraft-write')
         self.epoch = 0  # bumped when a page dies: requests then recheck what they hold
         self.sealed = self.shared = self.unstored = self.reads = self.pool_evictions = self.ssd_evictions = self.errors = 0
         self.waits, self.blocked = 0, 0.0  # times, and seconds, the engine thread waited for a transfer
@@ -350,7 +350,7 @@ class DraftPages:
         """A block of the request's own, for its newest tokens (`adopt` when the page is whole, or `give` it back)."""
         block = self._block()
         if block is None:
-            raise RuntimeError('the draft page pool is full of pinned pages: raise HIBANA_DRAFT_POOL_GIB')
+            raise RuntimeError('the draft page pool is full of pinned pages: raise HIBANA_HIDRAFT_POOL_GIB')
         self.owned += 1
         return block
 

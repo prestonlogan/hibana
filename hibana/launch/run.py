@@ -54,11 +54,13 @@ def settings_for(args, **kw) -> Settings:
 def serve(args) -> int:
     if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
         # serving takes the GPU and may start a download of 26-135 GB: only on a model someone named
-        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, bolt or inkling (or set HIBANA_TARGET)")
+        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, bolt, inkling or qwen4 (or set HIBANA_TARGET)")
     try:
         s = settings_for(args, traces=args.traces, tp=args.tp)
     except ValueError as exc:
         sys.exit(f"hibana serve: {exc}")
+    if args.dp < 1 or (args.dp > 1 and (args.tp > 1 or args.detach)):
+        sys.exit("hibana serve: --dp N takes N >= 1, on one Spark's copies (not with --tp or --detach)")
     if args.detach:
         argv = [a for a in sys.argv[1:] if a not in ("--detach", "-d")]
         try:
@@ -86,7 +88,13 @@ def serve(args) -> int:
             d.mkdir(parents=True, exist_ok=True)
     if args.tp > 1:
         from hibana.launch import tp
-        return tp.serve(s, w3)
+        return tp.serve(s, w3, tp=args.tp)
+    if args.dp > 1:
+        from hibana.launch import dp
+        try:
+            return dp.serve(s, w3, args, args.dp)
+        except RuntimeError as exc:
+            sys.exit(f"hibana serve: {exc}")
     install_env({**s.engine_env(w3), **engine_runtime_env()})
     guard.start_thread(floor=guard.guard_kib(s.values))
     sys.stdout.reconfigure(line_buffering=True)  # output sent to a file shows each line as it is written, as a terminal does

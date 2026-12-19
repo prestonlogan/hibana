@@ -40,6 +40,17 @@ PREFIX = "model.language_model"
 EXPERTS_AHEAD = 2
 
 
+def vision_module(target: Target):
+    """The tower a Flash-Next-family target serves its images with: the Qwen3.8 tower, or Qwen4's own. Its checkpoint's
+    tower has the Qwen3.8 shape but not `qwen_vision`'s arithmetic in BF16 (model/qwen4/vision.py)."""
+    if target.vision_tower == "qwen4":
+        from hibana.model.qwen4 import vision
+        return vision
+    if target.vision_tower != "qwen_vision":
+        raise ValueError(f"unknown vision tower {target.vision_tower!r}")
+    return qwen_vision
+
+
 class DecoderLayer:
     def __init__(self, w, snap: Path, index: int, kind: str, device: torch.device, rope, ragged, target: Target, precision: str,
                  experts3=None):
@@ -53,20 +64,23 @@ class DecoderLayer:
             self.mixer = FlashNextAttention(w, f"{p}.self_attn", index, device, rope, ragged, target, precision)
         else:
             self.mixer = FlashNextGdn(w, f"{p}.linear_attn", index, device, target, precision)
-        self.moe = MoeLayer(w, f"{p}.mlp", device, target, TrunkLinear, precision, w3=experts3)
+        self.moe = MoeLayer(w, f"{p}.mlp", device, target, TrunkLinear, precision, w3=experts3, index=index)
 
     @property
     def bytes(self) -> int:
         return (self.attn_hc.bytes + self.mlp_hc.bytes + self.mixer.bytes + self.moe.bytes + (self.ple.bytes if self.ple else 0))
 
     def forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, eos: int, normed=None,
-                then: "DecoderLayer | None" = None):
+                then: "DecoderLayer | None" = None, tap: tuple[dict, int] | None = None):
         """-> (hyper', its norm under the next layer's attention hyper-connection or None). `normed` is this layer's
-        from the previous layer; `then` the next layer, whose norm the last combine computes when no PLE comes between."""
+        from the previous layer; `then` the next layer, whose norm the last combine computes when no PLE comes between.
+        `tap` (features, key): this layer's attention input stored there, as new storage (`Target.draft_features`)."""
         if self.ple is not None:
             hyper = hyper + self.ple.forward(hyper, input_ids, ctx, eos)
             normed = None
         h, res = self.attn_hc.mix(hyper, normed)
+        if tap is not None:
+            tap[0][tap[1]] = h.clone()
         # The mixer's and the experts' last projections are row-parallel: sum the ranks' partial outputs.
         h = all_reduce(self.mixer.forward(h, ctx))
         hyper, normed = self.attn_hc.combine(h, res, then=self.mlp_hc)
@@ -109,9 +123,10 @@ class FlashNext:
         if expert_layers and expert_layers != set(range(target.num_layers)):
             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
         vision = current().vision
+        tower = vision_module(target)
         # the experts dominate, and each rank loads its half (the vision tower, replicated, whole)
         check_load_headroom((target.weight_load_peak_bytes - (_w3_expert_saving(target) if expert_layers else 0)) // tp.size
-                            + (qwen_vision.VISION_BYTES if vision else 0))
+                            + (tower.VISION_BYTES if vision else 0))
         self.device = torch.device(device)
         cfg = target.load_model_config(snap)
         types = target.layer_types_of(cfg)
@@ -154,7 +169,10 @@ class FlashNext:
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
                                         ColumnParallel((div_even(target.vocab_size, tp.size),)))
-        self.vision = qwen_vision.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
+        stable = current().stable_numerics  # shape-stable numerics keep every call on the FP8-activation path
+        for _, lin in self.linears():  # decode and verify rows read the FP8 trunk with BF16 activations
+            lin.w8a16 = lin.scale is not None and not stable
+        self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()
         # Bytes one decode token streams: the trunk, the head, one embedding row and its routed experts.
@@ -196,6 +214,21 @@ class FlashNext:
         yield "mixer.up", self.mixer.up
         yield "lm_head", self.lm_head
 
+    # The projections an adapter may update: every call of these goes through `TrunkLinear.__call__` (or adds the
+    # adapter where a 3-bit path skips it); the hyper-connection mixers' wide prefill reads their matrices directly.
+    ADAPTER_TARGETS = ("mixer.qkv", "mixer.o", "mixer.in_qkv", "mixer.in_z", "mixer.out", "mlp.shared_gate_up", "mlp.shared_down")
+
+    def attach_adapters(self, adapters: dict) -> None:
+        """Low-rank updates (`linear.Adapter`, whole-matrix shapes) on trunk projections by `linears()` name, among
+        ADAPTER_TARGETS; None removes one. Attach before the executor captures its graphs, which then read each
+        projection's `adapter` tensors: update those in place afterwards (under tensor parallelism they are this
+        rank's parts, not the tensors passed)."""
+        linears = dict(self.linears())
+        for name, adapter in adapters.items():
+            if name not in linears or name.split(".", 2)[-1] not in self.ADAPTER_TARGETS:
+                raise ValueError(f"{name!r} is not a projection an adapter may update ({', '.join(self.ADAPTER_TARGETS)})")
+            linears[name].attach(adapter)
+
     def attach_calibrated(self, calibrated, log=print) -> str:
         """Calibrated 3-bit decode copies (hibana/weights/flashnext_w3_calibrate.py) over the FP8 trunk, by `linears()` name;
         calls of at most 64 rows then read them (`TrunkLinear.__call__`), prefill keeps the FP8 weights. The routed
@@ -210,14 +243,16 @@ class FlashNext:
         missing = sorted(set(names) - set(linears))
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
-        # a part the 3-bit format cannot hold (the shared down's 320 columns)
-        skipped = [name for name in names if linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128]
+        # parts the 3-bit kernel's 128x128 tiles cannot hold (shared_down at TP=2/4, shared_gate_up at TP=4)
+        skipped = [name for name in names if linears[name].in_features % 128 or linears[name].out_features % 128]
         loads = [(name, linears[name], linears[name].shard) for name in names if name not in skipped]
         for (_, lin, _), w3 in zip(loads, calibrated.load_many(loads)):
             lin.w3 = w3
+        from hibana.kernels import w3
+        w3.fuse_gdn_qkvz(self)
         if log:
             log(f"  w3: {len(names) - len(skipped)} calibrated trunk matrices from {calibrated.directory}"
-                + (f"; {len(skipped)} tensor-parallel parts stay FP8 (input width not a multiple of 128)" if skipped else ""))
+                + (f"; {len(skipped)} tensor-parallel parts stay FP8 (shape not a multiple of 128)" if skipped else ""))
         return calibrated.identity
 
     def forward_extras(self):
@@ -253,15 +288,20 @@ class FlashNext:
             out["embed"] = x
             out["layers"] = []
         normed = None
+        # A block drafter's features: the mean of a layer's output streams, or (Qwen4's DFlash2) the next layer's
+        # attention input, the streams as that layer's hyper-connection mixes them (SGLang's Qwen4 capture)
+        attn_input = self.target.draft_features == "attn_input"
         for i, layer in enumerate(self.layers):
             then = self.layers[i + 1] if i + 1 < len(self.layers) else None
             tapped = layer.index == ctx.feature_request.queries
             if tapped:
                 layer.mixer.tap = out.setdefault("features", {})
-            hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then)
+            tap = (out.setdefault("features", {}), layer.index - 1) \
+                if attn_input and layer.index - 1 in ctx.feature_request.layers else None
+            hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then, tap)
             if tapped and ctx.mode == "verify" and layer.mixer.signal is not None:
                 layer.mixer.signal()
-            if layer.index in ctx.feature_request.layers:
+            if layer.index in ctx.feature_request.layers and not attn_input:
                 if "features" not in out:
                     out["features"] = {}
                 # A block drafter reads the mean of the layer's output streams (SGLang's capture for this model's

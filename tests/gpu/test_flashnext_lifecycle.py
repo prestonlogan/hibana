@@ -1,4 +1,4 @@
-"""Flash-Next executor lifecycle on the pinned checkpoint: prefill, MTP speculative rounds, release, the
+"""Flash-Next-family executor lifecycle (Flash-Next, Qwen4) on the pinned checkpoint: prefill, MTP speculative rounds, release, the
 prefix cache and the SSD tier, with every page and state slot back afterwards; repeat runs are identical."""
 import gc
 
@@ -22,12 +22,11 @@ def chat(tok, text: str) -> list[int]:
     return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-@pytest.fixture(scope="module")
-def runtime(tmp_path_factory):
+@pytest.fixture(scope="module", params=["flashnext", "qwen4"])
+def runtime(request, tmp_path_factory):
     from hibana.cache.spec_budget import SpecConfig
     from hibana.engine.executor import Executor
-    from hibana.tokenizer import SnapshotTokenizer
-    target = targets.get("flashnext")
+    target = targets.get(request.param)
     try:
         snap = target.snapshot_dir()
     except FileNotFoundError as exc:
@@ -38,7 +37,7 @@ def runtime(tmp_path_factory):
     # The exact profile: the FP8 trunk without 3-bit copies (tests/conftest.py points the rest of the suite at the 27B's).
     # The SSD tier stores every prefix in a scratch directory, however short.
     ssd = dict(ssd=True, ssd_dir=str(tmp_path_factory.mktemp("ssd")), ssd_gib=2.0)
-    with config.using(config.current().replace(target="flashnext", w3_decode=False, w3_checkpoint=None, **ssd)):
+    with config.using(config.current().replace(target=request.param, w3_decode=False, w3_checkpoint=None, **ssd)):
         model = targets.load_model(target, snap)
         torch.cuda.empty_cache()
         # Batch 8 so batches of five to seven pad the batch-8 graphs with several rows; batch 4 keeps its bucket.
@@ -46,9 +45,10 @@ def runtime(tmp_path_factory):
         ex.capture_graphs(log=print)
         ex.warmup(log=print)
         ex.enable_ssd_tier(log=print)
+        assert ex.cache.ssd is not None and ex.cache.ssd.budget == 2**31
         # the test conversation is far shorter than the 4,096 tokens a backup needs and the 2,048 a restore must save
         ex.cache.ssd.min_tokens = ex.cache.ssd.min_hit = 1
-    yield ex, SnapshotTokenizer(snap)
+    yield ex, target.tokenizer(snap)
     ex.flush_cache()
     del ex, model
     gc.collect()
@@ -181,3 +181,41 @@ def test_a_prompt_backed_up_once_prefilled_restores_the_kv_it_had_at_the_finish(
     assert all(torch.equal(a, b) for a, b in zip(stored_rows(ex, m.pages), at_finish, strict=True))
     ex.flush_cache()
     assert free(ex) == before
+
+
+@pytest.mark.parametrize("graphs, batch, device_accept, law", [(True, 1, False, "greedy"), (True, 4, True, "greedy"),
+                                                               (False, 4, False, "full"), (True, 4, False, "full"),
+                                                               (True, 4, True, "top_k"), (True, 6, True, "full")])
+def test_reported_logprobs_are_the_model_law_at_the_predicting_row(runtime, graphs, batch, device_accept, law):
+    """Each emitted token's logprob (the prefill's first token, plain decode and speculative rounds on the host, packed
+    and device acceptance paths) is log softmax of the logits row that predicted it: a stand-alone prefill of prompt +
+    output rescores them. The rescoring is not exact: it is another forward, whose GEMMs see other row counts, and the
+    model amplifies that (a few tenths of a nat on uncertain tokens). A shifted or another request's row would put the
+    typical token nats away."""
+    ex, tok = runtime
+    spec = ex.spec
+    vg, dg, da = spec.verify_graphs, spec.proposer.graphs, spec.device_accept
+    spec.device_accept = device_accept
+    ex.use_graphs = graphs
+    if not graphs:
+        spec.verify_graphs, spec.proposer.graphs = None, None
+    params = {"greedy": dict(temperature=0.0), "top_k": dict(temperature=1.0, seed=3),
+              "full": dict(temperature=1.0, top_k=0, top_p=1.0, seed=3)}[law]
+    try:
+        ex.flush_cache()
+        reqs = ex.generate_batch([(chat(tok, p), SamplingParams(max_new_tokens=40, logprobs=True, **params)) for p in PROMPTS[:batch]])
+    finally:
+        spec.verify_graphs, spec.proposer.graphs, spec.device_accept = vg, dg, da
+        ex.use_graphs = True
+    gaps = []
+    for r in reqs:
+        assert len(r.output_logprobs) == len(r.output_ids) > 1
+        ids = torch.tensor(r.prompt_ids + r.output_ids[:-1], device=ex.device)
+        with torch.inference_mode():
+            norm = ex.model.prefill(ids)["norm"][len(r.prompt_ids) - 1:]
+            ref = torch.log_softmax(ex.model.logits(norm).float(), -1).gather(1, torch.tensor(r.output_ids, device=ex.device)[:, None])
+        gaps.append((torch.tensor(r.output_logprobs, device=ex.device) - ref.squeeze(1)).abs())
+    gaps = torch.cat(gaps)
+    print(f"{law} graphs={graphs} batch={batch} device_accept={device_accept}: |gap| median {gaps.median().item():.4f} "
+          f"mean {gaps.mean().item():.4f} max {gaps.max().item():.4f}")
+    assert gaps.median() < 0.05 and gaps.mean() < 0.5

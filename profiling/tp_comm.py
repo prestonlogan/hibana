@@ -38,7 +38,7 @@ NCCL_ENVS = {
 class VllmNccl:
     """vLLM's PyNcclCommunicator reduced to its all-reduce: the same NCCL calls with the same arguments."""
 
-    def __init__(self, rank: int):
+    def __init__(self, rank: int, size: int = 2):
         path = next(line.split()[-1] for line in open("/proc/self/maps") if "libnccl.so" in line)  # torch's
         self.lib = ctypes.CDLL(path)
         uid = ctypes.create_string_buffer(128)
@@ -48,7 +48,7 @@ class VllmNccl:
         dist.broadcast_object_list(ids, src=0)
         uid = (ctypes.c_byte * 128).from_buffer_copy(ids[0])
         self.comm = ctypes.c_void_p()
-        self._check(self.lib.ncclCommInitRank(ctypes.byref(self.comm), 2, uid, rank))
+        self._check(self.lib.ncclCommInitRank(ctypes.byref(self.comm), size, uid, rank))
 
     def _check(self, result: int) -> None:
         if result != 0:
@@ -87,31 +87,33 @@ def graph_us(body, replays: int) -> float:
     return statistics.median(times)
 
 
-def per_collective(reduce, xs, with_work: bool) -> float:
+def per_collective(reduce, xs, with_work: bool, replays: int = 3) -> float:
     def body():
         for x in xs:
             if with_work:
                 torch.cuda._sleep(WORK_CYCLES)
             reduce(x)
-    us = graph_us(body, replays=3)
+    us = graph_us(body, replays=replays)
     if with_work:
-        us -= graph_us(lambda: [torch.cuda._sleep(WORK_CYCLES) for _ in xs], replays=3)
+        us -= graph_us(lambda: [torch.cuda._sleep(WORK_CYCLES) for _ in xs], replays=replays)
     return us / len(xs)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tp", type=int, default=2, help="number of Sparks (2 or 4)")
     parser.add_argument("--tp-address", required=True, help="HOST:PORT on rank 0's host where the ranks meet")
     parser.add_argument("--tp-rank", type=int, required=True)
     parser.add_argument("--vllm", action="store_true", help="also time vLLM's NCCL path")
     parser.add_argument("--nccl-env", choices=NCCL_ENVS, default="default", help="NCCL variables for every communicator")
     args = parser.parse_args()
     os.environ.update(NCCL_ENVS[args.nccl_env])
-    distributed.init_distributed(args.tp_rank, 2, args.tp_address)
-    rank = args.tp_rank
+    from hibana.engine.config import current
+    distributed.init_distributed(args.tp_rank, args.tp, args.tp_address, current().tp_allreduce)
+    rank, size = args.tp_rank, args.tp
     paths = [("ring", dist.all_reduce), ("ours", distributed.all_reduce)]
     if args.vllm:
-        vllm = VllmNccl(rank)
+        vllm = VllmNccl(rank, size)
         paths.append(("vllm", vllm.all_reduce))
     rows = []
     for kib in SIZES_KIB:
@@ -120,23 +122,44 @@ def main() -> None:
         ours, nccl = partial.clone(), partial.clone()
         distributed.all_reduce(ours)
         dist.all_reduce(nccl)
-        both = torch.empty(2, n, device="cuda", dtype=torch.bfloat16)
-        dist.all_gather_single(both, ours)
-        exact = torch.equal(ours, nccl) and torch.equal(both[0], both[1])
+        gathered = torch.empty(size, n, device="cuda", dtype=torch.bfloat16)
+        dist.all_gather_single(gathered, ours)
+        same_ranks = all(torch.equal(gathered[0], gathered[r]) for r in range(1, size))
+        partials = torch.empty(size, n, device="cuda", dtype=torch.bfloat16)
+        dist.all_gather_single(partials, partial)
+        ref = partials[0].float()
+        for r in range(1, size):
+            ref = ref + partials[r].float()
+        ref = ref.to(torch.bfloat16)
+        ag_ours = distributed.all_gather(partial.view(1, -1))
+        ag_ref = partials.reshape(1, -1)
+        # Every rank must hold bitwise-identical results; small messages use rank-ordered FP32 sum (bitwise ref),
+        # while large ring RS+AG rounds pairwise in BF16 like NCCL ring (bounded by 2 BF16 ULPs of sum(|p_r|)).
+        if size == 2 or n * 2 < (512 << 10):
+            close = torch.equal(ours, ref)
+        else:
+            mag = partials.float().abs().sum(dim=0)
+            close = bool(((ours.float() - ref.float()).abs() <= 2e-2 * mag + 1e-4).all().item())
+        exact = same_ranks and close and torch.equal(ag_ours, ag_ref)
+        if size == 2:
+            exact = exact and torch.equal(ours, nccl)
         if args.vllm:
             exact = exact and torch.equal(vllm.all_reduce(partial), nccl)
-        xs = [torch.zeros(n, device="cuda", dtype=torch.bfloat16) for _ in range(COLLECTIVES)]
-        times = {name: (per_collective(fn, xs, True), per_collective(fn, xs, False))
+        slow_nccl = os.environ.get("NCCL_IB_DISABLE") == "1" and kib >= 1024
+        count = 4 if slow_nccl else COLLECTIVES
+        xs = [torch.zeros(n, device="cuda", dtype=torch.bfloat16) for _ in range(count)]
+        times = {name: (per_collective(fn, xs, True, replays=1 if (slow_nccl and name == "ring") else 3),
+                        per_collective(fn, xs, False, replays=1 if (slow_nccl and name == "ring") else 3))
                  for name, fn in paths}
-        rows.append((kib, n * 2 <= distributed.ONE_SHOT_MAX_BYTES, exact, times))
+        rows.append((kib, distributed.uses_rdma_allreduce(n * 2), exact, times))
     if rank == 0:
-        print(f"NCCL {'.'.join(map(str, torch.cuda.nccl.version()))}, variables: {args.nccl_env}")
+        print(f"TP={size}, NCCL {'.'.join(map(str, torch.cuda.nccl.version()))}, variables: {args.nccl_env}")
         rate = lambda kib, us: f"{kib * 1024 / us / 1e3:5.1f} GB/s"  # noqa: E731
         print(f"{'message':>9} {'path':>14} {'exact':>6} | {'in a graph, after GPU work':^40} | {'back to back':^20}")
-        print(f"{'':>9} {'':>14} {'':>6} | {'NCCL ring':^19} {'hibana':^20} | {'NCCL':>9} {'hibana':>9}")
+        print(f"{'':>9} {'':>14} {'':>6} | {'NCCL':^19} {'hibana':^20} | {'NCCL':>9} {'hibana':>9}")
         for kib, one_shot, exact, t in rows:
             (ring, ring_b2b), (ours, ours_b2b) = t["ring"], t["ours"]
-            print(f"{kib:>6} KiB {'RDMA one-shot' if one_shot else 'NCCL ring':>14} {str(exact):>6} | "
+            print(f"{kib:>6} KiB {'RDMA' if one_shot else 'NCCL':>14} {str(exact):>6} | "
                   f"{ring:6.1f} us {rate(kib, ring)}  {ours:6.1f} us {rate(kib, ours)} | {ring_b2b:6.1f} us {ours_b2b:6.1f} us")
         if args.vllm:
             print(f"\n{'message':>9} | vLLM's NCCL path: in a graph after GPU work, back to back")

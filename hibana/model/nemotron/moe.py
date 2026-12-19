@@ -357,15 +357,20 @@ class NemotronMoe:
     # against b12x's 3591; `kernels/csrc/nemotron_moe.cu`)
     SMALL_ROWS = 16
 
-    def __init__(self, w, prefix: str, device: torch.device, target, w3=None):
+    def __init__(self, w, prefix: str, device: torch.device, target, w3=None, parallel: bool = True):
         """`prefix`: the block's mixer ("language_model.backbone.layers.1.mixer", or the MTP head's
-        "language_model.mtp.layers.1.mixer"); `target`: geometry (hidden_size, num_experts, experts_per_token,
+        "language_model.mtp.layers.1.mixer"); `target`: the whole geometry (hidden_size, num_experts, experts_per_token,
         moe_intermediate_size, shared_expert_intermediate_size), the latent width and routed scaling from config.
         `w3`: this block's 3-bit experts (kernels/w3_moe.W3Experts from the W3 checkpoint); the NVFP4 experts are then
-        not read."""
+        not read. Tensor parallel (`parallel`, more than one rank): `w3` holds this rank's range of the experts
+        (`sharding.expert_range`) and the shared expert this rank's 128-column chunks of its intermediate
+        (`sharding.chunk_range`), so the block's output is a partial sum the caller all-reduces; the router and the
+        latent projections stay whole. `parallel=False` (the MTP head, computed whole on every rank): every expert."""
+        from hibana.distributed import get_tp_info
         from hibana.engine.config import current
         from hibana.model.flashnext.moe import swizzle_block_scales_batched
         from hibana.weights.modelopt import load_nvfp4_linear
+        from hibana.weights.sharding import REPLICATED, ChunkColumnParallel, ChunkRowParallel, expert_range
 
         self.device = device
         self.hidden, self.experts, self.topk = target.hidden_size, target.num_experts, target.experts_per_token
@@ -376,8 +381,12 @@ class NemotronMoe:
         self.gate_fc1 = torch.cat([router, fc1]).contiguous()  # [E + L, H]: one GEMM for both readers of x
         self.bias = w.get(f"{prefix}.gate.e_score_correction_bias").to(device).float().contiguous()  # [E]
         self.fc2 = w.get(f"{prefix}.fc2_latent_proj.weight").to(device).contiguous()  # [H, L] bf16
-        self.shared_up = load_nvfp4_linear(w, [f"{prefix}.shared_experts.up_proj"], device)
-        self.shared_down = load_nvfp4_linear(w, [f"{prefix}.shared_experts.down_proj"], device)
+        split = parallel and get_tp_info().size > 1
+        shared = target.shared_expert_intermediate_size
+        up, down = (ChunkColumnParallel(shared, 128), ChunkRowParallel(shared, 128)) if split else (REPLICATED, REPLICATED)
+        self.shared_up = load_nvfp4_linear(w, [f"{prefix}.shared_experts.up_proj"], device, up)
+        self.shared_down = load_nvfp4_linear(w, [f"{prefix}.shared_experts.down_proj"], device, down)
+        self.expert_range = expert_range(self.experts) if split else (0, self.experts)
 
         cfg = current()
         self.keep = cfg.moe_keep if cfg.moe_keep < self.topk else 0  # each token's floor (0: every token's top 22)
@@ -387,7 +396,8 @@ class NemotronMoe:
         self.w3 = w3
         if w3 is not None:
             import dataclasses
-            if (w3.base, w3.experts) != (0, self.experts) or w3.row13.shape[1] != self.inter or w3.row2.shape[1] != self.latent:
+            lo, hi = self.expert_range
+            if (w3.base, w3.experts) != (lo, hi - lo) or w3.row13.shape[1] != self.inter or w3.row2.shape[1] != self.latent:
                 raise ValueError(f"{prefix}: 3-bit experts of the wrong geometry")
             # routed_scaling_factor in fc2's row scales (a scaled copy: the loaded experts stay as stored), as NVFP4's
             # alpha carries it
@@ -402,6 +412,9 @@ class NemotronMoe:
                                  one(su.input_scale_inv), one(sd.input_scale_inv)]
             self._small = self._small_weights()
             return
+        if split:
+            raise ValueError("Nemotron's NVFP4 experts serve on one Spark: tensor parallel serves the 3-bit experts "
+                             "(fast, throughput)")
         nv = load_experts(w, prefix, self.experts, device)
         self.w1, self.w2 = nv["w1"], nv["w2"]  # [E, I, L/2], [E, L, I/2] uint8
         self.s1, self.s2 = swizzle_block_scales_batched(nv["s1"]), swizzle_block_scales_batched(nv["s2"])
