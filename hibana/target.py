@@ -317,7 +317,7 @@ class Target:
         report["mem_total_gib"] = round(mem["MemTotal"] / 2**20, 1)
         report["mem_available_gib"] = round(mem["MemAvailable"] / 2**20, 1)
         if mem["MemTotal"] < MIN_TOTAL_MEMORY_KIB:
-            raise RuntimeError("at least 120 GB host memory is required")
+            raise RuntimeError("at least 110 GB host memory is required")
         snap = self.snapshot_dir()
         self.load_model_config(snap)
         report["snapshot"] = str(snap)

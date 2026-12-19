@@ -50,13 +50,14 @@ def check_host(floor_kib: int | None = None) -> dict[str, str]:
     if int(driver.split(".")[0]) < 580:
         raise PreflightError("NVIDIA driver must be 580 or newer")
     mem = meminfo()
-    if mem["MemTotal"] < 120_000_000:
-        raise PreflightError("at least 120 GB host memory is required")
+    if mem["MemTotal"] < 110_000_000:
+        raise PreflightError("at least 110 GB host memory is required")
     if mem["MemAvailable"] < need:
         raise PreflightError(f"at least {need // 2**20} GiB must be available before the model loads (have {mem['MemAvailable'] // 2**20} GiB); "
                              "something else is using the memory")
-    if not Path("/usr/local/cuda/bin/nvcc").is_file():
-        raise PreflightError("the CUDA 13 toolkit is missing from /usr/local/cuda (DGX OS ships it): the GB10 kernels compile on first use")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    if not (Path(cuda_home) / "bin" / "nvcc").is_file():
+        raise PreflightError(f"the CUDA 13 toolkit is missing from {cuda_home} (DGX OS ships it): the GB10 kernels compile on first use")
     return {"gpu": f"{name} (SM {cc}), driver {driver}",
             "memory": f"{mem['MemTotal'] // 2**20} GiB total, {mem['MemAvailable'] // 2**20} GiB available"}
 

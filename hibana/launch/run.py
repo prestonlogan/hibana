@@ -20,8 +20,9 @@ def engine_runtime_env() -> dict[str, str]:
     kernel builds (nvcc, and this environment's ninja)."""
     venv_bin = str(Path(sys.executable).parent)
     path = os.environ.get("PATH", "/usr/bin:/bin")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
     return {"HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "CUDA_HOME": os.environ.get("CUDA_HOME", "/usr/local/cuda"), "PATH": f"{venv_bin}:/usr/local/cuda/bin:{path}"}
+            "CUDA_HOME": cuda_home, "PATH": f"{venv_bin}:{cuda_home}/bin:{path}"}
 
 
 def install_env(env: dict[str, str]) -> None:
