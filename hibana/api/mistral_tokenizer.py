@@ -30,6 +30,13 @@ def _mistral_call_id(raw: str | None) -> str:
     return (s + uuid.uuid4().hex)[:9]
 
 
+def _text(content) -> str:
+    """A message's text: the string itself, or its text parts joined."""
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content if isinstance(content, str) else ""
+
+
 class MistralSnapshotTokenizer:
     """Drop-in replacement for `hibana.tokenizer.SnapshotTokenizer` backed by Tekken v15."""
 
@@ -73,14 +80,12 @@ class MistralChatTemplate:
     def _convert_messages(self, messages: list[dict]):
         out = []
         id_map: dict[str, str] = {}
+        names: dict[str, str] = {}  # call id -> function name: OpenAI tool messages carry only the id
         for m in messages:
             role = m.get("role", "user")
             content = m.get("content")
             if role in ("system", "developer"):
-                text = content if isinstance(content, str) else "\n".join(
-                    p.get("text", "") for p in (content or []) if isinstance(p, dict) and p.get("type") == "text"
-                )
-                out.append(SystemMessage(content=text))
+                out.append(SystemMessage(content=_text(content)))
             elif role == "user":
                 if isinstance(content, list):
                     chunks = []
@@ -103,23 +108,29 @@ class MistralChatTemplate:
                         orig_id = tc.get("id") or ""
                         mid = id_map.setdefault(orig_id, _mistral_call_id(orig_id))
                         fn = tc.get("function") or {}
+                        names[orig_id] = fn.get("name", "")
                         args = fn.get("arguments", "{}")
                         if not isinstance(args, str):
                             args = json.dumps(args, ensure_ascii=False)
                         tcs.append(ToolCall(id=mid, function=FunctionCall(name=fn.get("name", ""), arguments=args)))
+                content = _text(content)
                 reasoning = m.get("reasoning_content") or m.get("reasoning") or ""
+                if not (content or reasoning or tcs):
+                    continue  # an interrupted turn: the encoder refuses an assistant message with nothing in it
                 if reasoning:
                     chunks = [ThinkChunk(thinking=reasoning)]
-                    if isinstance(content, str) and content:
+                    if content:
                         chunks.append(TextChunk(text=content))
                     out.append(AssistantMessage(content=chunks, tool_calls=tcs))
                 else:
-                    out.append(AssistantMessage(content=content if isinstance(content, str) else None, tool_calls=tcs))
+                    out.append(AssistantMessage(content=content or None, tool_calls=tcs))
             elif role == "tool":
                 orig_id = m.get("tool_call_id") or ""
                 mid = id_map.get(orig_id) or _mistral_call_id(orig_id)
-                text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-                out.append(ToolMessage(name=m.get("name", ""), tool_call_id=mid, content=text))
+                parts = content if isinstance(content, list) else []
+                plain = isinstance(content, str) or (parts and all(isinstance(p, dict) and p.get("type") == "text" for p in parts))
+                text = _text(content) if plain else json.dumps(content, ensure_ascii=False)
+                out.append(ToolMessage(name=m.get("name") or names.get(orig_id) or None, tool_call_id=mid, content=text))
         return out
 
     def _convert_tools(self, tools: list[dict] | None):
