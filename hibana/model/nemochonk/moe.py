@@ -700,7 +700,7 @@ class MxFp4Experts:
                     CLAMP_SCALE=self.clamp_scale,
                     num_warps=4, num_stages=stages,
                 )
-                pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
+                pair_out = (torch.zeros if neg_cnt else torch.empty)((pairs_total, self.latent), dtype=torch.float32, device=device)
                 bn_down = 256
                 _mxfp4_grouped_down_col_dotscaled_kernel[(triton.cdiv(self.latent, bn_down), total_tiles)](
                     hq, hs, pair_idx, flat_w,
@@ -725,7 +725,7 @@ class MxFp4Experts:
                     CLAMP_SCALE=self.clamp_scale,
                     num_warps=4, num_stages=stages,
                 )
-                pair_out = torch.zeros((pairs_total, self.latent), dtype=torch.float32, device=device)
+                pair_out = (torch.zeros if neg_cnt else torch.empty)((pairs_total, self.latent), dtype=torch.float32, device=device)
                 _mxfp4_grouped_down_col_kernel[(total_tiles, triton.cdiv(self.latent, block_n))](
                     inter, pair_idx, flat_w,
                     tile_expert, tile_start, tile_len,

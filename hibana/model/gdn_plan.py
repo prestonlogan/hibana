@@ -36,6 +36,14 @@ class GdnPrefillPlan:
     checkpoint_indices: torch.Tensor
     checkpoint_destinations: torch.Tensor
     checkpoint_count: int
+    b12x_ckpt_ok: bool = False
+    b12x_cu: torch.Tensor | None = None
+    b12x_init: torch.Tensor | None = None
+    b12x_fin: torch.Tensor | None = None
+    b12x_cp_idx: torch.Tensor | None = None
+    b12x_cp_off: torch.Tensor | None = None
+    b12x_ns: torch.Tensor | None = None
+    b12x_nt: torch.Tensor | None = None
 
 
 def prepare_gdn_prefill(ctx: ForwardContext | None, tokens: int, device: torch.device | str) -> GdnPrefillPlan:
@@ -84,8 +92,34 @@ def prepare_gdn_prefill(ctx: ForwardContext | None, tokens: int, device: torch.d
     lookup = [-1] * checkpoint_starts[-1]
     for (i, local), j in packed_indices.items():
         lookup[checkpoint_starts[i] + local // interval - 1] = j
+    num_seqs = len(lengths)
+    cp_slots_cpu = [-1] * num_seqs
+    cp_offs_cpu = [0] * num_seqs
+    b12x_ckpt_ok = True
+    for (seq_i, local), (slot, _, _) in zip(checkpoint_local, checkpoints):
+        if cp_slots_cpu[seq_i] != -1 and (cp_slots_cpu[seq_i] != slot or cp_offs_cpu[seq_i] != local):
+            b12x_ckpt_ok = False
+            break
+        cp_slots_cpu[seq_i] = slot
+        cp_offs_cpu[seq_i] = local
+    cap_s = max(16, num_seqs)
+    cu_pad = list(starts) + [tokens] * (cap_s - num_seqs)
+    cp_slots_pad = cp_slots_cpu + [-1] * (cap_s - num_seqs)
+    cp_offs_pad = cp_offs_cpu + [0] * (cap_s - num_seqs)
+    has_init = upload([p > 0 for p in prefixes], torch.bool, device)
+    # Build padded slot buffers without CPU-GPU sync so all 32 GDP layers reuse them with zero launches.
+    b12x_cu = upload(cu_pad, torch.int32, device)
+    b12x_cp_idx = upload(cp_slots_pad, torch.int32, device)
+    b12x_cp_off = upload(cp_offs_pad, torch.int32, device)
+    b12x_ns = upload([num_seqs], torch.int32, device)
+    b12x_nt = upload([tokens], torch.int32, device)
+    slots32 = slots.to(torch.int32)
+    b12x_fin = torch.full((cap_s,), -1, dtype=torch.int32, device=device)
+    b12x_fin[:num_seqs].copy_(slots32)
+    b12x_init = torch.full((cap_s,), -1, dtype=torch.int32, device=device)
+    b12x_init[:num_seqs].copy_(torch.where(has_init, slots32, torch.full_like(slots32, -1)))
     plan = GdnPrefillPlan(
-        cu, slots, upload([p > 0 for p in prefixes], torch.bool, device), lengths,
+        cu, slots, has_init, lengths,
         upload(indices, cu.dtype, device),
         upload(offsets, torch.int64, device), tuple(checkpoints),
         upload(starts, torch.int64, device), interval,
@@ -94,6 +128,14 @@ def prepare_gdn_prefill(ctx: ForwardContext | None, tokens: int, device: torch.d
         upload(checkpoint_indices, torch.int64, device),
         upload([slot for slot, _, _ in checkpoints], torch.int64, device),
         len(unique_checkpoints),
+        b12x_ckpt_ok=b12x_ckpt_ok,
+        b12x_cu=b12x_cu,
+        b12x_init=b12x_init,
+        b12x_fin=b12x_fin,
+        b12x_cp_idx=b12x_cp_idx,
+        b12x_cp_off=b12x_cp_off,
+        b12x_ns=b12x_ns,
+        b12x_nt=b12x_nt,
     )
     if ctx is not None:
         ctx.gdn_plan = plan

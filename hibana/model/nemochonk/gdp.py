@@ -145,19 +145,40 @@ class NemochonkGDP:
 
     def _prefill(self, x: torch.Tensor, ctx: ForwardContext | None) -> torch.Tensor:
         mixed_qkv, gate, decay, beta = self._project(x)
-        mixed_qkv = mixed_qkv.contiguous()
         t = mixed_qkv.shape[0]
         conv_states, ssm_states = self._states(ctx)
         plan = prepare_gdn_prefill(ctx, t, x.device)
         for slot, end, _ in plan.checkpoints:
             conv_states[slot] = mixed_qkv[end - CONV_STATE_LEN:end].transpose(0, 1)
 
+        from hibana.kernels import b12x_gdp
+        use_b12x = t >= b12x_gdp.MIN_TOKENS and plan.b12x_ckpt_ok and mixed_qkv.is_cuda
+        if use_b12x:
+            # Write q, k, v as three contiguous row-major blocks directly from conv1d (zero copies before/after).
+            conv_out = causal_conv1d_fn(
+                mixed_qkv.transpose(0, 1), self.conv_weight, activation="silu",
+                conv_states=conv_states, has_initial_state=plan.has_initial_state,
+                cache_indices=plan.cache_indices, query_start_loc=plan.query_start_loc,
+                seq_lens_cpu=plan.seq_lens,
+                key_dim=self.q_dim, k_dim=self.k_dim,
+            )
+            flat = conv_out.transpose(0, 1).reshape(-1)
+            q_end = t * self.q_dim
+            k_end = q_end + t * self.k_dim
+            q = flat[:q_end].view(t, self.num_k_heads, self.head_k_dim)
+            k = flat[q_end:k_end].view(t, self.num_k_heads, self.num_h, self.head_k_dim)
+            v = flat[k_end:].view(t, self.num_v_heads, self.num_h, self.head_v_dim)
+            core = b12x_gdp.gdp_prefill_with_plan(
+                q, k, v, decay, beta, self.A_log, self.dt_bias, ssm_states, plan,
+            )
+            return self._finish(core, gate)
+
         mixed_qkv = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1), self.conv_weight, activation="silu",
             conv_states=conv_states, has_initial_state=plan.has_initial_state,
             cache_indices=plan.cache_indices, query_start_loc=plan.query_start_loc,
             seq_lens_cpu=plan.seq_lens,
-        ).transpose(0, 1).contiguous()
+        ).transpose(0, 1)
 
         q, k, v = self._split_qkv(mixed_qkv)
         # Log decay in FP32: -exp(A_log) * softplus(decay + dt_bias)

@@ -51,6 +51,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     KEY_DIM: tl.constexpr = 0,  # hibana: > 0 writes the [q | k | v] features as three contiguous [seqlen, width] blocks
+    K_DIM: tl.constexpr = 0,  # hibana: width of k block when distinct from KEY_DIM (0 -> KEY_DIM)
 ):
     total_tokens = seqlen  # hibana: `seqlen` becomes this sequence's length below; the packed blocks span the batch
     conv_states_ptr = initial_states_ptr
@@ -297,10 +298,12 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             idx_feats < dim
         )  # token-index  # feature-index
         if KEY_DIM > 0:
-            # hibana: q (features [0, K)), k ([K, 2K)) and v ([2K, dim)) each in its own row-major block, so the
+            # hibana: q [0, Q), k [Q, Q + K), v [Q + K, dim) each in its own row-major block, so the
             # delta rule reads them without copies; the values are the same.
-            section = tl.where(idx_feats < KEY_DIM, 0, tl.where(idx_feats < 2 * KEY_DIM, KEY_DIM, 2 * KEY_DIM))
-            width = tl.where(idx_feats < 2 * KEY_DIM, KEY_DIM, dim - 2 * KEY_DIM)
+            k_w: tl.constexpr = K_DIM if K_DIM > 0 else KEY_DIM
+            k_end: tl.constexpr = KEY_DIM + k_w
+            section = tl.where(idx_feats < KEY_DIM, 0, tl.where(idx_feats < k_end, KEY_DIM, k_end))
+            width = tl.where(idx_feats < KEY_DIM, KEY_DIM, tl.where(idx_feats < k_end, k_w, dim - k_end))
             token = (sequence_start_index + token_offset + idx_token).to(tl.int64)
             o_ptrs = o_ptr + section.to(tl.int64) * total_tokens + token * width + (idx_feats - section)
         else:
@@ -325,6 +328,7 @@ def causal_conv1d_fn(
     activation: Optional[str] = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
     key_dim: int = 0,
+    k_dim: int = 0,
 ):
     """Varlen causal convolution of packed sequences, with conv-state write-back.
 
@@ -411,6 +415,7 @@ def causal_conv1d_fn(
         BLOCK_N=256,
         num_stages=2,
         KEY_DIM=key_dim,
+        K_DIM=k_dim,
     )
     return out
 
