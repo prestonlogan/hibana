@@ -210,28 +210,35 @@ class Bf16Linear:
     """BF16 matrix with optional bit-exact lossless NF12 decode copy (`hibana.kernels.nf12`)."""
 
     def __init__(self, weight: torch.Tensor, *, parts: tuple[int, ...] | None = None, use_nf12: bool = False,
-                 shard: Shard = REPLICATED):
+                 use_q8asym: bool = False, q8asym_tail: int = 0, shard: Shard = REPLICATED):
         self.weight = weight.contiguous()
         self.scale = None
         self.shard = shard
         self.w3 = None
-        use_nf11 = (os.environ.get("HIBANA_NEMOCHONK_NF11", "0") == "1"
-                    and use_nf12 and self.weight.is_cuda and self.weight.shape[1] % 1024 == 0)
-        if use_nf11:
-            from hibana.kernels import nf11 as nf11_mod
-            self.nf11 = nf11_mod.pack(self.weight)
+        self.q8asym = None
+        if use_q8asym and self.weight.is_cuda and self.weight.shape[1] % 32 == 0:
+            from hibana.kernels import q8g32_asym as q8asym_mod
+            self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail)
+            self.nf11 = None
             self.nf12 = None
         else:
-            self.nf11 = None
-            self.nf12 = nf12_mod.copy(self.weight, parts=parts) if (use_nf12 and self.weight.shape[1] % nf12_mod.CHUNK == 0) else None
+            use_nf11 = (os.environ.get("HIBANA_NEMOCHONK_NF11", "0") == "1"
+                        and use_nf12 and self.weight.is_cuda and self.weight.shape[1] % 1024 == 0)
+            if use_nf11:
+                from hibana.kernels import nf11 as nf11_mod
+                self.nf11 = nf11_mod.pack(self.weight)
+                self.nf12 = None
+            else:
+                self.nf11 = None
+                self.nf12 = nf12_mod.copy(self.weight, parts=parts) if (use_nf12 and self.weight.shape[1] % nf12_mod.CHUNK == 0) else None
 
     @classmethod
     def load(cls, w, names: list[str], device: torch.device, *, use_nf12: bool = False,
-             shard: Shard = REPLICATED) -> "Bf16Linear":
+             use_q8asym: bool = False, q8asym_tail: int = 0, shard: Shard = REPLICATED) -> "Bf16Linear":
         tensors = [w.get(n).to(device) for n in names]
         parts = tuple(t.shape[0] for t in tensors) if len(tensors) > 1 and len(tensors) <= 3 else None
         weight = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
-        return cls(shard(weight), parts=parts, use_nf12=use_nf12, shard=shard)
+        return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, shard=shard)
 
     @property
     def out_features(self) -> int:
@@ -243,7 +250,8 @@ class Bf16Linear:
 
     @property
     def bytes(self) -> int:
-        return self.weight.numel() * 2 + (self.nf11.bytes if self.nf11 is not None else 0) + (self.nf12.bytes if self.nf12 is not None else 0)
+        return (self.weight.numel() * 2 + (self.q8asym.bytes if self.q8asym is not None else 0)
+                + (self.nf11.bytes if self.nf11 is not None else 0) + (self.nf12.bytes if self.nf12 is not None else 0))
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float()
@@ -251,6 +259,9 @@ class Bf16Linear:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
         rows = flat.shape[0]
+        if self.q8asym is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
+            from hibana.kernels import q8g32_asym as q8asym_mod
+            return q8asym_mod.gemv(flat, self.q8asym).reshape(*x.shape[:-1], self.out_features)
         if self.nf11 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import nf11 as nf11_mod
             return nf11_mod.gemv(flat, self.nf11).reshape(*x.shape[:-1], self.out_features)

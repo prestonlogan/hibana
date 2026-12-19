@@ -84,9 +84,11 @@ class NemochonkGDP:
             self.wqkv_gate = MxFp8Linear.from_bf16(wqkv_bf)
             del wqkv_bf
         else:
+            gdp_q8asym = os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1"
             self.wqkv_gate = Bf16Linear.load(
                 w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight", f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
-                device, use_nf12=use_nf12,
+                device, use_nf12=use_nf12, use_q8asym=gdp_q8asym,
+                q8asym_tail=self.num_v_heads * (1 + self.num_h),
             )
         self.conv_weight = torch.cat([
             w.get(f"{prefix}.q_conv1d.weight"),
@@ -96,7 +98,7 @@ class NemochonkGDP:
         self.A_log = w.get(f"{prefix}.decay.A_log").to(device=device, dtype=torch.float32).contiguous()
         self.dt_bias = w.get(f"{prefix}.decay.dt_bias").to(device=device, dtype=torch.float32).contiguous()
         self.o_norm_w = w.get(f"{prefix}.o_norm.weight").to(device).contiguous()  # [1536] bf16
-        self.wo = MxFp8Linear.from_bf16(w.get(f"{prefix}.wo.weight").to(device)) if gdp_mxfp8 else Bf16Linear.load(w, [f"{prefix}.wo.weight"], device, use_nf12=use_nf12)
+        self.wo = MxFp8Linear.from_bf16(w.get(f"{prefix}.wo.weight").to(device)) if gdp_mxfp8 else Bf16Linear.load(w, [f"{prefix}.wo.weight"], device, use_nf12=use_nf12, use_q8asym=os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1")
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 

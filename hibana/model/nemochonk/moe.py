@@ -791,7 +791,7 @@ class NemochonkMoe:
         self.router_biases = w.get(f"{prefix}.router_biases").to(device=device, dtype=torch.float32).contiguous()
         self.down_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_down_proj.weight"], device, use_nf12=use_nf12)
         self.routed_norm = RMSNorm(w.get(f"{prefix}.routed_expert_norm.weight").to(device), self.eps)
-        self.up_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_up_proj.weight"], device, use_nf12=use_nf12)
+        self.up_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_up_proj.weight"], device, use_nf12=use_nf12, use_q8asym=os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1")
         self.shared = ClampedReLU2MLP(w, f"{prefix}.shared_experts", device, clamp_scale=16.0)
         self.shortcut_norm = w.get(f"{prefix}.shortcut_moe_pre_norm.weight").to(device).contiguous()
         self.shortcut_read_logit = (
