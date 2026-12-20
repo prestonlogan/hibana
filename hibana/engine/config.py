@@ -146,6 +146,8 @@ class EngineConfig:
     spec_depths: str | None = None            # HIBANA_SPEC_DEPTHS: verify depth per batch bucket, "8:1,16:0" (0: plain decode; unset: HIBANA_SPEC everywhere)
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
+    copy_draft: bool = False                 # HIBANA_COPY_DRAFT: hybrid copy drafting next to the proposer (proposers/copy.py)
+    copy_min_key: int = 6                    # HIBANA_COPY_MIN_KEY: matched key length a copy draft needs to replace the base draft
     draft_dir: str | None = None              # HIBANA_DRAFT
     hidraft: bool | None = None               # HIBANA_HIDRAFT: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_HIDRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
     hidraft_budget: int = 0                   # HIBANA_HIDRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
@@ -254,6 +256,8 @@ class EngineConfig:
             spec_depths=_str(e, "HIBANA_SPEC_DEPTHS"),
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
+            copy_draft=_flag(e, "HIBANA_COPY_DRAFT"),
+            copy_min_key=_positive(e, "HIBANA_COPY_MIN_KEY", 6),
             draft_dir=_str(e, "HIBANA_DRAFT"),
             hidraft=None if _str(e, "HIBANA_HIDRAFT") is None else _flag(e, "HIBANA_HIDRAFT"),
             hidraft_budget=_int(e, "HIBANA_HIDRAFT_BUDGET", 0),

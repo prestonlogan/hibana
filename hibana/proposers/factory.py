@@ -92,4 +92,8 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         adapter = DSparkProposer(draft, context, k, model.state_slots)
     else:
         raise ValueError(f"unknown proposer {proposer!r}")
+    from hibana.engine.config import current
+    if current().copy_draft:
+        from hibana.proposers.copy import CopyHybridProposer
+        adapter = CopyHybridProposer(adapter, context, key=3, min_key=current().copy_min_key)
     return adapter
