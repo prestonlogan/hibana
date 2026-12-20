@@ -239,6 +239,20 @@ class MtpProposer:
         supports.append(ids)
         return token
 
+    def seed(self, req, pages, inputs) -> None:
+        """Write step 0's draft KV row for the pending token, without running any draft step.
+
+        A copy round replaces every draft column, so the drafter's steps would be thrown away; the
+        verify still attends the pending token's row, which is exactly the row propose() writes first.
+        """
+        state = self._state(req)
+        pos = req.context_len - 1
+        if state.draft_pos != pos or state.pending_token != req.output_ids[-1]:
+            raise ValueError("draft pending input does not match committed prefix")
+        if inputs.tokens.shape[0] != 1:
+            raise ValueError("seed writes one request's pending row")
+        self.head.write_kv(inputs.tokens, state.pending_hidden, inputs.positions, pages[0, :1])
+
     def _column(self, j: int, token: torch.Tensor) -> None:
         if self._draft_events is not None:
             self._host_drafts[j, :token.shape[0]].copy_(token, non_blocking=True)

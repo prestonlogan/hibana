@@ -255,14 +255,20 @@ class CopyHybridProposer:
         self.base.start(req, token)
 
     def propose(self, requests, pages, inputs, *, graphs, depth=None):
+        d = depth if depth is not None else self.k
+        draft = None
+        if len(requests) == 1:
+            self.copy.rounds += 1
+            self.copy._report()
+            draft = self.copy.draft(requests[0], d)
+            seed = getattr(self.base, "seed", None)
+            if draft is not None and seed is not None:
+                # a copy round fills every column: skip the drafter's steps it would discard
+                seed(requests[0], pages, inputs)
+                toks = torch.tensor([draft], dtype=torch.int64, device=inputs.tokens.device)
+                return Proposal(toks)
         prop = self.base.propose(requests, pages, inputs, graphs=graphs, **({"depth": depth} if depth is not None else {}))
         prop = prop if isinstance(prop, Proposal) else Proposal(prop)
-        if len(requests) != 1:
-            return prop
-        d = depth if depth is not None else self.k
-        self.copy.rounds += 1
-        self.copy._report()
-        draft = self.copy.draft(requests[0], d)
         if draft is None:
             return prop
         toks = torch.tensor([draft], dtype=torch.int64, device=prop.tokens.device)
