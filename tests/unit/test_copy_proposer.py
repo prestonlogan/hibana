@@ -6,7 +6,7 @@ import torch
 
 from hibana.engine.contracts import Capabilities, ProposerRequirements, check_capabilities
 from hibana.engine.rejection import Proposal
-from hibana.proposers.copy import CopyIndex, CopyHybridProposer, CopyProposer
+from hibana.proposers.copy import CopyDepth, CopyIndex, CopyHybridProposer, CopyProposer
 
 
 def brute(tokens, key=3, max_draft=8):
@@ -136,6 +136,29 @@ def test_hybrid_replaces_only_single_row_long_matches():
     assert hyb.propose(two, None, inputs, graphs=False, depth=3).tokens.tolist() == [[0, 0, 0], [0, 0, 0]]
 
 
+def test_copy_depth_goes_deep_only_for_a_long_single_match():
+    from hibana.engine.depth import BatchDepth, FixedDepth
+
+    copy = CopyProposer(None, k=3, key=3, min_key=6)
+    pol = CopyDepth(FixedDepth(3), copy)
+    assert pol.verify_depths == (3, 8)
+    assert pol.sizes_for(8, (1, 2, 4, 8)) == (1,)
+    assert pol.sizes_for(3, (1, 2, 4, 8)) == (1, 2, 4, 8)
+    # the served depth policy: only the single-request bucket captures the deep graph
+    served = CopyDepth(BatchDepth({1: 3, 2: 2, 4: 1, 8: 1}, 3), copy)
+    assert served.sizes_for(8, (1, 2, 4, 8)) == (1,)
+
+    span = list(range(100, 140))
+    req = SimpleNamespace(prompt_ids=span + [7, 8, 9] + span + [7, 8, 9] + span[:-3], output_ids=[])
+    assert pol.choose([req]) == 8
+    copy.release(req)
+
+    short = SimpleNamespace(prompt_ids=[1, 2, 3, 4, 5, 1, 2, 3], output_ids=[])
+    assert pol.choose([short]) == 3
+    assert pol.choose([req, short]) == 3  # a batch keeps the base depth
+    copy.release(short)
+
+
 def test_hybrid_in_the_engine_keeps_greedy_output_and_fires(monkeypatch):
     from hibana.engine.contracts import ProposerContext
     from hibana.engine.sampler import SamplingParams
@@ -151,7 +174,10 @@ def test_hybrid_in_the_engine_keeps_greedy_output_and_fires(monkeypatch):
 
     ex.model.logits = logits
     params = SamplingParams(max_new_tokens=8)
-    expected = ex.generate([7] * 10, params).output_ids
+    # a repeated block after an earlier 7: the base n-gram is ready and the copy key occurs
+    # earlier with a full continuation available on the very first round
+    prompt = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6]
+    expected = ex.generate(prompt, params).output_ids
     ctx = ProposerContext(ex.device, ex.max_batch, ex.max_context)
     hyb = CopyHybridProposer(NGramProposer(ctx, k=3), ctx, key=3, min_key=6)
     fired = []
@@ -165,5 +191,5 @@ def test_hybrid_in_the_engine_keeps_greedy_output_and_fires(monkeypatch):
 
     hyb.copy.draft = draft
     ex.set_proposer(hyb)
-    assert ex.generate([7] * 10, params).output_ids == expected
+    assert ex.generate(prompt, params).output_ids == expected
     assert fired, "copy never fired on a repeating prompt"

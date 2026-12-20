@@ -116,6 +116,14 @@ class SpecDecoder:
             proposer.score_drafts = True
             self.short_drafts = False  # else the proposer's capability (`drafts_short`)
             self.verify_depths = self.depth_policy.verify_depths
+        if current().copy_depth and getattr(proposer, "copy", None) is not None:
+            # A deeper round only when the copy proposer has a long match to fill it (proposers/copy.CopyDepth);
+            # the deep verify graph is captured for the single-request bucket alone.
+            from hibana.engine.depth import FixedDepth
+            from hibana.proposers.copy import CopyDepth
+            base = getattr(self, "depth_policy", None) or FixedDepth(self.k)
+            self.depth_policy = CopyDepth(base, proposer.copy)
+            self.verify_depths = self.depth_policy.verify_depths
         self.width_graphs = {}
         self.device = executor.device
         n = executor.max_batch
