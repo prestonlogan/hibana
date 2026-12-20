@@ -689,14 +689,14 @@ class MxFp4Experts:
             if m > 256 and self.inter % 128 == 0 and self.latent % 256 == 0:
                 hq = torch.empty((total_pairs, self.inter), dtype=torch.float8_e4m3fn, device=device)
                 hs = torch.empty((total_pairs, self.inter // 32), dtype=torch.uint8, device=device)
-                _mxfp4_grouped_up_mxfp8_kernel[(total_tiles, triton.cdiv(self.inter, block_n))](
+                _mxfp4_grouped_up_mxfp8_kernel[(total_tiles, triton.cdiv(self.inter, 256))](
                     x_even, x_odd, tok_idx,
                     tile_expert, tile_start, tile_len,
                     self.w1, self.s1, hq, hs,
                     x_even.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1),
                     hq.stride(0), hs.stride(0),
                     K_HALF=self.latent // 2, N=self.inter,
-                    BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KH=64,
+                    BLOCK_M=block_m, BLOCK_N=256, BLOCK_KH=64,
                     CLAMP_SCALE=self.clamp_scale,
                     num_warps=4, num_stages=stages,
                 )
