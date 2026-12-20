@@ -121,6 +121,8 @@ class SpecDecoder:
             # the deep verify graph is captured for the single-request bucket alone.
             from hibana.engine.depth import FixedDepth
             from hibana.proposers.copy import CopyDepth
+            if self.steps < 9:
+                raise ValueError("HIBANA_COPY_DEPTH verifies 8 drafted tokens in a deep round: needs HIBANA_SPEC=8")
             base = getattr(self, "depth_policy", None) or FixedDepth(self.k)
             self.depth_policy = CopyDepth(base, proposer.copy)
             self.verify_depths = self.depth_policy.verify_depths
