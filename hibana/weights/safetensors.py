@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
-
 from hibana.weights import files
 
 
@@ -37,7 +36,8 @@ class SnapshotWeights:
         self.snap = snap
         index = json.loads((snap / _index_name(snap)).read_text())
         self._map: dict[str, str] = index["weight_map"]
-        self._handles: dict[str, object] = {}
+        self._fds: dict[str, int] = {}
+        self._layouts: dict[str, dict] = {}
 
     def names(self) -> list[str]:
         return sorted(self._map)
@@ -45,17 +45,35 @@ class SnapshotWeights:
     def __contains__(self, name: str) -> bool:
         return name in self._map
 
+    def _shard(self, shard: str) -> tuple[int, dict]:
+        fd = self._fds.get(shard)
+        if fd is None:
+            fd = os.open(self.snap / shard, os.O_RDONLY)
+            self._fds[shard] = fd
+            head = os.pread(fd, 8, 0)
+            n = int.from_bytes(head, "little")
+            self._layouts[shard] = files.layout(bytearray(os.pread(fd, 8 + n, 0)))
+        return fd, self._layouts[shard]
+
     def get(self, name: str) -> torch.Tensor:
+        # A ranged read into ordinary memory: the safetensors mapping faults
+        # pages in at a few hundred MB/s on GB10 (105 s of a 108 s load),
+        # while pread reaches NVMe speed and the device copy then stages at
+        # 3 GB/s.
         shard = self._map[name]
-        handle = self._handles.get(shard)
-        if handle is None:
-            handle = safe_open(str(self.snap / shard), framework="pt", device="cpu")
-            self._handles[shard] = handle
-        # safetensors returns a view of the file mapping; copying that to the
-        # device page-faults the file in through the DMA staging path at a
-        # few hundred MB/s on GB10 (105 s of a 108 s load). A memcpy into RAM
-        # first runs at 25 GB/s and the device copy then at 18 GB/s.
-        return handle.get_tensor(name).clone()
+        fd, layout = self._shard(shard)
+        dtype, shape, start, end = layout[name]
+        if end == start:
+            return torch.empty(shape, dtype=dtype)
+        data = bytearray(end - start)
+        view = memoryview(data)
+        done = 0
+        while done < len(data):
+            got = os.preadv(fd, [view[done:]], start + done)
+            if not got:
+                raise EOFError(f"{shard}: {name} at {done} of {len(data)} bytes")
+            done += got
+        return torch.frombuffer(data, dtype=torch.uint8).view(dtype).reshape(shape)
 
     def shards(self, names) -> list[Path]:
         """The files holding `names`, in first-use order."""
@@ -79,4 +97,7 @@ class SnapshotWeights:
         return out
 
     def close(self) -> None:
-        self._handles.clear()
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
+        self._layouts.clear()
