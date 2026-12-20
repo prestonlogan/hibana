@@ -72,6 +72,11 @@ def _get_mxfp8_plan(in_features: int, out_features: int, device: torch.device):
             recipe="mxfp8", num_tokens=_CAPACITY, in_features=in_features,
             padded_in_features=in_features, out_features=out_features, activation_mode="auto",
         )
+        query_out = blockscaled.BlockscaledQuery(
+            recipe="mxfp8", num_tokens=_CAPACITY, in_features=in_features,
+            padded_in_features=in_features, out_features=out_features, activation_mode="auto",
+            output_mode="provided",
+        )
         tuned: dict[int, object] = {}
         cfg_t = _TUNED_MXFP8.get((out_features, in_features))
         if cfg_t is not None:
@@ -88,10 +93,12 @@ def _get_mxfp8_plan(in_features: int, out_features: int, device: torch.device):
         exact = tuple(m for m in (1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 64) if m not in tuned)
         plan = blockscaled.plan_regimes(query, exact_m=exact)
         require_prepared(plan, "gemm.blockscaled_precision", device)
+        out_plan = blockscaled.plan(query_out)
+        require_prepared(out_plan, "gemm.blockscaled_precision", device)
     finally:
         log.setLevel(prev)
-    _PLAN_CACHE[key] = (plan, tuned)
-    return plan, tuned
+    _PLAN_CACHE[key] = (plan, tuned, out_plan)
+    return plan, tuned, out_plan
 
 
 class MxFp8Linear:
@@ -102,7 +109,7 @@ class MxFp8Linear:
         self.qweight = qweight.contiguous()
         self.scale = e8m0_scale.contiguous()
         self.packed = pack_weight(self.qweight, self.scale, recipe="mxfp8")
-        self.plan, self.tuned = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
+        self.plan, self.tuned, self.out_plan = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
         self.shard = shard
         self.w3 = None
         self.w_col: torch.Tensor | None = None
@@ -191,8 +198,9 @@ class MxFp8Linear:
         if m <= _CAPACITY:
             out = blockscaled.mm(flat, self.packed, plan=self.tuned.get(m, self.plan))
         else:
-            out = torch.cat([blockscaled.mm(flat[i:i + _CAPACITY], self.packed, plan=self.plan)
-                             for i in range(0, m, _CAPACITY)], dim=0)
+            out = torch.empty((m, self.out_features), dtype=x.dtype, device=x.device)
+            for i in range(0, m, _CAPACITY):
+                blockscaled.mm(flat[i:i + _CAPACITY], self.packed, out=out[i:i + _CAPACITY], plan=self.out_plan)
         return out.reshape(*x.shape[:-1], self.out_features)
 
     def forward_relu2(self, x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
