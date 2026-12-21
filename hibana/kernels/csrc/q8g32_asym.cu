@@ -525,6 +525,163 @@ torch::Tensor q8g32_packed7_gemv(torch::Tensor x, torch::Tensor q7, torch::Tenso
   return out;
 }
 
+// Trial 237: single-launch mixed-level GEMV — rows [0, n6) are packed-6, rows [n6, N) packed-5
+// (permuted order; caller unpermutes). Identical proc accumulation to packedB.
+template <int M, int SPLIT, int RPB>
+__global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_mixed_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ p6, const __half2* __restrict__ sz6,
+    const uint8_t* __restrict__ p5, const __half2* __restrict__ sz5,
+    __nv_bfloat16* __restrict__ out,
+    int N, int K, int out_stride, int n6) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int lrow = warp / SPLIT;
+  const int sp = warp % SPLIT;
+  const int row = blockIdx.x * RPB + lrow;
+  if (row >= N) return;
+
+  const int n_grp = K >> 5;
+  const bool hi = row < n6;
+  const uint8_t* q_row = hi ? p6 + static_cast<int64_t>(row) * (n_grp * 24)
+                            : p5 + static_cast<int64_t>(row - n6) * (n_grp * 20);
+  const __half2* sz_row = hi ? sz6 + static_cast<int64_t>(row) * n_grp
+                             : sz5 + static_cast<int64_t>(row - n6) * n_grp;
+  const int gbytes = hi ? 24 : 20;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  auto proc = [&](int g, const float (&wf)[32], __half2 szv) {
+    const float2 szf = __half22float2(szv);
+    const float s = szf.x;
+    const float z = szf.y;
+    float dot[M];
+    float sumx[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) { dot[m] = 0.f; sumx[m] = 0.f; }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float* w8 = &wf[k * 8];
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K) + (g << 2) + k);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const float2 f0 = __bfloat1622float2(x2[0]);
+        const float2 f1 = __bfloat1622float2(x2[1]);
+        const float2 f2 = __bfloat1622float2(x2[2]);
+        const float2 f3 = __bfloat1622float2(x2[3]);
+        sumx[m] += ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y));
+        dot[m] = fmaf(f0.x, w8[0], fmaf(f0.y, w8[1], fmaf(f1.x, w8[2], fmaf(f1.y, w8[3],
+                 fmaf(f2.x, w8[4], fmaf(f2.y, w8[5], fmaf(f3.x, w8[6], fmaf(f3.y, w8[7], dot[m]))))))));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = fmaf(dot[m], s, fmaf(sumx[m], z, acc[m]));
+  };
+
+  const int step = 32 * SPLIT;
+  int g = sp * 32 + lane;
+  for (; g + step < n_grp; g += 2 * step) {
+    if (hi) {
+      uint32_t qw[6];
+      const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * gbytes);
+      const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * gbytes);
+#pragma unroll
+      for (int j = 0; j < 6; ++j) { qw[j] = __ldcs(p0 + j); }
+      float wf[32]; exB<6, 0>(qw, wf);
+      proc(g, wf, __ldg(sz_row + g));
+#pragma unroll
+      for (int j = 0; j < 6; ++j) { qw[j] = __ldcs(p1 + j); }
+      exB<6, 0>(qw, wf);
+      proc(g + step, wf, __ldg(sz_row + g + step));
+    } else {
+      uint32_t qw[5];
+      const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * gbytes);
+      const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * gbytes);
+#pragma unroll
+      for (int j = 0; j < 5; ++j) { qw[j] = __ldcs(p0 + j); }
+      float wf[32]; exB<5, 0>(qw, wf);
+      proc(g, wf, __ldg(sz_row + g));
+#pragma unroll
+      for (int j = 0; j < 5; ++j) { qw[j] = __ldcs(p1 + j); }
+      exB<5, 0>(qw, wf);
+      proc(g + step, wf, __ldg(sz_row + g + step));
+    }
+  }
+  for (; g < n_grp; g += step) {
+    if (hi) {
+      uint32_t qw[6];
+      const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * gbytes);
+#pragma unroll
+      for (int j = 0; j < 6; ++j) qw[j] = __ldcs(p0 + j);
+      float wf[32]; exB<6, 0>(qw, wf);
+      proc(g, wf, __ldg(sz_row + g));
+    } else {
+      uint32_t qw[5];
+      const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * gbytes);
+#pragma unroll
+      for (int j = 0; j < 5; ++j) qw[j] = __ldcs(p0 + j);
+      float wf[32]; exB<5, 0>(qw, wf);
+      proc(g, wf, __ldg(sz_row + g));
+    }
+  }
+
+  if constexpr (SPLIT == 1) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      float val = acc[m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+      if (lane == 0) out[static_cast<int64_t>(m) * out_stride + row] = __float2bfloat16(val);
+    }
+  } else {
+    __shared__ float partial[RPB][SPLIT][M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      float val = acc[m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+      if (lane == 0) partial[lrow][sp][m] = val;
+    }
+    __syncthreads();
+    if (sp == 0 && lane < M) {
+      float sum = 0.f;
+#pragma unroll
+      for (int p = 0; p < SPLIT; ++p) sum += partial[lrow][p][lane];
+      out[static_cast<int64_t>(lane) * out_stride + row] = __float2bfloat16(sum);
+    }
+  }
+}
+
+torch::Tensor q8g32_mixed_gemv(torch::Tensor x, torch::Tensor q6, torch::Tensor sz6,
+                               torch::Tensor q5, torch::Tensor sz5, int64_t n6) {
+  const int M = x.size(0), K = x.size(1);
+  const int N = static_cast<int>(sz6.size(0)) + static_cast<int>(sz5.size(0));
+  TORCH_CHECK(M >= 1 && M <= 4, "mixed gemv supports M<=4");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
+  constexpr int RPB = 2;
+  constexpr int RPB1 = 4;
+#define GMX(MM, SP, RR) q8g32_mixed_gemv_kernel<MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>( \
+      xp, q6.data_ptr<uint8_t>(), reinterpret_cast<const __half2*>(sz6.data_ptr<at::Half>()), \
+      q5.data_ptr<uint8_t>(), reinterpret_cast<const __half2*>(sz5.data_ptr<at::Half>()), op, N, K, N, static_cast<int>(n6))
+  if (split == 3) {
+    switch (M) { case 1: GMX(1,3,RPB); break; case 2: GMX(2,3,RPB); break; case 3: GMX(3,3,RPB); break; case 4: GMX(4,3,RPB); break; }
+  } else if (split == 2) {
+    switch (M) { case 1: GMX(1,2,RPB); break; case 2: GMX(2,2,RPB); break; case 3: GMX(3,2,RPB); break; case 4: GMX(4,2,RPB); break; }
+  } else {
+    switch (M) { case 1: GMX(1,1,RPB1); break; case 2: GMX(2,1,RPB1); break; case 3: GMX(3,1,RPB1); break; case 4: GMX(4,1,RPB1); break; }
+  }
+#undef GMX
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor q8g32_packed5_gemv(torch::Tensor x, torch::Tensor q5, torch::Tensor sz) {
   const int M = x.size(0), K = x.size(1), N = q5.size(0);
   TORCH_CHECK(M >= 1 && M <= 8, "packed5 gemv supports M<=8");
@@ -629,6 +786,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_q8g32_asym6", &pack_q8g32_asym6);
   m.def("pack_q8g32_asym5", &pack_q8g32_asym5);
   m.def("q8g32_packed5_gemv", &q8g32_packed5_gemv);
+  m.def("q8g32_mixed_gemv", &q8g32_mixed_gemv);
   m.def("q8g32_packed6_gemv", &q8g32_packed6_gemv);
   m.def("q8g32_packed6_gemv_with_bf16_tail", &q8g32_packed6_gemv_with_bf16_tail);
   m.def("q8g32_asym_gemv", &q8g32_asym_gemv);

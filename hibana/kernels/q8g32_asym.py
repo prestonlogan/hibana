@@ -97,11 +97,10 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
 
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
-    if q8.mp6 is not None and 1 <= xc.shape[0] <= 8:
-        # Trial 236 mixed-level: packed-6 rows + packed-5 rows, permuted back; tail via F.linear.
-        o6 = module().q8g32_packed6_gemv(xc, q8.mp6, q8.msz6)
-        o5 = module().q8g32_packed5_gemv(xc, q8.mp5, q8.msz5)
-        main = torch.cat([o6, o5], dim=1)
+    if q8.mp6 is not None and 1 <= xc.shape[0] <= 4:
+        # Trial 237 mixed-level single launch: packed-6 rows + packed-5 rows in permuted order,
+        # unpermuted here; tail via F.linear. (M=5..8 falls through to packed-6 full storage.)
+        main = module().q8g32_mixed_gemv(xc, q8.mp6, q8.msz6, q8.mp5, q8.msz5, int(q8.mp6.shape[0]))
         out = torch.empty((xc.shape[0], main.shape[1]), dtype=xc.dtype, device=xc.device)
         out.index_copy_(1, q8.perm, main)
         if q8.w_tail is not None:
