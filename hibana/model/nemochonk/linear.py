@@ -201,9 +201,10 @@ class MxFp8Linear:
         e8 = scales[0] if len(scales) == 1 else torch.cat(scales, dim=0)
         obj = cls(shard(qw), shard(e8), shard=shard)
         _p6_fams = [s for s in os.environ.get("HIBANA_NEMOCHONK_MXFP6_FAMILIES", "").split(",") if s]
-        if _p6_fams and not prefixes[0].startswith("mtp"):
+        if _p6_fams:
             _p0 = prefixes[0]
-            _fam = ("shared" if ".shared_experts." in _p0 else
+            _fam = ("mtp" if _p0.startswith("mtp") else
+                    "shared" if ".shared_experts." in _p0 else
                     "ffn" if ".ffn.ffn." in _p0 else
                     "attn" if (".attention." in _p0 or ".indexer." in _p0) else "")
             if _fam in _p6_fams:
