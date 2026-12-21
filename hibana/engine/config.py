@@ -144,6 +144,8 @@ class EngineConfig:
     spec: str | None = None                   # HIBANA_SPEC as given ("auto"/unset: the proposer's default depth)
     proposer: str | None = None               # HIBANA_PROPOSER: mtp | dflash2 | dspark (serve: the target's default)
     spec_depths: str | None = None            # HIBANA_SPEC_DEPTHS: verify depth per batch bucket, "8:1,16:0" (0: plain decode; unset: HIBANA_SPEC everywhere)
+    spec_long_depth: int = 2                  # HIBANA_SPEC_LONG_DEPTH: depth cap past spec_long_context tokens (0: off; engine/depth.py)
+    spec_long_context: int = 8192             # HIBANA_SPEC_LONG_CONTEXT: context length where the long-depth cap starts
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
     copy_draft: bool = True                  # HIBANA_COPY_DRAFT: hybrid copy drafting next to the proposer (proposers/copy.py)
@@ -255,6 +257,8 @@ class EngineConfig:
             spec=_str(e, "HIBANA_SPEC"),
             proposer=_str(e, "HIBANA_PROPOSER"),
             spec_depths=_str(e, "HIBANA_SPEC_DEPTHS"),
+            spec_long_depth=int(_str(e, "HIBANA_SPEC_LONG_DEPTH") or 2),
+            spec_long_context=int(_str(e, "HIBANA_SPEC_LONG_CONTEXT") or 8192),
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
             copy_draft=_flag(e, "HIBANA_COPY_DRAFT"),

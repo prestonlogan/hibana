@@ -37,27 +37,44 @@ class FixedDepth:
 
 
 class BatchDepth:
-    """The depth of the smallest batch bucket that holds the batch; 0 runs the batch as plain decode."""
+    """The depth of the smallest batch bucket that holds the batch; 0 runs the batch as plain decode.
 
-    def __init__(self, depths: dict[int, int], k: int):
+    With a long-context cap, a round holding any request past the context threshold verifies at most
+    `long_depth`: draft steps get more expensive as the attended context grows (the planned draft
+    attention past the fast path's cap), so deep rounds stop paying there first.
+    """
+
+    def __init__(self, depths: dict[int, int], k: int, long_depth: int = 0, long_context: int = 0):
         if not depths or any(type(d) is not int or not 0 <= d <= k for d in depths.values()):
             raise ValueError(f"depths per batch bucket must be in [0, {k}]")
+        if type(long_depth) is not int or not 0 <= long_depth <= k:
+            raise ValueError(f"long-context depth must be in [0, {k}]")
         self.depths = dict(sorted(depths.items()))
         self.sizes = tuple(self.depths)
         self.depth = self.depths[self.sizes[0]]  # the depth a single request verifies
+        self.long_depth = long_depth if long_depth and long_context > 0 else 0
+        self.long_context = long_context
 
     def choose(self, requests) -> int:
-        return self.depths[graph_set.pick(self.sizes, len(requests))]
+        depth = self.depths[graph_set.pick(self.sizes, len(requests))]
+        if self.long_depth and any(getattr(r, "context_len", 0) > self.long_context for r in requests):
+            return min(depth, self.long_depth)
+        return depth
 
     def sizes_for(self, depth: int, sizes: tuple[int, ...]) -> tuple[int, ...]:
-        return tuple(b for b in sizes if self.depths.get(b) == depth)
+        return tuple(b for b in sizes if self.depths.get(b) == depth
+                     or (depth == self.long_depth and self.depths.get(b, 0) > depth))
 
     @property
     def verify_depths(self) -> tuple[int, ...]:
-        return tuple(sorted({d for d in self.depths.values() if d}))
+        depths = {d for d in self.depths.values() if d}
+        if self.long_depth and any(d > self.long_depth for d in self.depths.values()):
+            depths.add(self.long_depth)
+        return tuple(sorted(depths))
 
 
-def parse_depths(text: str | None, sizes: tuple[int, ...], k: int) -> BatchDepth | None:
+def parse_depths(text: str | None, sizes: tuple[int, ...], k: int,
+                 long_depth: int = 0, long_context: int = 0) -> BatchDepth | None:
     """`HIBANA_SPEC_DEPTHS` as "BUCKET:DEPTH,..." (e.g. "8:1,16:0"); buckets not named verify the proposer's k.
     None when unset or when every bucket keeps k."""
     if not text:
@@ -72,7 +89,7 @@ def parse_depths(text: str | None, sizes: tuple[int, ...], k: int) -> BatchDepth
         depths[int(bucket)] = int(depth)
     if all(d == k for d in depths.values()):
         return None
-    return BatchDepth(depths, k)
+    return BatchDepth(depths, k, long_depth, long_context)
 
 
 

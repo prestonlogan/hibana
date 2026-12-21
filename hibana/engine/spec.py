@@ -82,7 +82,8 @@ class SpecDecoder:
         from hibana.engine.config import current
         from hibana.engine.depth import parse_depths
         from hibana.engine.graphs import capture_sizes
-        policy = parse_depths(current().spec_depths, capture_sizes(executor.max_batch), self.k)
+        policy = parse_depths(current().spec_depths, capture_sizes(executor.max_batch), self.k,
+                             current().spec_long_depth, current().spec_long_context)
         if policy is not None:  # depth per batch bucket: verify graphs only where a bucket uses the depth
             self.depth_policy = policy
             self.verify_depths = policy.verify_depths

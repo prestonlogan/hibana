@@ -90,6 +90,26 @@ def test_batch_depth_by_bucket():
     assert FixedDepth(3).sizes_for(3, sizes) == sizes
 
 
+def test_batch_depth_long_context_cap():
+    from types import SimpleNamespace
+
+    from hibana.engine.depth import BatchDepth, parse_depths
+
+    sizes = (1, 2, 4, 8)
+    policy = parse_depths("2:2, 4:1, 8:1", sizes, 3, long_depth=2, long_context=8192)
+    short = [SimpleNamespace(context_len=100)]
+    long = [SimpleNamespace(context_len=9000)]
+    mixed = [SimpleNamespace(context_len=100), SimpleNamespace(context_len=9000)]
+    assert policy.choose(short) == 3 and policy.choose(long) == 2
+    assert policy.choose(mixed) == 2  # bucket 2 already verifies at 2: the cap never deepens
+    assert policy.choose([SimpleNamespace(context_len=9000)] * 4) == 1  # bucket 4 stays at 1
+    assert policy.verify_depths == (1, 2, 3)
+    assert policy.sizes_for(2, sizes) == (1, 2) and policy.sizes_for(3, sizes) == (1,)
+    assert BatchDepth({1: 3}, 3).choose(long) == 3  # no cap configured: unchanged
+    with pytest.raises(ValueError):
+        BatchDepth({1: 3}, 3, long_depth=4, long_context=8192)
+
+
 def test_profile_buckets_up_to_128():
     from hibana.engine.profile import ServingProfile
     assert ServingProfile().graph_sizes == (1, 2, 4)  # the default profile is unchanged
