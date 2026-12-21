@@ -308,6 +308,7 @@ class Bf16Linear:
         self.shard = shard
         self.w3 = None
         self.q8asym = None
+        self.mxfp8_twin = None  # Trial 192: optional prefill-only MXFP8 twin (GDP only, env-gated)
         if use_q8asym and self.weight.is_cuda and self.weight.shape[1] % 32 == 0:
             from hibana.kernels import q8g32_asym as q8asym_mod
             self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail)
@@ -364,4 +365,6 @@ class Bf16Linear:
             if inkling.GEMV_ROWS < rows <= inkling.QKV_ROWS:
                 splits = inkling.qkv_splits(self.out_features, self.in_features, flat.device) if len(self.nf12.parts) == 1 else 1
                 return inkling.qkv(flat, self.nf12, splits=splits).reshape(*x.shape[:-1], self.out_features)
+        if self.mxfp8_twin is not None and flat.is_cuda and flat.dtype == torch.bfloat16:
+            return self.mxfp8_twin(flat).reshape(*x.shape[:-1], self.out_features)
         return F.linear(flat, self.weight).reshape(*x.shape[:-1], self.out_features)

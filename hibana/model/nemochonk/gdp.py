@@ -99,6 +99,10 @@ class NemochonkGDP:
         self.dt_bias = w.get(f"{prefix}.decay.dt_bias").to(device=device, dtype=torch.float32).contiguous()
         self.o_norm_w = w.get(f"{prefix}.o_norm.weight").to(device).contiguous()  # [1536] bf16
         self.wo = MxFp8Linear.from_bf16(w.get(f"{prefix}.wo.weight").to(device)) if gdp_mxfp8 else Bf16Linear.load(w, [f"{prefix}.wo.weight"], device, use_nf12=use_nf12, use_q8asym=os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1")
+        if not gdp_mxfp8 and os.environ.get("HIBANA_NEMOCHONK_GDP_MXFP8_PREFILL", "0") == "1":
+            # Trial 192: prefill-only MXFP8 twins (decode paths untouched); quality-matched.
+            self.wqkv_gate.mxfp8_twin = MxFp8Linear.from_bf16(self.wqkv_gate.weight)
+            self.wo.mxfp8_twin = MxFp8Linear.from_bf16(self.wo.weight)
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 
