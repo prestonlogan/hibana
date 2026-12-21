@@ -499,11 +499,11 @@ void launch_q8g32_packedB_dispatch(
   constexpr int RPB1 = 4;
 #define GO7(MM, SP, RR) q8g32_packedB_gemv_kernel<BITS, MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride)
   if (split == 3) {
-    switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; }
+    switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; case 5: GO7(5,3,RPB); break; case 6: GO7(6,3,RPB); break; case 7: GO7(7,3,RPB); break; case 8: GO7(8,3,RPB); break; }
   } else if (split == 2) {
-    switch (M) { case 1: GO7(1,2,RPB); break; case 2: GO7(2,2,RPB); break; case 3: GO7(3,2,RPB); break; case 4: GO7(4,2,RPB); break; }
+    switch (M) { case 1: GO7(1,2,RPB); break; case 2: GO7(2,2,RPB); break; case 3: GO7(3,2,RPB); break; case 4: GO7(4,2,RPB); break; case 5: GO7(5,2,RPB); break; case 6: GO7(6,2,RPB); break; case 7: GO7(7,2,RPB); break; case 8: GO7(8,2,RPB); break; }
   } else {
-    switch (M) { case 1: GO7(1,1,RPB1); break; case 2: GO7(2,1,RPB1); break; case 3: GO7(3,1,RPB1); break; case 4: GO7(4,1,RPB1); break; }
+    switch (M) { case 1: GO7(1,1,RPB1); break; case 2: GO7(2,1,RPB1); break; case 3: GO7(3,1,RPB1); break; case 4: GO7(4,1,RPB1); break; case 5: GO7(5,1,RPB1); break; case 6: GO7(6,1,RPB1); break; case 7: GO7(7,1,RPB1); break; case 8: GO7(8,1,RPB1); break; }
   }
 #undef GO7
 }
@@ -523,7 +523,7 @@ torch::Tensor q8g32_packed7_gemv(torch::Tensor x, torch::Tensor q7, torch::Tenso
 
 torch::Tensor q8g32_packed6_gemv(torch::Tensor x, torch::Tensor q6, torch::Tensor sz) {
   const int M = x.size(0), K = x.size(1), N = q6.size(0);
-  TORCH_CHECK(M >= 1 && M <= 4, "packed6 gemv supports M<=4");
+  TORCH_CHECK(M >= 1 && M <= 8, "packed6 gemv supports M<=8");
   auto out = torch::empty({M, N}, x.options());
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
@@ -537,7 +537,7 @@ torch::Tensor q8g32_packed6_gemv(torch::Tensor x, torch::Tensor q6, torch::Tenso
 torch::Tensor q8g32_packed6_gemv_with_bf16_tail(
     torch::Tensor x, torch::Tensor q6, torch::Tensor sz, torch::Tensor w_tail) {
   const int M = x.size(0), K = x.size(1), N = q6.size(0), N_tail = w_tail.size(0);
-  TORCH_CHECK(M >= 1 && M <= 4, "packed6 gemv supports M<=4");
+  TORCH_CHECK(M >= 1 && M <= 8, "packed6 gemv supports M<=8");
   const int N_tot = N + N_tail;
   auto out = torch::empty({M, N_tot}, x.options());
   auto st = at::cuda::getCurrentCUDAStream();

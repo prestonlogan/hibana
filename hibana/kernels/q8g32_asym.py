@@ -90,7 +90,7 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
 
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
-    if q8.p6 is not None and 1 <= xc.shape[0] <= 4:
+    if q8.p6 is not None and 1 <= xc.shape[0] <= 8:
         if q8.w_tail is not None:
             return module().q8g32_packed6_gemv_with_bf16_tail(xc, q8.p6, q8.sz6, q8.w_tail)
         return module().q8g32_packed6_gemv(xc, q8.p6, q8.sz6)
