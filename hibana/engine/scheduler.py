@@ -32,7 +32,7 @@ class SchedulerConfig:
     chunk_size: int = 2048  # most prompt tokens one request prefills per step
     prefill_budget: int = 4096  # most prompt tokens one step spends across requests (oldest first)
     solo_chunk_size: int = 0  # chunk and budget when one request prefills and none decodes (0: chunk_size)
-    prefill_max_waits: int = 4  # prefill steps a request may be passed over before it goes first (bounds its wait)
+    prefill_max_waits: int = 32  # prefill steps a request may be passed over before it goes first (bounds its wait)
     decode_steps_per_chunk: int = 1  # decode steps run after each prefill step
     reserve_tokens: int = 64  # pages kept spare per admitted request for decoding
 
