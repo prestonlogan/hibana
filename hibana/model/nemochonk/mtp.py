@@ -78,6 +78,9 @@ class NemochonkMtpHead(MtpLayer):
         self.o = MxFp8Linear.load(w, [f"{p}.attention.wo"], device)
         use_nf12 = os.environ.get("HIBANA_NEMOCHONK_NF12", "0") == "1"
         self.moe = NemochonkMoe(w, p, device, t, has_wide_reader=False, use_nf12=use_nf12)
+        _mtp_topk = os.environ.get("HIBANA_NEMOCHONK_MTP_TOPK", "")
+        if _mtp_topk:
+            self.moe.topk = int(_mtp_topk)  # Trial 212: draft-only expert-count knob (env-gated)
         self.shortcut_norm = RMSNorm(self.moe.shortcut_norm, eps)
         if os.environ.get("HIBANA_NEMOCHONK_MTP_W3", "0") == "1":
             self.eh = _W3DraftLinear(self.eh)
