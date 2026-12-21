@@ -303,7 +303,7 @@ class Bf16Linear:
     """BF16 matrix with optional bit-exact lossless NF12 decode copy (`hibana.kernels.nf12`)."""
 
     def __init__(self, weight: torch.Tensor, *, parts: tuple[int, ...] | None = None, use_nf12: bool = False,
-                 use_q8asym: bool = False, q8asym_tail: int = 0, shard: Shard = REPLICATED):
+                 use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, shard: Shard = REPLICATED):
         self.weight = weight.contiguous()
         self.scale = None
         self.shard = shard
@@ -313,7 +313,15 @@ class Bf16Linear:
         self.head_stage1 = None  # Trial 226: optional partial-K NF11 pack for two-stage head scan (lm_head only)
         if use_q8asym and self.weight.is_cuda and self.weight.shape[1] % 32 == 0:
             from hibana.kernels import q8g32_asym as q8asym_mod
-            self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail)
+            if q8asym_bits == 7:  # Trial 258: per-linear packed-7 override (latent down asym-7bit)
+                _n_main = self.weight.shape[0] - q8asym_tail
+                _c7, _sz7 = q8asym_mod.module().pack_q8g32_asym7(self.weight[:_n_main].contiguous())
+                _obj = q8asym_mod.Q8G32Asym(_c7, _sz7, self.weight[_n_main:].contiguous() if q8asym_tail else None, self.weight.shape[1])
+                _obj.p7 = q8asym_mod._packB_bytes(_c7, 7)
+                _obj.sz7 = _sz7
+                self.q8asym = _obj
+            else:
+                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail)
             self.nf11 = None
             self.nf12 = None
         else:
@@ -329,11 +337,11 @@ class Bf16Linear:
 
     @classmethod
     def load(cls, w, names: list[str], device: torch.device, *, use_nf12: bool = False,
-             use_q8asym: bool = False, q8asym_tail: int = 0, shard: Shard = REPLICATED) -> "Bf16Linear":
+             use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, shard: Shard = REPLICATED) -> "Bf16Linear":
         tensors = [w.get(n).to(device) for n in names]
         parts = tuple(t.shape[0] for t in tensors) if len(tensors) > 1 and len(tensors) <= 3 else None
         weight = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
-        return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, shard=shard)
+        return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, q8asym_bits=q8asym_bits, shard=shard)
 
     @property
     def out_features(self) -> int:
