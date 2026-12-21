@@ -538,7 +538,7 @@ def _nemochonk() -> Target:
         linear_key_head_dim=128, linear_value_head_dim=64,
         linear_conv_kernel=4, linear_num_householder=3,
         vocab_size=262144, rms_norm_eps=1e-5, max_position_embeddings=1048576, nvfp4_group_size=32,
-        weight_load_peak_bytes=66 * 2**30, prefill_chunk=2048, solo_prefill_chunk=4096,
+        weight_load_peak_bytes=66 * 2**30, prefill_chunk=2048, solo_prefill_chunk=8192,
         activation_bytes=2 * 2**30,
         num_experts=512, experts_per_token=10, moe_intermediate_size=4096,
         shared_expert_intermediate_size=4096, moe_latent_size=768, routed_scaling_factor=3.16,
