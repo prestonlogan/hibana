@@ -310,6 +310,7 @@ class Bf16Linear:
         self.w3 = None
         self.q8asym = None
         self.mxfp8_twin = None  # Trial 192: optional prefill-only MXFP8 twin (GDP only, env-gated)
+        self.head_stage1 = None  # Trial 226: optional partial-K NF11 pack for two-stage head scan (lm_head only)
         if use_q8asym and self.weight.is_cuda and self.weight.shape[1] % 32 == 0:
             from hibana.kernels import q8g32_asym as q8asym_mod
             self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail)
@@ -345,7 +346,8 @@ class Bf16Linear:
     @property
     def bytes(self) -> int:
         return (self.weight.numel() * 2 + (self.q8asym.bytes if self.q8asym is not None else 0)
-                + (self.nf11.bytes if self.nf11 is not None else 0) + (self.nf12.bytes if self.nf12 is not None else 0))
+                + (self.nf11.bytes if self.nf11 is not None else 0) + (self.nf12.bytes if self.nf12 is not None else 0)
+                + (self.head_stage1.bytes if self.head_stage1 is not None else 0))
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float()
@@ -358,6 +360,15 @@ class Bf16Linear:
             return q8asym_mod.gemv(flat, self.q8asym).reshape(*x.shape[:-1], self.out_features)
         if self.nf11 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import nf11 as nf11_mod
+            if self.head_stage1 is not None:
+                d = self.head_stage1.in_features
+                part = nf11_mod.gemv(flat[:, :d].contiguous(), self.head_stage1)
+                cand = part.topk(1024, dim=-1).indices
+                from hibana.kernels import nemochonk_ops
+                exact = nemochonk_ops.bf16_gather_dot(flat, self.weight, cand)
+                out = torch.full((rows, self.out_features), float("-inf"), dtype=x.dtype, device=x.device)
+                out.scatter_(1, cand, exact.to(x.dtype))
+                return out.reshape(*x.shape[:-1], self.out_features)
             return nf11_mod.gemv(flat, self.nf11).reshape(*x.shape[:-1], self.out_features)
         if self.nf12 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and flat.is_contiguous() and flat.data_ptr() % 16 == 0:
             from hibana.kernels import inkling

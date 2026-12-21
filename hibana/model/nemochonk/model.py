@@ -153,6 +153,10 @@ class Nemochonk:
             self.lm_head = MxFp8Linear.from_bf16(w.get("output.weight").to(self.device))
         else:
             self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=use_nf12)
+            _stage1_k = int(os.environ.get("HIBANA_HEAD_STAGE1_K", "0") or 0)
+            if _stage1_k and self.lm_head.nf11 is not None and _stage1_k % 1024 == 0 and _stage1_k < self.lm_head.in_features:
+                from hibana.kernels import nf11 as _nf11_mod
+                self.lm_head.head_stage1 = _nf11_mod.pack(self.lm_head.weight[:, :_stage1_k].contiguous())
         self.final_readout = WideResidualReadout(w.get("wide_residual_readout.read_logit").to(self.device))
         self.final_norm_w = w.get("norm.weight").to(self.device).contiguous()
 
