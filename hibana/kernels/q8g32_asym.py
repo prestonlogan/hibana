@@ -55,6 +55,8 @@ class Q8G32Asym:
     mp5: torch.Tensor | None = None   # Trial 236 mixed: packed-5 bytes for the bottom-40% rows
     msz5: torch.Tensor | None = None
     perm: torch.Tensor | None = None  # Trial 236 mixed: computed-row -> original row index map
+    p6g64: torch.Tensor | None = None  # Trial 243: packed-6 bytes with group-64 scales
+    sz6g64: torch.Tensor | None = None
 
     @property
     def out_features(self) -> int:
@@ -69,6 +71,8 @@ class Q8G32Asym:
             b += self.p6.numel() + self.sz6.numel() * 2
         if self.mp6 is not None:
             b += self.mp6.numel() + self.msz6.numel() * 2 + self.mp5.numel() + self.msz5.numel() * 2
+        if self.p6g64 is not None:
+            b += self.p6g64.numel() + self.sz6g64.numel() * 2
         return b
 
 
@@ -97,6 +101,12 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
 
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
+    if q8.p6g64 is not None and 1 <= xc.shape[0] <= 8:
+        # Trial 243 group-64 packed-6: scales stored once per 64 weights; tail via F.linear.
+        main = module().q8g32_packed6_g64_gemv(xc, q8.p6g64, q8.sz6g64)
+        if q8.w_tail is not None:
+            return torch.cat([main, torch.nn.functional.linear(xc, q8.w_tail)], dim=1)
+        return main
     if q8.mp6 is not None and 1 <= xc.shape[0] <= 4:
         # Trial 237 mixed-level single launch: packed-6 rows + packed-5 rows in permuted order,
         # unpermuted here; tail via F.linear. (M=5..8 falls through to packed-6 full storage.)

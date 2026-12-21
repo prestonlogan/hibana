@@ -125,6 +125,14 @@ class NemochonkGDP:
             _lin.q8asym.mp5 = _qa._packB_bytes(_c5[_bot], 5)
             _lin.q8asym.msz5 = _sz5[_bot]
             _lin.q8asym.perm = torch.cat([_top, _bot])
+        if not gdp_mxfp8 and os.environ.get("HIBANA_NEMOCHONK_Q8_G64", "0") == "1":
+            # Trial 243: group-64 packed-6 on wqkv_gate (scales once per 64 weights).
+            from hibana.kernels import q8g32_asym as _qa2
+            _lin2 = self.wqkv_gate
+            _Wm2 = _lin2.weight[: _lin2.q8asym.q.shape[0]]
+            _cg, _szg = _qa2.module().pack_q8g32_asym6_g64(_Wm2.contiguous())
+            _lin2.q8asym.p6g64 = _qa2._packB_bytes(_cg, 6)
+            _lin2.q8asym.sz6g64 = _szg
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 

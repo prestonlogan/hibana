@@ -350,6 +350,53 @@ void launch_bf16_tail(
   }
 }
 
+
+// Trial 243: asym-63 packer at group 64 (warp per group, 2 elements/lane). Scales stored once per 64.
+__global__ void pack_q8g32_asym6_g64_kernel(
+    const __nv_bfloat16* __restrict__ w, uint8_t* __restrict__ q,
+    __half2* __restrict__ sz, int N, int K) {
+  const int lane = threadIdx.x & 31;
+  const int g_idx = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int total_g = N * (K >> 6);
+  if (g_idx >= total_g) return;
+  const int64_t base = static_cast<int64_t>(g_idx) * 64;
+  const float va = __bfloat162float(w[base + lane]);
+  const float vb = __bfloat162float(w[base + 32 + lane]);
+  float wmin = fminf(va, vb), wmax = fmaxf(va, vb);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    wmin = fminf(wmin, __shfl_xor_sync(0xffffffffu, wmin, o));
+    wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
+  }
+  const __half zp_h = __float2half(wmin);
+  const float zp_f = __half2float(zp_h);
+  const float span = fmaxf(wmax - zp_f, 1e-8f);
+  const __half s_h = __float2half(span / 63.0f);
+  const float s_f = fmaxf(__half2float(s_h), 1e-8f);
+  int qa_ = __float2int_rn((va - zp_f) / s_f);
+  int qb_ = __float2int_rn((vb - zp_f) / s_f);
+  qa_ = qa_ < 0 ? 0 : (qa_ > 63 ? 63 : qa_);
+  qb_ = qb_ < 0 ? 0 : (qb_ > 63 ? 63 : qb_);
+  q[base + lane] = static_cast<uint8_t>(qa_);
+  q[base + 32 + lane] = static_cast<uint8_t>(qb_);
+  if (lane == 0) sz[g_idx] = __halves2half2(s_h, zp_h);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym6_g64(torch::Tensor w) {
+  TORCH_CHECK(w.is_cuda() && w.dtype() == torch::kBFloat16 && w.dim() == 2);
+  const int N = w.size(0), K = w.size(1);
+  TORCH_CHECK(K % 64 == 0);
+  auto wc = w.contiguous();
+  auto q = torch::empty({N, K}, w.options().dtype(torch::kUInt8));
+  auto sz = torch::empty({N, K / 64, 2}, w.options().dtype(torch::kFloat16));
+  const int total_g = N * (K / 64);
+  pack_q8g32_asym6_g64_kernel<<<(total_g + 7) / 8, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr<at::BFloat16>()),
+      q.data_ptr<uint8_t>(), reinterpret_cast<__half2*>(sz.data_ptr<at::Half>()), N, K);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {q, sz};
+}
+
 template <int LEVELS>
 std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym_t(torch::Tensor w) {
   TORCH_CHECK(w.is_cuda() && w.dtype() == torch::kBFloat16 && w.dim() == 2);
@@ -396,7 +443,7 @@ __device__ __forceinline__ void exB(const uint32_t (&qw)[BITS], float (&wf)[32])
 
 // Packed-B GEMV: identical accumulation order to q8g32_asym_gemv_kernel (proc structure),
 // codes bit-packed B bits (4*B bytes per 32-group) instead of uint8.
-template <int BITS, int M, int SPLIT, int RPB>
+template <int BITS, int M, int SPLIT, int RPB, int SZSTEP = 1>
 __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ q7,
@@ -412,7 +459,7 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
 
   const int n_grp = K >> 5;
   const uint8_t* q_row = q7 + static_cast<int64_t>(row) * (n_grp * (BITS * 4));
-  const __half2* sz_row = sz + static_cast<int64_t>(row) * n_grp;
+  const __half2* sz_row = sz + static_cast<int64_t>(row) * (n_grp / SZSTEP);
 
   float acc[M];
 #pragma unroll
@@ -456,15 +503,15 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
     const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * (BITS * 4));
 #pragma unroll
     for (int j = 0; j < BITS; ++j) { qw0[j] = __ldcs(p0 + j); qw1[j] = __ldcs(p1 + j); }
-    proc(g, qw0, __ldg(sz_row + g));
-    proc(g + step, qw1, __ldg(sz_row + g + step));
+    proc(g, qw0, __ldg(sz_row + (SZSTEP == 2 ? (g >> 1) : g)));
+    proc(g + step, qw1, __ldg(sz_row + (SZSTEP == 2 ? ((g + step) >> 1) : g + step)));
   }
   for (; g < n_grp; g += step) {
     uint32_t qw0[BITS];
     const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * (BITS * 4));
 #pragma unroll
     for (int j = 0; j < BITS; ++j) qw0[j] = __ldcs(p0 + j);
-    proc(g, qw0, __ldg(sz_row + g));
+    proc(g, qw0, __ldg(sz_row + (SZSTEP == 2 ? (g >> 1) : g)));
   }
 
   if constexpr (SPLIT == 1) {
@@ -682,6 +729,31 @@ torch::Tensor q8g32_mixed_gemv(torch::Tensor x, torch::Tensor q6, torch::Tensor 
   return out;
 }
 
+
+// Trial 243: packed-6 GEMV with group-64 scales (SZSTEP=2; sz stored once per 64 weights).
+torch::Tensor q8g32_packed6_g64_gemv(torch::Tensor x, torch::Tensor q6, torch::Tensor sz) {
+  const int M = x.size(0), K = x.size(1), N = sz.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "packed6 g64 gemv supports M<=8");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
+  constexpr int RPB = 2;
+  constexpr int RPB1 = 4;
+#define GO64(MM, SP, RR) q8g32_packedB_gemv_kernel<6, MM, SP, RR, 2><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, q6.data_ptr<uint8_t>(), reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, N, K, N)
+  if (split == 3) {
+    switch (M) { case 1: GO64(1,3,RPB); break; case 2: GO64(2,3,RPB); break; case 3: GO64(3,3,RPB); break; case 4: GO64(4,3,RPB); break; case 5: GO64(5,3,RPB); break; case 6: GO64(6,3,RPB); break; case 7: GO64(7,3,RPB); break; case 8: GO64(8,3,RPB); break; }
+  } else if (split == 2) {
+    switch (M) { case 1: GO64(1,2,RPB); break; case 2: GO64(2,2,RPB); break; case 3: GO64(3,2,RPB); break; case 4: GO64(4,2,RPB); break; case 5: GO64(5,2,RPB); break; case 6: GO64(6,2,RPB); break; case 7: GO64(7,2,RPB); break; case 8: GO64(8,2,RPB); break; }
+  } else {
+    switch (M) { case 1: GO64(1,1,RPB1); break; case 2: GO64(2,1,RPB1); break; case 3: GO64(3,1,RPB1); break; case 4: GO64(4,1,RPB1); break; case 5: GO64(5,1,RPB1); break; case 6: GO64(6,1,RPB1); break; case 7: GO64(7,1,RPB1); break; case 8: GO64(8,1,RPB1); break; }
+  }
+#undef GO64
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor q8g32_packed5_gemv(torch::Tensor x, torch::Tensor q5, torch::Tensor sz) {
   const int M = x.size(0), K = x.size(1), N = q5.size(0);
   TORCH_CHECK(M >= 1 && M <= 8, "packed5 gemv supports M<=8");
@@ -788,6 +860,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("q8g32_packed5_gemv", &q8g32_packed5_gemv);
   m.def("q8g32_mixed_gemv", &q8g32_mixed_gemv);
   m.def("q8g32_packed6_gemv", &q8g32_packed6_gemv);
+  m.def("pack_q8g32_asym6_g64", &pack_q8g32_asym6_g64);
+  m.def("q8g32_packed6_g64_gemv", &q8g32_packed6_g64_gemv);
   m.def("q8g32_packed6_gemv_with_bf16_tail", &q8g32_packed6_gemv_with_bf16_tail);
   m.def("q8g32_asym_gemv", &q8g32_asym_gemv);
   m.def("q8g32_asym_gemv_with_bf16_tail", &q8g32_asym_gemv_with_bf16_tail);
