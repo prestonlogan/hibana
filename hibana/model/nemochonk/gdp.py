@@ -196,6 +196,7 @@ class NemochonkGDP:
             initial_state=ssm_states, initial_state_indices=plan.cache_indices,
             has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc,
             inplace_state=True, return_chunk_states=has_ckpts, stable_numerics=False,
+            save_stride_chunks=max(1, plan.checkpoint_interval // GDP_BT),
         )
         if has_ckpts:
             core, h_chunks = res

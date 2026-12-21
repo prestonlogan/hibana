@@ -649,6 +649,7 @@ def _gdp_fwd_ho_hilo_kernel(
     cu_seqlens,
     chunk_offsets,
     T,
+    SAVE_STRIDE,
     HV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -702,7 +703,7 @@ def _gdp_fwd_ho_hilo_kernel(
         L = tl.minimum(BT, seq_len - i_t * BT)
         t_valid = t_idx < L
 
-        if SAVE_H_CHUNKS:
+        if SAVE_H_CHUNKS and (i_t % SAVE_STRIDE) == 0:
             hc_ptr = h_chunks_buf + (i_c * HV + hv).to(tl.int64) * (V * K) + v_rows[:, None] * K + k_cols[None, :]
             tl.store(hc_ptr, b_h, mask=v_mask[:, None])
 
@@ -906,6 +907,7 @@ def _gdp_fwd_ho_gqa_kernel(
     cu_seqlens,
     chunk_offsets,
     T,
+    SAVE_STRIDE,
     H: tl.constexpr,
     HV: tl.constexpr,
     G_REP: tl.constexpr,
@@ -962,7 +964,7 @@ def _gdp_fwd_ho_gqa_kernel(
         L = tl.minimum(BT, seq_len - i_t * BT)
         t_valid = t_idx < L
 
-        if SAVE_H_CHUNKS:
+        if SAVE_H_CHUNKS and (i_t % SAVE_STRIDE) == 0:
             hc_ptr = h_chunks_buf + (i_c * HV + hv).to(tl.int64) * (V * K) + v_rows[:, None] * K + k_cols[None, :]
             tl.store(hc_ptr, b_h.to(tl.bfloat16), mask=v_mask[:, None])
 
@@ -1119,6 +1121,7 @@ def gdp_prefill(
     scale: float | None = None,
     inplace_state: bool = True,
     return_chunk_states: bool = False,
+    save_stride_chunks: int = 1,
     stable_numerics: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Native chunked U=3 Householder GDP prefill (without 3x token expansion).
@@ -1228,7 +1231,7 @@ def gdp_prefill(
             out.stride(0), out.stride(1),
             cu_seqlens if is_varlen else chunk_indices,
             chunk_offsets,
-            t_total, H=h, HV=hv, G_REP=g_rep, K=k_dim, V=v_dim, BV=bv,
+            t_total, save_stride_chunks, H=h, HV=hv, G_REP=g_rep, K=k_dim, V=v_dim, BV=bv,
             USE_INITIAL_STATE=use_init,
             HAS_INIT_FLAGS=has_initial_state is not None,
             INPLACE_UPDATE=inplace_state,
@@ -1281,7 +1284,7 @@ def gdp_prefill(
             out.stride(0), out.stride(1),
             cu_seqlens if is_varlen else chunk_indices,
             chunk_offsets,
-            t_total, HV=hv, K=k_dim, V=v_dim, BV=bv,
+            t_total, save_stride_chunks, HV=hv, K=k_dim, V=v_dim, BV=bv,
             USE_INITIAL_STATE=use_init,
             HAS_INIT_FLAGS=has_initial_state is not None,
             INPLACE_UPDATE=inplace_state,
