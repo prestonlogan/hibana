@@ -11,6 +11,7 @@ changes how many drafts are accepted, never what is emitted.
 
 from __future__ import annotations
 
+import os
 from typing import Callable
 
 import torch
@@ -87,13 +88,16 @@ class ShortlistHead:
         self.real_rows = None if self.ids is None else self.ids.numel()  # rows past it repeat the last id (_pad_rows)
         if fmt != "fp8" and self.ids is not None:
             self.ids = _pad_rows(self.ids, 128)
+        _read_rows = None
         if is_mxfp8:
             if fmt == "fp8":
                 raise ValueError("ShortlistHead on MxFp8Linear requires fmt w2 or w3")
             if self.ids is None:
-                self.head, self.w3 = None, pack_rows(lm_head.dequantize_rows, lm_head.out_features, lm_head.in_features, fmt)
+                _read_rows = lm_head.dequantize_rows
+                self.head, self.w3 = None, pack_rows(_read_rows, lm_head.out_features, lm_head.in_features, fmt)
             else:
-                self.head, self.w3 = None, pack_rows(lambda r0, r1: lm_head.gather_fp32_rows(self.ids[r0:r1]), self.ids.numel(), lm_head.in_features, fmt)
+                _read_rows = lambda r0, r1: lm_head.gather_fp32_rows(self.ids[r0:r1])  # noqa: E731
+                self.head, self.w3 = None, pack_rows(_read_rows, self.ids.numel(), lm_head.in_features, fmt)
         else:
             if self.ids is None:
                 rows = lm_head
@@ -102,19 +106,47 @@ class ShortlistHead:
             else:
                 rows = TrunkLinear(lm_head.weight[self.ids].contiguous(), _weight_scale(lm_head))
             self.head, self.w3 = (None, pack_head(rows, fmt)) if fmt != "fp8" else (rows, None)
+            if fmt != "fp8":
+                _sc = _weight_scale(rows)
+
+                def _read_rows(r0, r1, _rows=rows, _sc=_sc):
+                    w = _rows.weight[r0:r1].float()
+                    return w * _sc.float() if _sc is not None else w
         # Shortlist: the low-bit logits pick `rescore` candidates and the target head's own FP8 rows
         # (already resident) choose among them, so the pick is the full head's whenever its
         # argmax is on the shortlist.
         self.rescore, self.source = (rescore, lm_head) if fmt != "fp8" and rescore > 1 else (0, None)
+        # Trial 219: optional two-stage scan — partial-K packed copy shortlists `stage1_r`
+        # candidates by partial-K logits; the FP8 rescore then runs on those (full K).
+        self.stage1_k = int(os.environ.get("HIBANA_DRAFT_HEAD_STAGE1_K", "0") or 0)
+        self.stage1_r = int(os.environ.get("HIBANA_DRAFT_HEAD_STAGE1_R", "512") or 512)
+        self.w3_partial = None
+        if self.stage1_k and self.w3 is not None and _read_rows is not None:
+            _nrows = self.ids.numel() if self.ids is not None else lm_head.out_features
+            self.w3_partial = pack_rows(lambda r0, r1: _read_rows(r0, r1)[:, : self.stage1_k], _nrows, self.stage1_k, fmt)
 
     @property
     def bytes(self) -> int:
         """Bytes this head adds beside the target's lm_head (0 when it is the target's own)."""
+        b = 0
         if self.w3 is not None:
-            return self.w3.bytes
-        return 0 if self.ids is None else self.head.bytes
+            b = self.w3.bytes
+        elif self.ids is not None:
+            b = self.head.bytes
+        if self.w3_partial is not None:
+            b += self.w3_partial.bytes
+        return b
+
+    def _stage_r(self, r: int) -> int:
+        return max(r, self.stage1_r) if self.w3_partial is not None else r
 
     def _logits(self, flat: torch.Tensor) -> torch.Tensor:
+        if self.w3_partial is not None:
+            from hibana.kernels import w3
+            part = flat[:, : self.stage1_k]
+            if part.shape[0] <= w3.MAX_ROWS:
+                return w3.w3_linear(part.contiguous(), self.w3_partial)
+            return torch.cat([w3.w3_linear(p.contiguous(), self.w3_partial) for p in part.split(w3.MAX_ROWS)])
         if self.w3 is not None:
             from hibana.kernels import w3
             if flat.shape[0] <= w3.MAX_ROWS:  # one part: no concatenating copy of the [M, V] logits
@@ -136,7 +168,7 @@ class ShortlistHead:
     def _argmax(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self._logits(flat)
         if self.rescore:
-            cand, exact = self._shortlist(flat, logits, self.rescore)
+            cand, exact = self._shortlist(flat, logits, self._stage_r(self.rescore))
             return cand.gather(-1, exact.argmax(-1, keepdim=True)).squeeze(-1), logits
         return self._global(logits.argmax(-1)), logits
 
@@ -144,7 +176,7 @@ class ShortlistHead:
         flat = x.reshape(-1, x.shape[-1])
         logits = self._logits(flat)
         if self.rescore:
-            cand, exact = self._shortlist(flat, logits, max(self.rescore, k))
+            cand, exact = self._shortlist(flat, logits, self._stage_r(max(self.rescore, k)))
             values, order = exact.topk(k, dim=-1)
             scale = _weight_scale(self.source)
             scale = scale.float().reshape(()) if scale is not None else 1.0
@@ -164,7 +196,7 @@ class ShortlistHead:
         if self.real_rows is not None and logits.shape[-1] > self.real_rows:
             logits = logits.float().masked_fill(torch.arange(logits.shape[-1], device=logits.device) >= self.real_rows, float('-inf'))
         if self.rescore:
-            cand, exact = self._shortlist(flat, logits, max(self.rescore, r))
+            cand, exact = self._shortlist(flat, logits, self._stage_r(max(self.rescore, r)))
             values, order = exact.topk(r, dim=-1)
             scale = _weight_scale(self.source)
             values, ids = values * (scale.float().reshape(()) if scale is not None else 1.0), cand.gather(-1, order)
