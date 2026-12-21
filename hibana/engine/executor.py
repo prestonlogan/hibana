@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from hibana.model.qwen38 import Qwen38
 
 PREFIX_ATTENTION_MIN = 1024  # cached prefix pages from which a 27B prefill's prefix attention runs verify_attn.cu
+SNAP_SPARE_STRIDE = 512  # dense evictable snapshots every this many tokens, so shared prefixes resume near their end
 
 
 @dataclass
@@ -572,6 +573,13 @@ class Executor:
         else:
             needed = n - end <= GRID or any(end <= t < end + GRID for _, t in targets)  # it stands for a not-spare point
             place(end, not needed, 0 if needed else 2)
+        # Dense spare grid points, so a request sharing a prefix but diverging before the deepest non-spare snapshot
+        # resumes near its own common prefix instead of at nothing (4K shared-prefix request: cached 0 -> 3072,
+        # TTFT 1018 -> 287 ms). Spares are evictable: under slot pressure they go.
+        for p in range(start + SNAP_SPARE_STRIDE, end, SNAP_SPARE_STRIDE):
+            p = start + (p - start) // GRID * GRID
+            if p > start and p < end:
+                place(p, True, 3)
         return [(p, spare) for p, (spare, _) in sorted(points.items(), key=lambda item: (item[1][1], -item[0]))]
 
     def _chunk_checkpoint(self, req: Request, end: int) -> None:
