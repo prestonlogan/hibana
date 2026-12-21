@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 PREFIX_ATTENTION_MIN = 1024  # cached prefix pages from which a 27B prefill's prefix attention runs verify_attn.cu
 SNAP_SPARE_STRIDE = 512  # dense evictable snapshots every this many tokens, so shared prefixes resume near their end
+SPARE_MIDPOINT_MIN_CHUNK = 1024  # non-final forwards at least this long get one midpoint spare (single checkpoint: stays on the CuTe path)
 
 
 @dataclass
@@ -573,11 +574,18 @@ class Executor:
         else:
             needed = n - end <= GRID or any(end <= t < end + GRID for _, t in targets)  # it stands for a not-spare point
             place(end, not needed, 0 if needed else 2)
+            # One midpoint spare: a single interior checkpoint keeps this forward on the b12x CuTe GDP path
+            # (multiple checkpoints per sequence disable it), so a shared prefix diverging mid-document resumes
+            # within ~2K tokens instead of only at chunk ends, at the cost of one CuTe checkpoint export.
+            if end - start >= SPARE_MIDPOINT_MIN_CHUNK and not any(start < q < end for q in points):
+                mid = start + ((end - start) // 2 // GRID) * GRID
+                if start < mid < end:
+                    place(mid, True, 3)
         # Dense spare grid points in the forward that ends the prompt, so a request sharing a prefix but diverging
         # before the deepest non-spare snapshot resumes near its own common prefix instead of at nothing (4K
-        # shared-prefix request: cached 0 -> 3072, TTFT 1018 -> 287 ms). Only the final forward: any interior
-        # checkpoint makes the GDP prefill kernel materialize its state every 16 tokens for that whole forward
-        # (about +6 pct cold prefill, measured), and the final forward already pays that for its last grid point.
+        # shared-prefix request: cached 0 -> 3072, TTFT 1018 -> 287 ms). Only the final forward: more than one
+        # interior checkpoint per sequence disables the b12x CuTe GDP path and the Triton fallback costs about
+        # +45 ms per 4096-token chunk (measured), while the final forward already runs it for its grid points.
         # Spares are evictable: under slot pressure they go.
         if end >= n:
             for p in range(start + SNAP_SPARE_STRIDE, end, SNAP_SPARE_STRIDE):
