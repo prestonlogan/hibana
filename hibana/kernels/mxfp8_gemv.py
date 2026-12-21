@@ -33,3 +33,15 @@ def gemv_relu2(x: torch.Tensor, qweight: torch.Tensor, scale: torch.Tensor, clam
 
 def sparse_col(x: torch.Tensor, w_col: torch.Tensor, s_col: torch.Tensor) -> torch.Tensor:
     return module().mxfp8_sparse_col(x.contiguous(), w_col, s_col)
+
+
+def gemv6(x: torch.Tensor, p6: torch.Tensor, p6_exp: torch.Tensor) -> torch.Tensor:
+    return module().mxfp6_gemv(x.contiguous(), p6, p6_exp)
+
+
+def gemv6_relu2(x: torch.Tensor, p6: torch.Tensor, p6_exp: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    return module().mxfp6_gemv_relu2(x.contiguous(), p6, p6_exp, float(clamp_scale))
+
+
+def sparse_col6(x: torch.Tensor, p6s: torch.Tensor, p6s_exp: torch.Tensor) -> torch.Tensor:
+    return module().mxfp6_sparse_col(x.contiguous(), p6s, p6s_exp)
