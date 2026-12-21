@@ -550,8 +550,8 @@ void launch_q8g32_packedB_dispatch(
   constexpr int RPB1 = 4;
 #define GO7(MM, SP, RR) q8g32_packedB_gemv_kernel<BITS, MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride)
   if (split == 3) {
-    // Trial 246: M=8 at K>=3072 uses SPLIT=1 (measured +9.2 pct interleaved at fused shape; M<=7 unchanged).
-    switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; case 5: GO7(5,3,RPB); break; case 6: GO7(6,3,RPB); break; case 7: GO7(7,3,RPB); break; case 8: GO7(8,1,RPB); break; }
+    // Trials 246/251: M=6 and M=8 at K>=3072 use SPLIT=1 (streaming +7.4/+9.2 pct at fused shape; M<=5, M=7 unchanged).
+    switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; case 5: GO7(5,3,RPB); break; case 6: GO7(6,1,RPB); break; case 7: GO7(7,3,RPB); break; case 8: GO7(8,1,RPB); break; }
   } else if (split == 2) {
     switch (M) { case 1: GO7(1,2,RPB); break; case 2: GO7(2,2,RPB); break; case 3: GO7(3,2,RPB); break; case 4: GO7(4,2,RPB); break; case 5: GO7(5,2,RPB); break; case 6: GO7(6,2,RPB); break; case 7: GO7(7,2,RPB); break; case 8: GO7(8,2,RPB); break; }
   } else {
