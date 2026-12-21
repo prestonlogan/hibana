@@ -156,17 +156,21 @@ def test_full_snapshot_cache_can_admit_without_pinning_every_slot():
 
 def test_a_chunked_prompt_keeps_one_spare_chunk_end_and_its_last_one():
     """Updated from main (main kept a chunk end every 2,048 tokens, at most 16 a prompt, and every one in the last
-    8,192): each chunk end is spare, the lock moves to it, and the next checkpoint frees the one before; the prompt's
-    last chunk end stays. An edit mid-prompt then has its KV but no snapshot below it, and its own prefill places a
-    branching point there for the next request."""
+    8,192): each chunk end is spare, the lock moves to it, and the next checkpoint frees the one before. Midpoint
+    spares (one per non-final chunk) persist, and the final forward adds its dense 512-stride spares beside its
+    last grid point. An edit mid-prompt resumes at the deepest kept snapshot below the edit, and its own prefill
+    places a branching point there for the next request."""
     ex, state, (req,) = setup(slots=24, length=10000)
+    expected = []
     for start in range(0, 10000, 2048):
         end = min(10000, start + 2048)
         forward(ex, state, req, start, end)
+        expected = [d for d in expected if d != start]  # the previous chunk end was freed
+        expected += [start + 1024, end] if end < 10000 else list(range(start + 512, end, 512))
         spare = [n.depth for n in state.cache._walk() if n.snapshot is not None and n.snapshot.spare]
-        assert spare == ([end] if end < 10000 else []) and req.lock.node.depth == (end if end < 10000 else 9984)
-    assert [n.depth for n in state.cache._walk() if n.snapshot is not None] == [9984]
+        assert spare == expected and req.lock.node.depth == (end if end < 10000 else 9984)
+    assert [n.depth for n in state.cache._walk() if n.snapshot is not None] == expected + [9984]
     state.release(req)
     edited = req.prompt_ids[:5000] + [99] * 5000  # the prompt changes mid-way
     match = state.cache.match(edited[:-1])
-    assert match.length == 0 and match.raw_length == 5000 and match.branching_seqlen == 5000
+    assert match.length == 3072 and match.raw_length == 5000 and match.branching_seqlen == 5000

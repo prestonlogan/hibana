@@ -845,7 +845,8 @@ class Executor:
         self.prefill_batch([(b, 40), (c, 70)])
         for r in (a, b, c):
             self.release(r)
-        solo_chunk = self.profile.solo_chunk_size or self.profile.chunk_size
+        profile = getattr(self, "profile", None)
+        solo_chunk = (getattr(profile, "solo_chunk_size", 0) or getattr(profile, "chunk_size", 0)) if profile else 0
         if solo_chunk > 4096:
             # A forward wider than 4096 tokens prepares new backend entries (e.g. the CuTe GDP
             # kernels cap at 4096-token buckets) that may only be built on this thread, never

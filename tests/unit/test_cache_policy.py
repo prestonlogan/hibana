@@ -327,8 +327,8 @@ def fake(n, boundary=0, branching=0, cached=True):
 
 def test_the_last_forward_snapshots_its_last_grid_point_before_the_end():
     ex = placing()
-    assert ex._checkpoint_positions(fake(1000), 0, 1000) == [(960, False)]
-    assert ex._checkpoint_positions(fake(1000), 100, 1000) == [(996, False)]  # the forward's own grid
+    assert ex._checkpoint_positions(fake(1000), 0, 1000) == [(960, False), (512, True)]
+    assert ex._checkpoint_positions(fake(1000), 100, 1000) == [(996, False), (612, True)]  # the forward's own grid
     assert ex._checkpoint_positions(fake(100), 0, 100) == [(64, False)]  # the same prompt sent again resumes there
     assert ex._checkpoint_positions(fake(65), 0, 65) == [(64, False)]
     assert ex._checkpoint_positions(fake(64), 0, 64) == []
@@ -340,21 +340,21 @@ def test_the_last_forward_snapshots_its_last_grid_point_before_the_end():
 
 def test_an_earlier_chunk_end_is_spare_unless_it_is_the_last_or_the_next_forward_cannot_place_a_point():
     ex = placing()
-    assert ex._checkpoint_positions(fake(5000), 0, 2048) == [(2048, True)]
-    assert ex._checkpoint_positions(fake(2100), 0, 2048) == [(2048, False)]  # the last forward places none of its own
-    assert ex._checkpoint_positions(fake(2200), 0, 2048) == [(2048, True)]
+    assert ex._checkpoint_positions(fake(5000), 0, 2048) == [(2048, True), (1024, True)]
+    assert ex._checkpoint_positions(fake(2100), 0, 2048) == [(2048, False), (1024, True)]  # the last forward places none of its own
+    assert ex._checkpoint_positions(fake(2200), 0, 2048) == [(2048, True), (1024, True)]
     # a message boundary or branching point in the next forward's first 64 tokens: this chunk end stands for it
-    assert ex._checkpoint_positions(fake(5000, boundary=2100), 0, 2048) == [(2048, False)]
-    assert ex._checkpoint_positions(fake(5000, branching=2048), 0, 2048) == [(2048, False)]
-    assert ex._checkpoint_positions(fake(5000, boundary=2100), 2048, 4096) == [(4096, True)]
+    assert ex._checkpoint_positions(fake(5000, boundary=2100), 0, 2048) == [(2048, False), (1024, True)]
+    assert ex._checkpoint_positions(fake(5000, branching=2048), 0, 2048) == [(2048, False), (1024, True)]
+    assert ex._checkpoint_positions(fake(5000, boundary=2100), 2048, 4096) == [(4096, True), (3072, True)]
 
 
 def test_the_message_boundary_goes_on_the_forward_grid_and_is_not_spare():
     ex = placing()
-    assert ex._checkpoint_positions(fake(1000, boundary=700), 0, 1000) == [(960, False), (640, False)]
-    assert ex._checkpoint_positions(fake(1000, boundary=980), 0, 1000) == [(960, False)]  # the same point
+    assert ex._checkpoint_positions(fake(1000, boundary=700), 0, 1000) == [(960, False), (640, False), (512, True)]
+    assert ex._checkpoint_positions(fake(1000, boundary=980), 0, 1000) == [(960, False), (512, True)]  # the same point
     assert ex._checkpoint_positions(fake(5000, boundary=3000), 2048, 4096) == [(2944, False), (4096, True)]
-    assert ex._checkpoint_positions(fake(1000, boundary=1000), 0, 1000) == [(960, False)]  # not before the end
+    assert ex._checkpoint_positions(fake(1000, boundary=1000), 0, 1000) == [(960, False), (512, True)]  # not before the end
     for bad in (-1, 1.5, "3"):
         with pytest.raises(InvalidRequest):
             SamplingParams(message_boundary=bad).validate()
@@ -365,10 +365,10 @@ def test_the_branching_point_goes_in_the_chunk_that_contains_it():
     forward, so a shared prefix longer than a chunk never got its end covered)."""
     ex = placing()
     req = fake(5800, branching=5000)
-    assert ex._checkpoint_positions(req, 0, 2048) == [(2048, True)]
-    assert ex._checkpoint_positions(req, 2048, 4096) == [(4096, True)]
-    assert ex._checkpoint_positions(req, 4096, 5800) == [(5760, False), (4992, False)]
-    assert ex._checkpoint_positions(fake(3000, branching=1500), 1000, 3000) == [(2984, False), (1448, False)]
+    assert ex._checkpoint_positions(req, 0, 2048) == [(2048, True), (1024, True)]
+    assert ex._checkpoint_positions(req, 2048, 4096) == [(4096, True), (3072, True)]
+    assert ex._checkpoint_positions(req, 4096, 5800) == [(5760, False), (4992, False), (5632, True), (5120, True), (4608, True)]
+    assert ex._checkpoint_positions(fake(3000, branching=1500), 1000, 3000) == [(2984, False), (1448, False), (2536, True), (2024, True), (1512, True)]
 
 
 def test_a_branching_point_lets_the_next_request_sharing_the_prefix_resume_there():
@@ -376,12 +376,12 @@ def test_a_branching_point_lets_the_next_request_sharing_the_prefix_resume_there
     x = draw(random.Random("x"), 3000)
     run_turn(h, x)
     assert h.ex.cache.full_reprefills == 0
-    y = run_turn(h, x[:1500] + draw(random.Random("y"), 1000))  # shares 1500 tokens, no snapshot among them
-    assert y.resume == 0 and h.ex.cache.full_reprefills == 1  # the tree held its KV but nothing to resume from
+    y = run_turn(h, x[:1500] + draw(random.Random("y"), 1000))  # shares 1500 tokens; the chunk midpoint (1024) is the deepest snapshot
+    assert y.resume == 1024 and h.ex.cache.full_reprefills == 0
     branch = h.ex.cache.node_at(x[:1472])
     assert branch is not None and not branch.snapshot.spare and branch.snapshot.auxiliary
     z = run_turn(h, x[:1500] + draw(random.Random("z"), 500))
-    assert z.resume == 1472 and z.drafter == "hit" and h.ex.cache.full_reprefills == 1
+    assert z.resume == 1472 and z.drafter == "hit" and h.ex.cache.full_reprefills == 0
     assert h.ex.cache.branching_resumes == 1 and h.ex.cache_stats()["branching_resumes"] == 1
 
 
@@ -493,7 +493,7 @@ def test_cache_stats_report_locks_snapshots_evictions_pruning_and_draft_resumes(
     req = h.ex.admit(prompt + draw(random.Random("locked"), 100), SamplingParams(max_new_tokens=4, ignore_eos=True))
     stats = h.ex.cache_stats()
     assert stats["locks"] == {"total": 1, "request": 1}
-    assert set(stats["snapshots"]) == {"spare", "not_spare"} and stats["snapshots"]["spare"] == 2  # the reply ends
+    assert set(stats["snapshots"]) == {"spare", "not_spare"} and stats["snapshots"]["spare"] == 3  # the reply ends, a chunk end, a dense final spare
     assert stats["draft_resumes"] == {"hits": 1, "fallbacks": 0}
     assert {"evicted", "pruned", "full_reprefills", "branching_resumes"} <= set(stats)
     assert stats["evictable"]["snapshots_protected"] == 1 and stats["evictable"]["kv_tokens_protected"] == req.prefix_len

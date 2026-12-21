@@ -207,13 +207,14 @@ def test_mtp_bonus_and_cached_prefix_never_read_unwritten_draft_kv(monkeypatch):
 
 
 def test_prefill_checkpoints_align_to_each_forward_not_absolute_positions(monkeypatch):
-    """Updated from main (placement): the forward that ends a prompt places one snapshot, its last chunk end, the last
-    point of its own 64-token grid before the end (main also placed a 2,048-token grid)."""
+    """Updated from main (placement): the forward that ends a prompt places its last chunk end, the last point of
+    its own 64-token grid before the end, plus dense evictable spares every 512 tokens (main also placed a
+    2,048-token grid)."""
     ex = tiny_executor(monkeypatch, cache=True)
     req = SimpleNamespace(prefill_len=2172, branching_seqlen=0, cache_enabled=True, cacheable=True, params=SamplingParams())
     assert ex._checkpoint_positions(req, 1910, 2172) == [(2166, False)]
-    assert ex._checkpoint_positions(req, 0, 2172) == [(2112, False)]
+    assert ex._checkpoint_positions(req, 0, 2172) == [(2112, False), (2048, True), (1536, True), (1024, True), (512, True)]
     for start in range(1900, 2050):
         positions = [p for p, _ in ex._checkpoint_positions(req, start, 2172)]
         assert all(start < p < 2172 and (p - start) % 64 == 0 for p in positions)
-        assert not positions or 2172 - positions[-1] <= 64
+        assert not positions or 2172 - max(positions) <= 64
