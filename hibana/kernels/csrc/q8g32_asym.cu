@@ -370,25 +370,30 @@ std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym(torch::Tensor w) {
   return pack_q8g32_asym_t<255>(w);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym6(torch::Tensor w) {
+  return pack_q8g32_asym_t<63>(w);
+}
+
 std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym7(torch::Tensor w) {
   return pack_q8g32_asym_t<127>(w);
 }
 
-template <int I>
-__device__ __forceinline__ void ex7(const uint32_t (&qw)[7], float (&wf)[32]) {
-  constexpr int bitpos = 7 * I;
+template <int BITS, int I>
+__device__ __forceinline__ void exB(const uint32_t (&qw)[BITS], float (&wf)[32]) {
+  constexpr int bitpos = BITS * I;
   constexpr int word = bitpos / 32;
   constexpr int off = bitpos % 32;
-  uint32_t code = (qw[word] >> off) & 127u;
-  if constexpr (off > 25) code |= (qw[word + 1] << (32 - off)) & 127u;
+  constexpr uint32_t mask = (1u << BITS) - 1u;
+  uint32_t code = (qw[word] >> off) & mask;
+  if constexpr (off > 32 - BITS) code |= (qw[word + 1] << (32 - off)) & mask;
   wf[I] = static_cast<float>(code);
-  if constexpr (I < 31) ex7<I + 1>(qw, wf);
+  if constexpr (I < 31) exB<BITS, I + 1>(qw, wf);
 }
 
-// Packed-7 GEMV: identical accumulation order to q8g32_asym_gemv_kernel (proc structure),
-// codes bit-packed 7-bit (28 bytes per 32-group) instead of uint8.
-template <int M, int SPLIT, int RPB>
-__global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packed7_gemv_kernel(
+// Packed-B GEMV: identical accumulation order to q8g32_asym_gemv_kernel (proc structure),
+// codes bit-packed B bits (4*B bytes per 32-group) instead of uint8.
+template <int BITS, int M, int SPLIT, int RPB>
+__global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ q7,
     const __half2* __restrict__ sz,
@@ -402,19 +407,19 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packed7_gemv_kernel(
   if (row >= N) return;
 
   const int n_grp = K >> 5;
-  const uint8_t* q_row = q7 + static_cast<int64_t>(row) * (n_grp * 28);
+  const uint8_t* q_row = q7 + static_cast<int64_t>(row) * (n_grp * (BITS * 4));
   const __half2* sz_row = sz + static_cast<int64_t>(row) * n_grp;
 
   float acc[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) acc[m] = 0.f;
 
-  auto proc = [&](int g, const uint32_t (&qw)[7], __half2 szv) {
+  auto proc = [&](int g, const uint32_t (&qw)[BITS], __half2 szv) {
     const float2 szf = __half22float2(szv);
     const float s = szf.x;
     const float z = szf.y;
     float wf[32];
-    ex7<0>(qw, wf);
+    exB<BITS, 0>(qw, wf);
     float dot[M];
     float sumx[M];
 #pragma unroll
@@ -442,19 +447,19 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packed7_gemv_kernel(
   const int step = 32 * SPLIT;
   int g = sp * 32 + lane;
   for (; g + step < n_grp; g += 2 * step) {
-    uint32_t qw0[7], qw1[7];
-    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * 28);
-    const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * 28);
+    uint32_t qw0[BITS], qw1[BITS];
+    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * (BITS * 4));
+    const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * (BITS * 4));
 #pragma unroll
-    for (int j = 0; j < 7; ++j) { qw0[j] = __ldcs(p0 + j); qw1[j] = __ldcs(p1 + j); }
+    for (int j = 0; j < BITS; ++j) { qw0[j] = __ldcs(p0 + j); qw1[j] = __ldcs(p1 + j); }
     proc(g, qw0, __ldg(sz_row + g));
     proc(g + step, qw1, __ldg(sz_row + g + step));
   }
   for (; g < n_grp; g += step) {
-    uint32_t qw0[7];
-    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * 28);
+    uint32_t qw0[BITS];
+    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * (BITS * 4));
 #pragma unroll
-    for (int j = 0; j < 7; ++j) qw0[j] = __ldcs(p0 + j);
+    for (int j = 0; j < BITS; ++j) qw0[j] = __ldcs(p0 + j);
     proc(g, qw0, __ldg(sz_row + g));
   }
 
@@ -485,13 +490,14 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packed7_gemv_kernel(
   }
 }
 
-void launch_q8g32_packed7_dispatch(
+template <int BITS>
+void launch_q8g32_packedB_dispatch(
     const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp, __nv_bfloat16* op,
     int M, int N, int K, int out_stride, cudaStream_t st) {
   const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
   constexpr int RPB = 2;
   constexpr int RPB1 = 4;
-#define GO7(MM, SP, RR) q8g32_packed7_gemv_kernel<MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride)
+#define GO7(MM, SP, RR) q8g32_packedB_gemv_kernel<BITS, MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride)
   if (split == 3) {
     switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; }
   } else if (split == 2) {
@@ -509,8 +515,37 @@ torch::Tensor q8g32_packed7_gemv(torch::Tensor x, torch::Tensor q7, torch::Tenso
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  launch_q8g32_packed7_dispatch(xp, q7.data_ptr<uint8_t>(),
+  launch_q8g32_packedB_dispatch<7>(xp, q7.data_ptr<uint8_t>(),
                                 reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor q8g32_packed6_gemv(torch::Tensor x, torch::Tensor q6, torch::Tensor sz) {
+  const int M = x.size(0), K = x.size(1), N = q6.size(0);
+  TORCH_CHECK(M >= 1 && M <= 4, "packed6 gemv supports M<=4");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packedB_dispatch<6>(xp, q6.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor q8g32_packed6_gemv_with_bf16_tail(
+    torch::Tensor x, torch::Tensor q6, torch::Tensor sz, torch::Tensor w_tail) {
+  const int M = x.size(0), K = x.size(1), N = q6.size(0), N_tail = w_tail.size(0);
+  TORCH_CHECK(M >= 1 && M <= 4, "packed6 gemv supports M<=4");
+  const int N_tot = N + N_tail;
+  auto out = torch::empty({M, N_tot}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packedB_dispatch<6>(xp, q6.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st);
+  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -524,7 +559,7 @@ torch::Tensor q8g32_packed7_gemv_with_bf16_tail(
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  launch_q8g32_packed7_dispatch(xp, q7.data_ptr<uint8_t>(),
+  launch_q8g32_packedB_dispatch<7>(xp, q7.data_ptr<uint8_t>(),
                                 reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st);
   launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -574,6 +609,9 @@ torch::Tensor q8g32_asym_gemv_with_bf16_tail(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_q8g32_asym", &pack_q8g32_asym);
   m.def("pack_q8g32_asym7", &pack_q8g32_asym7);
+  m.def("pack_q8g32_asym6", &pack_q8g32_asym6);
+  m.def("q8g32_packed6_gemv", &q8g32_packed6_gemv);
+  m.def("q8g32_packed6_gemv_with_bf16_tail", &q8g32_packed6_gemv_with_bf16_tail);
   m.def("q8g32_asym_gemv", &q8g32_asym_gemv);
   m.def("q8g32_asym_gemv_with_bf16_tail", &q8g32_asym_gemv_with_bf16_tail);
   m.def("q8g32_packed7_gemv", &q8g32_packed7_gemv);
