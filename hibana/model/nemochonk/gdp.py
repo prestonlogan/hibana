@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 
 import torch
+
+_GDP_SEL_MASKS = [None]  # Trial 236: lazily loaded sensitivity masks (results/gdp_sel_masks.npz)
 import triton
 import triton.language as tl
 
@@ -103,6 +105,26 @@ class NemochonkGDP:
             # Trial 192: prefill-only MXFP8 twins (decode paths untouched); quality-matched.
             self.wqkv_gate.mxfp8_twin = MxFp8Linear.from_bf16(self.wqkv_gate.weight)
             self.wo.mxfp8_twin = MxFp8Linear.from_bf16(self.wo.weight)
+        if not gdp_mxfp8 and os.environ.get("HIBANA_NEMOCHONK_Q8_MIXED5", "0") == "1":
+            # Trial 236: sensitivity-selective mixed levels on wqkv_gate (bottom-40% rows at 5 bits).
+            import numpy as _np
+            from hibana.kernels import q8g32_asym as _qa
+            _masks = _GDP_SEL_MASKS[0]
+            if _masks is None:
+                _masks = _np.load("/workspace/nemochonk/results/gdp_sel_masks.npz")
+                _GDP_SEL_MASKS[0] = _masks
+            _sel = torch.from_numpy(_np.unpackbits(_masks[str(self.layer_id)])[:18432].astype(bool)).to(device)
+            _lin = self.wqkv_gate
+            _Wmain = _lin.weight[: _lin.q8asym.q.shape[0]]
+            _c6, _sz6 = _qa.module().pack_q8g32_asym6(_Wmain.contiguous())
+            _c5, _sz5 = _qa.module().pack_q8g32_asym5(_Wmain.contiguous())
+            _top = torch.nonzero(~_sel).flatten()
+            _bot = torch.nonzero(_sel).flatten()
+            _lin.q8asym.mp6 = _qa._packB_bytes(_c6[_top], 6)
+            _lin.q8asym.msz6 = _sz6[_top]
+            _lin.q8asym.mp5 = _qa._packB_bytes(_c5[_bot], 5)
+            _lin.q8asym.msz5 = _sz5[_bot]
+            _lin.q8asym.perm = torch.cat([_top, _bot])
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 

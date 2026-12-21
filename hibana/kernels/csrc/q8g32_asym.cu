@@ -370,6 +370,10 @@ std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym(torch::Tensor w) {
   return pack_q8g32_asym_t<255>(w);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym5(torch::Tensor w) {
+  return pack_q8g32_asym_t<31>(w);
+}
+
 std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym6(torch::Tensor w) {
   return pack_q8g32_asym_t<63>(w);
 }
@@ -521,6 +525,19 @@ torch::Tensor q8g32_packed7_gemv(torch::Tensor x, torch::Tensor q7, torch::Tenso
   return out;
 }
 
+torch::Tensor q8g32_packed5_gemv(torch::Tensor x, torch::Tensor q5, torch::Tensor sz) {
+  const int M = x.size(0), K = x.size(1), N = q5.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "packed5 gemv supports M<=8");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packedB_dispatch<5>(xp, q5.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor q8g32_packed6_gemv(torch::Tensor x, torch::Tensor q6, torch::Tensor sz) {
   const int M = x.size(0), K = x.size(1), N = q6.size(0);
   TORCH_CHECK(M >= 1 && M <= 8, "packed6 gemv supports M<=8");
@@ -610,6 +627,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_q8g32_asym", &pack_q8g32_asym);
   m.def("pack_q8g32_asym7", &pack_q8g32_asym7);
   m.def("pack_q8g32_asym6", &pack_q8g32_asym6);
+  m.def("pack_q8g32_asym5", &pack_q8g32_asym5);
+  m.def("q8g32_packed5_gemv", &q8g32_packed5_gemv);
   m.def("q8g32_packed6_gemv", &q8g32_packed6_gemv);
   m.def("q8g32_packed6_gemv_with_bf16_tail", &q8g32_packed6_gemv_with_bf16_tail);
   m.def("q8g32_asym_gemv", &q8g32_asym_gemv);

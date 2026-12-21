@@ -50,6 +50,11 @@ class Q8G32Asym:
     sz7: torch.Tensor | None = None   # float16 [N_main, K // 32, 2] for p7 codes
     p6: torch.Tensor | None = None    # packed-6 bytes [N_main, K*6/8] (Trial 209, env-gated, takes precedence over p7)
     sz6: torch.Tensor | None = None
+    mp6: torch.Tensor | None = None   # Trial 236 mixed: packed-6 bytes for the top-60% sensitivity rows
+    msz6: torch.Tensor | None = None
+    mp5: torch.Tensor | None = None   # Trial 236 mixed: packed-5 bytes for the bottom-40% rows
+    msz5: torch.Tensor | None = None
+    perm: torch.Tensor | None = None  # Trial 236 mixed: computed-row -> original row index map
 
     @property
     def out_features(self) -> int:
@@ -62,6 +67,8 @@ class Q8G32Asym:
             b += self.p7.numel() + self.sz7.numel() * 2
         if self.p6 is not None:
             b += self.p6.numel() + self.sz6.numel() * 2
+        if self.mp6 is not None:
+            b += self.mp6.numel() + self.msz6.numel() * 2 + self.mp5.numel() + self.msz5.numel() * 2
         return b
 
 
@@ -90,6 +97,16 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
 
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
+    if q8.mp6 is not None and 1 <= xc.shape[0] <= 8:
+        # Trial 236 mixed-level: packed-6 rows + packed-5 rows, permuted back; tail via F.linear.
+        o6 = module().q8g32_packed6_gemv(xc, q8.mp6, q8.msz6)
+        o5 = module().q8g32_packed5_gemv(xc, q8.mp5, q8.msz5)
+        main = torch.cat([o6, o5], dim=1)
+        out = torch.empty((xc.shape[0], main.shape[1]), dtype=xc.dtype, device=xc.device)
+        out.index_copy_(1, q8.perm, main)
+        if q8.w_tail is not None:
+            return torch.cat([out, torch.nn.functional.linear(xc, q8.w_tail)], dim=1)
+        return out
     if q8.p6 is not None and 1 <= xc.shape[0] <= 8:
         if q8.w_tail is not None:
             return module().q8g32_packed6_gemv_with_bf16_tail(xc, q8.p6, q8.sz6, q8.w_tail)
