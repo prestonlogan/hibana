@@ -40,17 +40,24 @@ def test_one_lock_per_request_through_admission_every_chunk_decode_retraction_an
     h = harness(slots=24, max_batch=4)
     cache = h.ex.cache
     first = first_turn(h, "one-lock")
-    assert not cache.locks() and spare_snapshots(cache) == [721]  # its reply end
+    assert not cache.locks() and spare_snapshots(cache) == [512, 721]  # a dense final-forward spare, its reply end
     prompt = first.prompt_ids + draw(random.Random("one-lock-2"), 5000)  # resumes at the first prompt's last chunk end
     req = h.ex.admit(prompt, PARAMS)
     assert req.prefix_len == 640 and req.lock.node is req.match.node and locked(cache, [req]) == 1
     n, depths = req.prefill_len, []
+    mids, final_spares = [], []
     while not req.prefill_done:
+        chunk_start = depths[-1] if depths else req.prefix_len
         h.ex.prefill(req, max_tokens=2048)
         depths.append(depth(req))
         assert locked(cache, [req]) == 1 and req.lock.node.state_lock_ref == 1 and not req.private
         own = [depths[-1]] if req.lock.node.snapshot.spare else []
-        assert spare_snapshots(cache) == sorted(own + [721]), "one spare chunk end of its own: its lock's"
+        if req.prefill_done:
+            final_spares = list(range(chunk_start + 512, n, 512))
+        else:
+            mids.append(chunk_start + 1024)
+        assert spare_snapshots(cache) == sorted(own + mids + final_spares + [512, 721]), "its lock's chunk end, "
+        "the chunk midpoints (which persist), and the first turn's spares"
         h.ex.state.check()
     # every chunk moved the lock: its chunk end (2688, 4736), then the last chunk end in the last forward
     assert depths == [2688, 4736, last_chunk_end(n, 4736)] and not req.private
@@ -136,7 +143,7 @@ def test_a_chunked_prompt_moves_its_lock_per_chunk_and_keeps_one_spare_chunk_end
     while not req.prefill_done:
         h.ex.prefill(req, max_tokens=2048)
         seen.append(depth(req))
-        assert len(spare_snapshots(cache)) <= 1
+        assert sum(1 for d in spare_snapshots(cache) if d % 2048 == 0) <= 1  # one spare chunk end; midpoints persist
         if len(seen) == 2:  # retracted mid-prefill: the retry resumes at its spare chunk end, no longer spare then
             h.ex.retract(req)
             h.ex.admit(req.prompt_ids, req.params, req)
@@ -240,13 +247,14 @@ def test_window_pool_resumes_where_the_shared_pool_does():
 
 
 def test_a_branching_point_takes_the_requests_window_pages():
-    """B shares A's first 2,000 tokens, where A left no snapshot: B prefills them again, snapshots at the branching
-    point, and its copies of the window before it become the tree's; C then resumes there."""
+    """B shares A's first 2,000 tokens, where A left only midpoint snapshots: B resumes at the deepest one
+    (1,536), prefills the rest, snapshots at the branching point, and its copies of the window before it
+    become the tree's; C then resumes there."""
     h = windowed(slots=24, max_batch=4, window_pages=24 * WINDOW + 8192)
     rng = random.Random("branch")
     a = draw(rng, 3000)
     run_turn(h, a)
-    assert run_turn(h, a[:2000] + draw(rng, 900)).resume == 0 and h.ex.kv_pool.moves >= WINDOW - 64
+    assert run_turn(h, a[:2000] + draw(rng, 900)).resume == 1536 and h.ex.kv_pool.moves == 64  # only the re-prefilled tail copies window pages
     assert 2000 - 64 < run_turn(h, a[:2000] + draw(rng, 400)).resume <= 2000
     h.ex.state.check()
 
