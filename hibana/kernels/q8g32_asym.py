@@ -24,12 +24,25 @@ def module():
     return load(name=f"hibana_q8g32_asym_{rev}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
+def _pack7_bytes(codes: torch.Tensor) -> torch.Tensor:
+    """Bit-pack uint8 codes (<=127) [N, K] into 7-bit stream bytes [N, K*7/8] (8 codes per 7 bytes)."""
+    n, k = codes.shape
+    c = codes.view(n, k // 8, 8).to(torch.int64)
+    acc = torch.zeros_like(c[..., 0])
+    for i in range(8):
+        acc = acc | (c[..., i] << (7 * i))
+    b = acc.view(torch.uint8).view(n, k // 8, 8)
+    return b[..., :7].reshape(n, k * 7 // 8).contiguous()
+
+
 @dataclass
 class Q8G32Asym:
     q: torch.Tensor               # uint8 [N_main, K]
     sz: torch.Tensor              # float16 [N_main, K // 32, 2]
     w_tail: torch.Tensor | None   # bfloat16 [N_tail, K] or None
     in_features: int
+    p7: torch.Tensor | None = None    # packed-7 bytes [N_main, K*7/8] (Trial 206, env-gated)
+    sz7: torch.Tensor | None = None   # float16 [N_main, K // 32, 2] for p7 codes
 
     @property
     def out_features(self) -> int:
@@ -37,7 +50,10 @@ class Q8G32Asym:
 
     @property
     def bytes(self) -> int:
-        return self.q.numel() + self.sz.numel() * 2 + (self.w_tail.numel() * 2 if self.w_tail is not None else 0)
+        b = self.q.numel() + self.sz.numel() * 2 + (self.w_tail.numel() * 2 if self.w_tail is not None else 0)
+        if self.p7 is not None:
+            b += self.p7.numel() + self.sz7.numel() * 2
+        return b
 
 
 def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
@@ -51,11 +67,20 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
         w_main = weight.contiguous()
         w_tail = None
     q, sz = module().pack_q8g32_asym(w_main)
-    return Q8G32Asym(q, sz, w_tail, k)
+    obj = Q8G32Asym(q, sz, w_tail, k)
+    if os.environ.get("HIBANA_NEMOCHONK_Q8_7BIT", "0") == "1":
+        codes7, sz7 = module().pack_q8g32_asym7(w_main)
+        obj.p7 = _pack7_bytes(codes7)
+        obj.sz7 = sz7
+    return obj
 
 
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
+    if q8.p7 is not None and 1 <= xc.shape[0] <= 4:
+        if q8.w_tail is not None:
+            return module().q8g32_packed7_gemv_with_bf16_tail(xc, q8.p7, q8.sz7, q8.w_tail)
+        return module().q8g32_packed7_gemv(xc, q8.p7, q8.sz7)
     if q8.w_tail is not None:
         return module().q8g32_asym_gemv_with_bf16_tail(xc, q8.q, q8.sz, q8.w_tail)
     return module().q8g32_asym_gemv(xc, q8.q, q8.sz)

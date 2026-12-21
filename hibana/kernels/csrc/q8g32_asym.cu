@@ -15,7 +15,8 @@
 
 namespace {
 
-__global__ __launch_bounds__(256) void pack_q8g32_asym_kernel(
+template <int LEVELS>
+__global__ __launch_bounds__(256) void pack_q8g32_asym_kernel_t(
     const __nv_bfloat16* __restrict__ w, uint8_t* __restrict__ q, __half2* __restrict__ sz, int N, int K) {
   const int g_idx = blockIdx.x * 8 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -31,10 +32,10 @@ __global__ __launch_bounds__(256) void pack_q8g32_asym_kernel(
   const __half zp_h = __float2half(wmin);
   const float zp_f = __half2float(zp_h);
   const float span = fmaxf(wmax - zp_f, 1e-8f);
-  const __half s_h = __float2half(span / 255.0f);
+  const __half s_h = __float2half(span / static_cast<float>(LEVELS));
   const float s_f = fmaxf(__half2float(s_h), 1e-8f);
   int qi = __float2int_rn((v - zp_f) / s_f);
-  qi = qi < 0 ? 0 : (qi > 255 ? 255 : qi);
+  qi = qi < 0 ? 0 : (qi > LEVELS ? LEVELS : qi);
   q[static_cast<int64_t>(g_idx) * 32 + lane] = static_cast<uint8_t>(qi);
   if (lane == 0) sz[g_idx] = __halves2half2(s_h, zp_h);
 }
@@ -349,7 +350,8 @@ void launch_bf16_tail(
   }
 }
 
-std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym(torch::Tensor w) {
+template <int LEVELS>
+std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym_t(torch::Tensor w) {
   TORCH_CHECK(w.is_cuda() && w.dtype() == torch::kBFloat16 && w.dim() == 2);
   const int N = w.size(0), K = w.size(1);
   TORCH_CHECK(K % 32 == 0);
@@ -357,11 +359,176 @@ std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym(torch::Tensor w) {
   auto q = torch::empty({N, K}, w.options().dtype(torch::kUInt8));
   auto sz = torch::empty({N, K / 32, 2}, w.options().dtype(torch::kFloat16));
   const int total_g = N * (K / 32);
-  pack_q8g32_asym_kernel<<<(total_g + 7) / 8, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  pack_q8g32_asym_kernel_t<LEVELS><<<(total_g + 7) / 8, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr<at::BFloat16>()),
       q.data_ptr<uint8_t>(), reinterpret_cast<__half2*>(sz.data_ptr<at::Half>()), N, K);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {q, sz};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym(torch::Tensor w) {
+  return pack_q8g32_asym_t<255>(w);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> pack_q8g32_asym7(torch::Tensor w) {
+  return pack_q8g32_asym_t<127>(w);
+}
+
+template <int I>
+__device__ __forceinline__ void ex7(const uint32_t (&qw)[7], float (&wf)[32]) {
+  constexpr int bitpos = 7 * I;
+  constexpr int word = bitpos / 32;
+  constexpr int off = bitpos % 32;
+  uint32_t code = (qw[word] >> off) & 127u;
+  if constexpr (off > 25) code |= (qw[word + 1] << (32 - off)) & 127u;
+  wf[I] = static_cast<float>(code);
+  if constexpr (I < 31) ex7<I + 1>(qw, wf);
+}
+
+// Packed-7 GEMV: identical accumulation order to q8g32_asym_gemv_kernel (proc structure),
+// codes bit-packed 7-bit (28 bytes per 32-group) instead of uint8.
+template <int M, int SPLIT, int RPB>
+__global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packed7_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ q7,
+    const __half2* __restrict__ sz,
+    __nv_bfloat16* __restrict__ out,
+    int N, int K, int out_stride) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int lrow = warp / SPLIT;
+  const int sp = warp % SPLIT;
+  const int row = blockIdx.x * RPB + lrow;
+  if (row >= N) return;
+
+  const int n_grp = K >> 5;
+  const uint8_t* q_row = q7 + static_cast<int64_t>(row) * (n_grp * 28);
+  const __half2* sz_row = sz + static_cast<int64_t>(row) * n_grp;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  auto proc = [&](int g, const uint32_t (&qw)[7], __half2 szv) {
+    const float2 szf = __half22float2(szv);
+    const float s = szf.x;
+    const float z = szf.y;
+    float wf[32];
+    ex7<0>(qw, wf);
+    float dot[M];
+    float sumx[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) { dot[m] = 0.f; sumx[m] = 0.f; }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float* w8 = &wf[k * 8];
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K) + (g << 2) + k);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const float2 f0 = __bfloat1622float2(x2[0]);
+        const float2 f1 = __bfloat1622float2(x2[1]);
+        const float2 f2 = __bfloat1622float2(x2[2]);
+        const float2 f3 = __bfloat1622float2(x2[3]);
+        sumx[m] += ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y));
+        dot[m] = fmaf(f0.x, w8[0], fmaf(f0.y, w8[1], fmaf(f1.x, w8[2], fmaf(f1.y, w8[3],
+                 fmaf(f2.x, w8[4], fmaf(f2.y, w8[5], fmaf(f3.x, w8[6], fmaf(f3.y, w8[7], dot[m]))))))));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = fmaf(dot[m], s, fmaf(sumx[m], z, acc[m]));
+  };
+
+  const int step = 32 * SPLIT;
+  int g = sp * 32 + lane;
+  for (; g + step < n_grp; g += 2 * step) {
+    uint32_t qw0[7], qw1[7];
+    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * 28);
+    const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * 28);
+#pragma unroll
+    for (int j = 0; j < 7; ++j) { qw0[j] = __ldcs(p0 + j); qw1[j] = __ldcs(p1 + j); }
+    proc(g, qw0, __ldg(sz_row + g));
+    proc(g + step, qw1, __ldg(sz_row + g + step));
+  }
+  for (; g < n_grp; g += step) {
+    uint32_t qw0[7];
+    const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * 28);
+#pragma unroll
+    for (int j = 0; j < 7; ++j) qw0[j] = __ldcs(p0 + j);
+    proc(g, qw0, __ldg(sz_row + g));
+  }
+
+  if constexpr (SPLIT == 1) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      float val = acc[m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+      if (lane == 0) out[static_cast<int64_t>(m) * out_stride + row] = __float2bfloat16(val);
+    }
+  } else {
+    __shared__ float partial[RPB][SPLIT][M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      float val = acc[m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+      if (lane == 0) partial[lrow][sp][m] = val;
+    }
+    __syncthreads();
+    if (sp == 0 && lane < M) {
+      float sum = 0.f;
+#pragma unroll
+      for (int p = 0; p < SPLIT; ++p) sum += partial[lrow][p][lane];
+      out[static_cast<int64_t>(lane) * out_stride + row] = __float2bfloat16(sum);
+    }
+  }
+}
+
+void launch_q8g32_packed7_dispatch(
+    const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp, __nv_bfloat16* op,
+    int M, int N, int K, int out_stride, cudaStream_t st) {
+  const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
+  constexpr int RPB = 2;
+  constexpr int RPB1 = 4;
+#define GO7(MM, SP, RR) q8g32_packed7_gemv_kernel<MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride)
+  if (split == 3) {
+    switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; }
+  } else if (split == 2) {
+    switch (M) { case 1: GO7(1,2,RPB); break; case 2: GO7(2,2,RPB); break; case 3: GO7(3,2,RPB); break; case 4: GO7(4,2,RPB); break; }
+  } else {
+    switch (M) { case 1: GO7(1,1,RPB1); break; case 2: GO7(2,1,RPB1); break; case 3: GO7(3,1,RPB1); break; case 4: GO7(4,1,RPB1); break; }
+  }
+#undef GO7
+}
+
+torch::Tensor q8g32_packed7_gemv(torch::Tensor x, torch::Tensor q7, torch::Tensor sz) {
+  const int M = x.size(0), K = x.size(1), N = q7.size(0);
+  TORCH_CHECK(M >= 1 && M <= 4, "packed7 gemv supports M<=4");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packed7_dispatch(xp, q7.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor q8g32_packed7_gemv_with_bf16_tail(
+    torch::Tensor x, torch::Tensor q7, torch::Tensor sz, torch::Tensor w_tail) {
+  const int M = x.size(0), K = x.size(1), N = q7.size(0), N_tail = w_tail.size(0);
+  TORCH_CHECK(M >= 1 && M <= 4, "packed7 gemv supports M<=4");
+  const int N_tot = N + N_tail;
+  auto out = torch::empty({M, N_tot}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packed7_dispatch(xp, q7.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st);
+  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 torch::Tensor q8g32_asym_gemv(torch::Tensor x, torch::Tensor q, torch::Tensor sz) {
@@ -406,6 +573,9 @@ torch::Tensor q8g32_asym_gemv_with_bf16_tail(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_q8g32_asym", &pack_q8g32_asym);
+  m.def("pack_q8g32_asym7", &pack_q8g32_asym7);
   m.def("q8g32_asym_gemv", &q8g32_asym_gemv);
   m.def("q8g32_asym_gemv_with_bf16_tail", &q8g32_asym_gemv_with_bf16_tail);
+  m.def("q8g32_packed7_gemv", &q8g32_packed7_gemv);
+  m.def("q8g32_packed7_gemv_with_bf16_tail", &q8g32_packed7_gemv_with_bf16_tail);
 }
