@@ -147,10 +147,16 @@ def _get_mxfp8_plan(in_features: int, out_features: int, device: torch.device):
         require_prepared(plan, "gemm.blockscaled_precision", device)
         out_plan = blockscaled.plan(query_out)
         require_prepared(out_plan, "gemm.blockscaled_precision", device)
+        query8192 = blockscaled.BlockscaledQuery(  # Trial 290: single-call auto plan for 4096 < m <= 8192
+            recipe="mxfp8", num_tokens=8192, in_features=in_features,
+            padded_in_features=in_features, out_features=out_features, activation_mode="auto",
+        )
+        out_plan8192 = blockscaled.plan(query8192)
+        require_prepared(out_plan8192, "gemm.blockscaled_precision", device)
     finally:
         log.setLevel(prev)
-    _PLAN_CACHE[key] = (plan, tuned, out_plan)
-    return plan, tuned, out_plan
+    _PLAN_CACHE[key] = (plan, tuned, out_plan, out_plan8192)
+    return plan, tuned, out_plan, out_plan8192
 
 
 class MxFp8Linear:
@@ -161,7 +167,7 @@ class MxFp8Linear:
         self.qweight = qweight.contiguous()
         self.scale = e8m0_scale.contiguous()
         self.packed = pack_weight(self.qweight, self.scale, recipe="mxfp8")
-        self.plan, self.tuned, self.out_plan = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
+        self.plan, self.tuned, self.out_plan, self.out_plan8192 = _get_mxfp8_plan(self.qweight.shape[1], self.qweight.shape[0], self.qweight.device)
         self.shard = shard
         self.w3 = None
         self.w_col: torch.Tensor | None = None
@@ -280,6 +286,8 @@ class MxFp8Linear:
             return out.reshape(*x.shape[:-1], self.out_features)
         if m <= _CAPACITY:
             out = blockscaled.mm(flat, self.packed, plan=self.tuned.get(m, self.plan))
+        elif m <= 8192:  # Trial 290: single 8192-capacity call (bitwise vs the 2x4096 chunk loop)
+            out = blockscaled.mm(flat, self.packed, plan=self.out_plan8192)
         else:
             out = torch.empty((m, self.out_features), dtype=x.dtype, device=x.device)
             for i in range(0, m, _CAPACITY):
