@@ -133,7 +133,7 @@ def test_plan_rows_follow_the_graphs():
     from types import SimpleNamespace
 
     from hibana.model.bolt.linear import graph_rows
-    assert graph_rows(SimpleNamespace(max_batch=4, spec="7", spec_depths=None)) == (1, 2, 4, 7, 8, 14, 16, 28, 32)
+    assert graph_rows(SimpleNamespace(max_batch=4, spec="7", spec_depths=None)) == (1, 2, 3, 4, 7, 8, 14, 16, 21, 24, 28, 32)
     assert graph_rows(SimpleNamespace(max_batch=1, spec="auto", spec_depths="")) == tuple(range(1, 10))
     assert 6 in graph_rows(SimpleNamespace(max_batch=2, spec="7", spec_depths="2:2"))
 
