@@ -220,10 +220,10 @@ class NemochonkIndexer:
                 b = min(a + sub_chunk, t)
                 rows = b - a
                 sc = sc_buf[:rows]
-                _dsa_score_prefill_fused_kernel[(triton.cdiv(k_len, 128),)](
+                _dsa_score_prefill_fused_kernel[(triton.cdiv(k_len, 64),)](  # Trial 322: BN=64 measured +28 pct on captured call
                     q_fp8[a:b], w_scaled[a:b], k_fp8, ks_f, pos_i32[a:b], sc,
                     q_fp8.stride(0), q_fp8.stride(1), w_scaled.stride(0), k_fp8.stride(0), sc.stride(0),
-                    rows, k_len, BM=64, BN=128, D=128, num_warps=8, num_stages=2,
+                    rows, k_len, BM=64, BN=64, D=128, num_warps=8, num_stages=2,
                 )
                 top_vals, top_pos = sc.topk(k_sel_eff, dim=-1, sorted=False)
                 valid = top_vals > float("-inf")
