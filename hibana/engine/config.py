@@ -261,7 +261,7 @@ class EngineConfig:
             spec_long_context=int(_str(e, "HIBANA_SPEC_LONG_CONTEXT") or 8192),
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
-            copy_draft=_flag(e, "HIBANA_COPY_DRAFT"),
+            copy_draft=_flag(e, "HIBANA_COPY_DRAFT", True),
             copy_min_key=_positive(e, "HIBANA_COPY_MIN_KEY", 6),
             copy_depth=_flag(e, "HIBANA_COPY_DEPTH"),
             draft_dir=_str(e, "HIBANA_DRAFT"),

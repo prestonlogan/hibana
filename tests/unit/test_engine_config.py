@@ -12,6 +12,14 @@ def test_defaults_match_the_old_module_defaults():
     assert (c.flashnext_trunk, c.draft_head, c.draft_head_rescore, c.draft_vocab) == ("fp8", "fp8", 8, 0)
     assert (c.accept_default, c.qsa_sparse_graphs, c.ssd_gib, c.traces_max_mib) == ("off", True, 200.0, 32768)
     assert not c.ssd and c.max_context is None and c.spec is None and c.cuda_arch == "12.1a"
+    assert c.copy_draft is True and EngineConfig.from_env({"HIBANA_COPY_DRAFT": "0"}).copy_draft is False
+    # every bool field's env-unset value must be its dataclass default (a _flag without its default
+    # silently flips a default-on feature off, as copy_draft did)
+    import dataclasses
+    base = EngineConfig()
+    for f in dataclasses.fields(EngineConfig):
+        if isinstance(getattr(base, f.name), bool):
+            assert getattr(c, f.name) is getattr(base, f.name), f.name
 
 
 def test_accept_soft_is_a_finite_number_at_least_zero():
