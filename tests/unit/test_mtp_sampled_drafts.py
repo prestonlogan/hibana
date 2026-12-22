@@ -64,6 +64,7 @@ def _shortlist(rows: int, real: int | None, rescore: int, scale: float):
     head.rescore = rescore
     head.source = type("Fp8", (), {"weight": weight, "scale": torch.tensor(scale)})()
     noise = torch.randn(rows) * 0.3
+    head.w3_partial = None  # set by __init__, which this helper skips
     head._logits = lambda flat: flat @ weight.T + noise
     return head, weight
 
