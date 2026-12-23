@@ -46,6 +46,23 @@ def test_index_horizon_rebuilds():
     assert idx.match() is not None  # the periodic tail still matches
 
 
+def test_copy_proposer_indexes_each_token_once_past_the_horizon():
+    rng = random.Random(1)
+    req = SimpleNamespace(prompt_ids=[rng.randrange(6) for _ in range(150)], output_ids=[])
+    prop = CopyProposer(context=None, k=3, key=3, min_key=3, horizon=64)
+    appended = []
+    index = prop._index_for(req)
+    append = index.append
+    index.append = lambda toks: (appended.append(len(toks)), append(toks))
+    for _ in range(200):
+        req.output_ids.append(rng.randrange(6))
+        prop._index_for(req)
+        history = req.prompt_ids + req.output_ids
+        assert index.tokens == history[-len(index.tokens):]
+        assert index.match() == brute(index.tokens)
+    assert appended == [1] * 200
+
+
 def test_copy_proposer_drafts_a_long_match():
     span = list(range(100, 140))
     req = SimpleNamespace(prompt_ids=span + [7, 8, 9] + span[:-3], output_ids=[])

@@ -31,6 +31,7 @@ class CopyIndex:
         self.key = key
         self.horizon = horizon
         self.tokens: list[int] = []
+        self.seen = 0  # history tokens indexed so far; `tokens` holds fewer after a rebuild drops the oldest
         self.last: dict[tuple, int] = {}  # key-gram -> end position of its latest occurrence
 
     def _index(self, end: int) -> None:
@@ -51,6 +52,7 @@ class CopyIndex:
             # itself stays unindexed until the next token, so a lookup never finds
             # the query's own position as the latest occurrence
             self._index(len(self.tokens) - 1)
+        self.seen += len(toks)
         if len(self.tokens) > 2 * self.horizon:
             self._rebuild()
 
@@ -93,10 +95,12 @@ class CopyProposer:
         idx = self.indexes.get(id(req))
         if idx is None:
             idx = self.indexes[id(req)] = CopyIndex(self.key, self.horizon)
-        seen = len(idx.tokens)
-        want = list(req.prompt_ids) + list(req.output_ids)
-        if len(want) > seen:
-            idx.append(want[seen:])
+        # `seen`, not len(idx.tokens): past 2 * horizon tokens a rebuild shortens the list, and counting from it
+        # indexed the rest of the history again every round (52 ms a round at 136K tokens, 97 ms at 200K)
+        prompt, output = req.prompt_ids, req.output_ids
+        if len(prompt) + len(output) > idx.seen:
+            new = list(prompt[idx.seen:]) if idx.seen < len(prompt) else []
+            idx.append(new + list(output[max(0, idx.seen - len(prompt)):]))
         return idx
 
     def _hit(self, req, depth: int):
