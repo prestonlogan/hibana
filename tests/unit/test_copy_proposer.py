@@ -78,6 +78,18 @@ def test_copy_proposer_needs_a_long_key():
     assert prop.draft(req, 3) is None
 
 
+def test_copy_proposer_never_drafts_an_image_placeholder():
+    # text, an image (negative ids), then the model repeats the text: the match continues into the image
+    text = list(range(100, 110))
+    req = SimpleNamespace(prompt_ids=text + [-5, -6, -7, -8] + [50], output_ids=list(text))
+    prop = CopyProposer(context=None, k=3, key=3, min_key=6)
+    assert prop.draft(req, 3) is None and prop.peek(req, 8) is None
+    # a continuation that stops short of the image is still offered
+    req = SimpleNamespace(prompt_ids=text + [-5, -6, -7, -8] + [50], output_ids=text[:-3])
+    prop = CopyProposer(context=None, k=3, key=3, min_key=6)
+    assert prop.draft(req, 3) == text[-3:] and prop.draft(req, 4) is None
+
+
 class _Head:
     def set_draft_head(self, ids, fmt, rescore):
         pass

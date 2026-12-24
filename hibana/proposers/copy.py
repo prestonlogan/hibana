@@ -111,6 +111,10 @@ class CopyProposer:
         pos, L, avail = hit
         if L < self.min_key or avail < depth:
             return None
+        # an image's placeholders sit in prompt_ids as negative ids (engine/media.py): drafting one
+        # indexes the embedding out of range, a device-side assert that stops the engine
+        if min(idx.tokens[pos:pos + depth], default=0) < 0:
+            return None
         return idx, pos, L
 
     def peek(self, req, depth: int) -> int | None:
