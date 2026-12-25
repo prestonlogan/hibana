@@ -6,7 +6,6 @@ triton==3.8.0
 flashinfer-python==0.6.17
 flashinfer-jit-cache==0.6.17+cu130
 apache-tvm-ffi==0.1.13.post3
-b12x==1.5.0
 charset-normalizer==3.5.1
 cuda-bindings==13.3.1
 cuda-core==1.0.1

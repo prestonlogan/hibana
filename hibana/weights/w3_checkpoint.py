@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -105,6 +106,20 @@ class CalibratedWeights:
         """The layers whose routed experts the checkpoint carries (`layers.N.experts.w13` / `.w2`, kernels/w3_moe.py)."""
         return {int(name.split(".")[1]) for name in self.weights if name.startswith("layers.") and ".experts." in name}
 
+    def expert_luts(self, name: str, experts: int, device, base: int = 0) -> tuple[torch.Tensor | None, tuple[tuple[float, ...], ...] | None]:
+        """Optional per-expert codebook LUTs (`[E]` int64 on `device`) when a stacked expert entry mixes codebooks."""
+        entry = self.weights.get(name, {})
+        spec = entry.get("expert_codebooks")
+        if not spec:
+            return None, None
+        from hibana.kernels.w3 import _codebook, lut_of
+        palette = {k: _codebook(v) for k, v in entry.get("expert_codebook_palette", {"L": "lloyd", "Z": "zero8"}).items()}
+        cbs = tuple(palette[c] if isinstance(c, str) and c in palette else _codebook(c) for c in spec[base : base + experts])
+        if len(cbs) != experts:
+            raise ValueError(f"{name}: expert_codebooks length {len(cbs)} != {experts}")
+        luts = torch.tensor([lut_of(cb) for cb in cbs], dtype=torch.int64, device=device)
+        return luts, cbs
+
     def load_experts(self, layer: int, experts: int, inter: int, hidden: int, device):
         """Layer `layer`'s routed experts: fc1 (rows in w3_moe.fc1_order) and fc2 stacked over the experts, whole
         experts; under tensor parallelism this rank's range of them (`sharding.ExpertParallel`)."""
@@ -114,7 +129,10 @@ class CalibratedWeights:
         w13, w2 = self.expert_names(layer)
         fc1 = self._load(w13, (hi - lo) * 2 * inter, hidden, device, ExpertParallel(experts, 2 * inter))
         fc2 = self._load(w2, (hi - lo) * hidden, inter, device, ExpertParallel(experts, hidden))
-        return W3Experts.from_stacked(fc1, fc2, hi - lo, base=lo)
+        fc1_luts, fc1_cbs = self.expert_luts(w13, hi - lo, device, base=lo)
+        fc2_luts, fc2_cbs = self.expert_luts(w2, hi - lo, device, base=lo)
+        return W3Experts.from_stacked(fc1, fc2, hi - lo, base=lo, fc1_luts=fc1_luts, fc1_codebooks=fc1_cbs,
+                                      fc2_luts=fc2_luts, fc2_codebooks=fc2_cbs)
 
     def _load(self, name: str, out_features: int, in_features: int, device, shard: Shard = REPLICATED):
         from hibana.kernels.w3 import W3Weight, _codebook, lut_of
@@ -155,6 +173,51 @@ def is_fetched(target, name: str) -> bool:
     return len(rest) == 12 and all(c in "0123456789abcdef" for c in rest)
 
 
+def import_portable(target, partial: Path, dest: Path, log=print) -> None:
+    """Import the portable container downloaded into `partial` (NemoChonk's) into `dest`, through a staging directory
+    of this process's own that a failure removes and only a finished import renames to `dest`."""
+    from hibana.weights.nemochonk_w3_import import import_container
+    _sweep(dest)
+    # The packed copy is smaller than the container, and both are on disk until the rename.
+    need, free = sum(p.stat().st_size for p in partial.glob("w3-*.safetensors")), shutil.disk_usage(dest.parent).free
+    if free < need:
+        raise OSError(f"importing {target.w3_repo} needs about {need / 1e9:.0f} GB free in {dest.parent} beside the "
+                      f"download; {free / 1e9:.0f} GB are free")
+    staged = dest.with_name(f"{dest.name}.packed-{os.getpid()}")
+    log(f"importing portable W3 container {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
+    try:
+        import_container(partial, staged, target_revision=target.model_revision,
+                         source_repo=target.w3_repo, source_revision=target.w3_revision, log=log)
+        CalibratedWeights(staged, revision=target.model_revision)
+        try:
+            staged.rename(dest)
+        except OSError:
+            if not (dest / "manifest.json").is_file():
+                raise
+            log(f"{dest} was imported by another fetch meanwhile")
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+    if not _sweep(dest):  # no other fetch still imports from the download
+        shutil.rmtree(partial, ignore_errors=True)
+
+
+def _sweep(dest: Path) -> bool:
+    """Remove the import staging directories beside `dest` that no running process owns (a killed import's); whether
+    a running one remains."""
+    live = False
+    for path in dest.parent.glob(f"{dest.name}.packed*"):
+        pid = path.name.rpartition(".packed-")[2]
+        try:
+            os.kill(int(pid), 0)
+        except (ValueError, ProcessLookupError):
+            shutil.rmtree(path, ignore_errors=True)
+            continue
+        except PermissionError:  # another user's process
+            pass
+        live = True
+    return live
+
+
 def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
     """Keep root/<target>-current on `target`'s published copies (`w3_repo` at the pinned `w3_revision`).
 
@@ -181,11 +244,14 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
         log(f"fetching {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
         snapshot_download(target.w3_repo, revision=target.w3_revision, local_dir=partial,
                           allow_patterns=["manifest.json", "*.safetensors"])
-        calibrated = CalibratedWeights(partial, revision=target.model_revision)
-        for name, entry in calibrated.weights.items():
-            if sha256(partial / entry["file"]) != entry["sha256"]:
-                raise ValueError(f"fetched W3 checksum mismatch for {name}")
-        partial.rename(dest)
+        if not (partial / "manifest.json").is_file() and (partial / "w3-b00.safetensors").is_file():
+            import_portable(target, partial, dest, log)
+        else:
+            calibrated = CalibratedWeights(partial, revision=target.model_revision)
+            for name, entry in calibrated.weights.items():
+                if sha256(partial / entry["file"]) != entry["sha256"]:
+                    raise ValueError(f"fetched W3 checksum mismatch for {name}")
+            partial.rename(dest)
     if current != dest.name:
         if current is not None and link.exists():
             log(f"{link}: {current} -> {dest.name} (the pinned revision; the old directory is kept)")
@@ -198,15 +264,18 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
 
 if __name__ == "__main__":
     import argparse
+    from hibana.launch.settings import resolve
     from hibana.target import TARGETS
     ap = argparse.ArgumentParser(prog="python3 -m hibana.weights.w3_checkpoint")
     sub = ap.add_subparsers(dest="command", required=True)
     f = sub.add_parser("fetch", help="download the target's published calibrated copies")
     f.add_argument("--target", choices=sorted(TARGETS), required=True)
-    f.add_argument("--root", type=Path, required=True)
+    f.add_argument("--root", type=Path, default=None, help="default: $HIBANA_RESULTS/w3-checkpoints")
     f.add_argument("--switch", action="store_true", help="also replace a link to a local calibration with the published copies")
     args = ap.parse_args()
+    root = args.root if args.root is not None else resolve(args.target).w3_root
+    root.mkdir(parents=True, exist_ok=True)
     try:
-        print(fetch(TARGETS[args.target], args.root, log=lambda message: print(message, file=sys.stderr), switch=args.switch))
+        print(fetch(TARGETS[args.target], root, log=lambda message: print(message, file=sys.stderr), switch=args.switch))
     except LookupError as error:
         raise SystemExit(str(error))

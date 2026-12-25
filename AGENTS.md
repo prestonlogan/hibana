@@ -74,7 +74,7 @@ to a line or two; use ASCII (`-`, `->`).
 ## Commits
 
 [Conventional Commits](CONTRIBUTING.md#commit-messages), one line, imperative, lowercase, no trailing period:
-`perf(bolt): fuse the mamba prefill scan and grouped normalization`. Pull requests are squash-merged, so the title
+`perf(nemotron): fuse the mamba prefill scan and grouped normalization`. Pull requests are squash-merged, so the title
 follows the same form. Commit only when the human asks; for attribution use `Assisted-by: <agent>`, not
 `Co-authored-by`.
 

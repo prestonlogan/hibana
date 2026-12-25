@@ -1,7 +1,5 @@
 # NVIDIA-Nemotron-3.5-Super in Hibana
 
-[Nemotron Bolt](bolt.md) uses the same Mamba runtime with a separate packed checkpoint and per-block expert geometry.
-
 A serving target (`hibana serve nemotron`, `hibana/model/nemotron/`), on one Spark or tensor-parallel on two or four in
 `fast` and `throughput` ([tensor parallel](tensor-parallel.md#nemotron)). Checkpoint:
 `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` at `6aae0d6` (NVIDIA's ModelOpt export: NVFP4 routed and shared
@@ -42,13 +40,13 @@ them as the only expert copy, at every call size (the MTP head's load with the d
 | `moe.py` | the latent MoE block: fused router and `fc1_latent` GEMM, the routing kernels, budgeted expert selection |
 | `mtp.py` | `NemotronMtpHead`: the checkpoint's MTP layer for the `mtp` proposer |
 | `norm.py` | plain RMSNorm (weight, not Gemma's 1 + w) |
-| `vision.py` | `RadioVision`: the C-RADIO tower and `mlp1` projector, and the image preprocessing; Bolt's too |
+| `vision.py` | `RadioVision`: the C-RADIO tower and `mlp1` projector, and the image preprocessing |
 
 ## Images
 
-With `HIBANA_VISION=1` (both Nemotron targets' launcher default) the model loads the checkpoint's BF16 vision weights
+With `HIBANA_VISION=1` (the launcher default) the model loads the checkpoint's BF16 vision weights
 (1.6 GiB, taken from the pools): C-RADIO, a ViT-H/16 of 32 blocks at width 1280 behind 3 class and 7 register tokens
-with a position table interpolated to the tile, then the tower's final LayerNorm (Super has one, Bolt does not), pixel
+with a position table interpolated to the tile, then the tower's final LayerNorm, pixel
 shuffle of each 2 x 2 patch block into a 5120-wide token, and `mlp1` (RMSNorm, 5120 -> 20480, ReLU², -> 4096). The
 preprocessing is the checkpoint's: one tile of 1,024 to 13,312 patches with even sides, bicubic with antialiasing,
 CLIP normalization. The API writes `<img>`, one placeholder per embedding and `</img>` in place of each `<image>`

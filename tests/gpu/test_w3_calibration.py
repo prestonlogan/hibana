@@ -79,7 +79,7 @@ def test_qkv_static_scales_match_reference_after_graph_input_changes(per_row_sca
         assert float((captured.float() - expected).norm() / expected.norm()) < .004
 
 
-WIDE_CONFIGS = (2144, 2244, 4124, 4142, 4143, 4144, 4243, 8144, 8183)
+WIDE_CONFIGS = (2144, 2244, 3143, 3144, 4124, 4142, 4143, 4144, 4243, 8144, 8183)
 
 
 @pytest.mark.parametrize('grouped', [False, True])
@@ -130,3 +130,21 @@ def test_w3_linear_wide_rows_capture():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(eager, captured)
+
+    # Zero-copy `out=` path for narrow and wide kernels matches allocating path bit-for-bit.
+    for m, n, k in ((8, 4608, 3072), (40, 4608, 3072)):
+        w = w3.pack(torch.randn(n, k, device='cuda') * .02)
+        xm = torch.randn(m, k, device='cuda', dtype=torch.bfloat16)
+        ref = w3.w3_linear(xm, w)
+        buf = ref.new_empty((m * n + 2,))
+        dst = buf[2:].view_as(ref)
+        ret = w3.w3_linear(xm, w, out=dst)
+        assert ret.data_ptr() == dst.data_ptr() and torch.equal(dst, ref)
+
+        # Both slices are contiguous, but only the even offset supports paired BF16 stores.
+        with pytest.raises(RuntimeError, match='out must be 4-byte aligned'):
+            w3.w3_linear(xm, w, out=buf[1:-1].view_as(ref))
+        devices = torch.cuda.device_count()
+        other = f'cuda:{(xm.device.index + 1) % devices}' if devices > 1 else 'cpu'
+        with pytest.raises(RuntimeError, match="on x's device"):
+            w3.w3_linear(xm, w, out=torch.empty_like(ref, device=other))

@@ -1,11 +1,10 @@
 """The Nemotron image path (`hibana/model/nemotron/vision.py`) against Transformers' `RadioModel` carrying the same
 checkpoint weights, followed by the checkpoint's own projector steps written as its remote code writes them
 (`modeling_nemotron_h_omni.py`: final LayerNorm when present, `pixel_shuffle` v2 at ratio 0.5, `mlp1` as
-RMSNorm -> Linear -> ReLU^2 -> Linear), on Super (which has the final LayerNorm) and Bolt (which has none). Tiles are
-square, wide and tall, so a transposed patch grid or pixel shuffle shows. Measured: the tower's features cos 0.99998,
-the embeddings 0.9996 to 1.0 (BF16 both sides).
+RMSNorm -> Linear -> ReLU^2 -> Linear), on Super. Tiles are square, wide and tall, so a transposed patch grid or
+pixel shuffle shows. Measured: the tower's features cos 0.99998, the embeddings 0.9996 to 1.0 (BF16 both sides).
 
-Needs the pinned snapshots (each skipped otherwise) and Transformers (the eval group); holds two copies of the tower
+Needs the pinned snapshot (skipped otherwise) and Transformers (the eval group); holds two copies of the tower
 (about 3.2 GiB)."""
 
 import gc
@@ -36,7 +35,7 @@ def _snapshot(name):
         pytest.skip(str(exc))
 
 
-@pytest.fixture(scope="module", params=["nemotron", "bolt"])
+@pytest.fixture(scope="module", params=["nemotron"])
 def pair(request):
     """(Hibana's RadioVision, Transformers' RadioModel with the same weights, the projector tensors) for one checkpoint."""
     import json

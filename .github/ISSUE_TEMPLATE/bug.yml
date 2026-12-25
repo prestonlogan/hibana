@@ -22,7 +22,7 @@ body:
     id: model
     attributes:
       label: Model
-      options: ["27b", "flashnext", "nemotron", "bolt", "none (not serving)"]
+      options: ["27b", "flashnext", "nemotron", "none (not serving)"]
     validations:
       required: true
   - type: dropdown

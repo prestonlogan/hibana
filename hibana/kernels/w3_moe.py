@@ -55,10 +55,16 @@ class W3Experts:
     fc2_codebook: tuple[float, ...]
     fc2_lut: int
     base: int = 0           # the first expert's id: experts base .. base + E - 1 (expert parallel: one rank's range)
+    fc1_luts: torch.Tensor | None = None  # optional [E] int64 per-expert fc1 LUTs (None: uniform `lut`)
+    fc1_codebooks: tuple[tuple[float, ...], ...] | None = None  # matching per-expert fc1 codebooks for `matrix()` / reference
+    fc2_luts: torch.Tensor | None = None  # optional [E] int64 per-expert fc2 LUTs (None: uniform `fc2_lut`)
+    fc2_codebooks: tuple[tuple[float, ...], ...] | None = None  # matching per-expert fc2 codebooks for `matrix()` / reference
 
     @property
     def bytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in (self.planes13, self.scales13, self.row13, self.planes2, self.scales2, self.row2))
+        tensors = (self.planes13, self.scales13, self.row13, self.planes2, self.scales2, self.row2,
+                   self.fc1_luts, self.fc2_luts)
+        return sum(t.numel() * t.element_size() for t in tensors if t is not None)
 
     @property
     def experts(self) -> int:
@@ -68,21 +74,32 @@ class W3Experts:
         """Expert e's fc1 (rows in fc1_order) or fc2 as a W3Weight (views, no copy)."""
         p, s, r = (self.planes13, self.scales13, self.row13) if fc1 else (self.planes2, self.scales2, self.row2)
         n, k = p.shape[1] * 32, p.shape[2] * w3.CHUNK
+        cbs = self.fc1_codebooks if fc1 else self.fc2_codebooks
+        if cbs is not None:
+            cb = cbs[e]
+            return w3.W3Weight(p[e], s[e], r[e], n, k, cb, w3.lut_of(cb))
         return w3.W3Weight(p[e], s[e], r[e], n, k, *((self.codebook, self.lut) if fc1 else (self.fc2_codebook, self.fc2_lut)))
 
     def stacked(self, fc1: bool) -> w3.W3Weight:
         """All experts' fc1 or fc2 as one W3Weight of E * N rows (the checkpoint entry)."""
+        if (self.fc1_codebooks if fc1 else self.fc2_codebooks) is not None:
+            raise ValueError("stacked: one W3Weight cannot carry per-expert codebooks")
         p, s, r = (self.planes13, self.scales13, self.row13) if fc1 else (self.planes2, self.scales2, self.row2)
         e, n, k = p.shape[0], p.shape[1] * 32, p.shape[2] * w3.CHUNK
         return w3.W3Weight(p.reshape(e * n // 32, *p.shape[2:]), s.reshape(e * n // 32, *s.shape[2:]), r.reshape(-1),
                            e * n, k, *((self.codebook, self.lut) if fc1 else (self.fc2_codebook, self.fc2_lut)))
 
     @classmethod
-    def from_stacked(cls, fc1: w3.W3Weight, fc2: w3.W3Weight, experts: int, base: int = 0) -> "W3Experts":
+    def from_stacked(cls, fc1: w3.W3Weight, fc2: w3.W3Weight, experts: int, base: int = 0,
+                     fc1_luts: torch.Tensor | None = None,
+                     fc1_codebooks: tuple[tuple[float, ...], ...] | None = None,
+                     fc2_luts: torch.Tensor | None = None,
+                     fc2_codebooks: tuple[tuple[float, ...], ...] | None = None) -> "W3Experts":
         def split(m):
             return (m.planes.reshape(experts, -1, *m.planes.shape[1:]), m.scales.reshape(experts, -1, *m.scales.shape[1:]),
                     m.row_scale.reshape(experts, -1))
-        return cls(*split(fc1), *split(fc2), fc1.codebook, fc1.lut, fc2.codebook, fc2.lut, base)
+        return cls(*split(fc1), *split(fc2), fc1.codebook, fc1.lut, fc2.codebook, fc2.lut, base,
+                   fc1_luts, fc1_codebooks, fc2_luts, fc2_codebooks)
 
 
 def gated(experts: W3Experts) -> bool:
@@ -185,9 +202,13 @@ def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torc
             local = key - experts.base
             key = torch.where((local >= 0) & (local < experts.experts), local, EXPERTS)
         order = torch.sort(key, stable=True).indices.to(torch.int32)
+    empty_luts = ids.new_empty(0, dtype=torch.int64)
+    fc1_luts = experts.fc1_luts if experts.fc1_luts is not None else empty_luts
+    fc2_luts = experts.fc2_luts if experts.fc2_luts is not None else empty_luts
     return w3._module().w3_moe(x.contiguous(), ids, weights.float().contiguous(), order,
                                experts.planes13, experts.scales13, experts.row13, experts.planes2, experts.scales2, experts.row2,
-                               experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS, (2 if pairs else 3) if pairs_bf16 else int(pairs))
+                               experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS, (2 if pairs else 3) if pairs_bf16 else int(pairs),
+                               fc1_luts, fc2_luts)
 
 
 def quant_e4m3(t: torch.Tensor, stage: str) -> torch.Tensor:
@@ -223,8 +244,12 @@ def reference(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: t
             g, u = h1[:, inter:], h1[:, :inter]
             if capped:
                 h = GATE_CAP * torch.tanh(g / GATE_CAP) * torch.sigmoid(g) * UP_CAP * torch.tanh(u / UP_CAP)
+            elif gate:
+                h = F.silu(g) * u
             else:
-                h = F.silu(g) * u if gate else torch.relu(h1).square()
+                if experts.row2.shape[1] == 768 and inter == 4096:
+                    h1 = (16.0 * torch.tanh(h1 / 16.0)).to(torch.bfloat16).float()
+                h = torch.relu(h1).square()
             h = h.to(torch.bfloat16)
             out[r] += float(weights[r, k]) * (quant(h, "h") @ w2.T)[0]
     return out.to(torch.bfloat16)

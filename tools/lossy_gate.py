@@ -94,7 +94,7 @@ LOCK: Path | None = None  # $HIBANA_RESULTS/.gpu.lock, set by main()
 EVALS_ENV: dict | None = None  # sharar-eval's environment (evals_env), set by main()
 VENV = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or REPO / ".venv")  # the project's environment (uv sync)
 PROTOCOL = 3  # bump when a step's meaning changes (it keys the baseline cache); 3: arms resolved by hibana.launch
-CHUNKS = {"inkling": (1, 64)}  # (rows per forward, the floor's): 1 is the decode step (tools/gate/lossy_gate.py)
+CHUNKS = {"inkling": (1, 64), "nemochonk": (1, 64)}  # (rows per forward, the floor's): 1 is the decode step (tools/gate/lossy_gate.py)
 CHUNK, FLOOR_CHUNK = 64, 32
 GUARD_GIB = guard.guard_kib() / 2**20  # where the memory guard acts: half the host floor (the pools are planned to leave the floor)
 BLOCK = 64  # layer-1 bootstrap unit: consecutive continuation positions
@@ -104,7 +104,7 @@ CHECKED = ("target", "profile", "w3_decode", "w3_checkpoint", "stable_numerics",
            "trunk_keep_bf16", "draft_vocab", "draft_head",
            "draft_head_rescore", "device_accept", "accept_default", "accept_soft", "accept_soft_gate",
            "qsa_sparse_graphs", "flashnext_experts", "ssm_state", "ssm_window",
-           "ssm_compensators", "bolt_experts", "inkling_trunk", "moe_keep", "moe_budget", "moe_budget_per_request")
+           "ssm_compensators", "inkling_trunk", "nemochonk_trunk", "nemochonk_lm_head", "moe_keep", "moe_budget", "moe_budget_per_request")
 
 # Layer-3 stages: the sharar-eval suite each runs and the tasks its verdict reads (the suite's GSM8K-300 is the first
 # three shards of the full set, so the full stage reuses them).
@@ -661,7 +661,7 @@ def parse_env(items: list[str]) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--target", choices=("flashnext", "qwen38", "inkling", "qwen4"), required=True)
+    ap.add_argument("--target", choices=("flashnext", "qwen38", "inkling", "qwen4", "nemochonk"), required=True)
     ap.add_argument("--name", required=True, help="candidate name (the output directory: <date>-lossy-gate-<name>)")
     ap.add_argument("--profile", choices=PROFILE_NAMES, default="exact", help="the candidate's serving profile")
     ap.add_argument("--env", action="append", default=[], help="HIBANA_KEY=VALUE override of the candidate (repeatable)")

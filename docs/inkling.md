@@ -135,7 +135,7 @@ gate judges it (`tools/lossy_gate.py --target inkling`, its first layer scored o
 and expert sharing act).
 
 `HIBANA_INKLING_TRUNK=nf12` keeps the BF16 trunk and adds a lossless 12-bit copy of each projection and of the head
-(`kernels/nf12.py`: NyoomFloat12, Liberman et al.), which `gemv` and `qkv` read instead: one power-of-two scale a matrix
+(`kernels/nf12.py`, `csrc/nf12_gemm.cu`: NyoomFloat12, Liberman et al.), which `nf12.nf12_linear` reads instead: one power-of-two scale a matrix
 puts almost every exponent in a window of 16, whose upper four bits are then constant and not stored, and a group of
 eight values with one outside the window is kept as it was in a side buffer. The kernels rebuild the BF16 values in
 registers, so the outputs are the BF16 trunk's bit for bit, from three quarters of the bytes and in about three quarters

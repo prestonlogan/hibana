@@ -51,7 +51,8 @@ class VerifyGraphs:
         self.sizes = capture_sizes(spec.ex.max_batch) if sizes is None else tuple(sizes)  # a depth per batch bucket captures its buckets only
         self._pool = torch.cuda.graph_pool_handle()
         # FlashInfer's split-KV scratch grows with the verified rows: 388 MB at 128 requests x 5 rows
-        self._ws = torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
+        self._ws = (torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
+                    if spec.ex.attention.geometry.use_flashinfer else None)
         self.variants = graph_variants(spec.ex)
         self._st: dict[int, dict] = {}
         self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
@@ -70,7 +71,7 @@ class VerifyGraphs:
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "side": self.ex.extras.buffers(b * s) if self.ex.extras is not None else None,  # the model's static side inputs
         }
-        st["wrapper"] = _prefill_wrapper(self._ws, st)
+        st["wrapper"] = _prefill_wrapper(self._ws, st) if self._ws is not None else None
         st["ctx"] = ForwardContext(
             feature_request=self.spec.proposer.requirements.features,
             mode="verify", kv_pool=self.ex.kv_pool, state_pool=self.ex.state_pool, positions=st["positions"],
@@ -87,6 +88,9 @@ class VerifyGraphs:
             st["row_seq"] = torch.arange(b * s, device=d) // s
             st["ctx_sparse"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.selecting(
                 st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context))
+        if not self.ex.attention.geometry.use_flashinfer:
+            st["ctx"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.dense(
+                st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context))
         return st
 
     def _plan(self, st: dict, kv_all: list[torch.Tensor]) -> None:
@@ -94,6 +98,11 @@ class VerifyGraphs:
         b, s = len(kv_all), self.s_len
         # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
         indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
+        if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
+            indices = torch.cat(kv_all)
+            st["kv_indptr"].copy_(indptr, non_blocking=True)
+            st["kv_indices"][:indices.shape[0]].copy_(indices)
+            return
         self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, torch.cat(kv_all),
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 
@@ -128,9 +137,13 @@ class VerifyGraphs:
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
-        logits = self.ex.model.logits(out["norm"])
-        st["logits"].copy_(logits)
-        st["argmax"].copy_(logits.argmax(-1))
+        if (into := getattr(self.ex.model, "logits_into", None)) is not None:
+            into(out["norm"], st["logits"])
+            st["argmax"].copy_(st["logits"].argmax(-1))
+        else:
+            logits = self.ex.model.logits(out["norm"])
+            st["logits"].copy_(logits)
+            st["argmax"].copy_(logits.argmax(-1))
 
     def pick(self, b: int) -> int:
         return graph_set.pick(self.sizes, b)
@@ -186,6 +199,8 @@ class RaggedVerifyGraphs:
     draft's row in place, and sampled or constrained rounds unpack the rows they read."""
 
     def __init__(self, spec, budgets: dict[int, tuple[int, ...]]):
+        if not spec.ex.attention.geometry.use_flashinfer:
+            raise ValueError(f"HIBANA_SPEC_POLICY=budget is not supported on {spec.ex.target.name}: use fixed")
         self.spec, self.ex, self.device = spec, spec.ex, spec.device
         self.steps = spec.steps  # the widest sequence: the proposer's k + 1
         self.max_context = spec.ex.max_context + spec.k

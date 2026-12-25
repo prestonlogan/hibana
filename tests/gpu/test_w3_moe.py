@@ -261,3 +261,48 @@ def test_w3_cat_rows_matches_separate_bitwise(na, nb, k):
             fa, fb = w3.w3_linear(xq, fused, xs).split([na, nb], dim=-1)
             assert torch.equal(fa.contiguous().view(torch.int16), qa.view(torch.int16))
             assert torch.equal(fb.contiguous().view(torch.int16), qb.view(torch.int16))
+
+
+def test_w3_moe_per_expert_luts_fc1_and_fc2():
+    """Mixed per-expert codebooks on both fc1 and fc2 match reference across decode and batched calls."""
+    from hibana.kernels import w3
+    from hibana.weights.w3_checkpoint import CalibratedWeights
+
+    torch.manual_seed(42)
+    dev = torch.device("cuda")
+    e_cnt, h, inter, k = 8, 768, 4096, 4
+
+    def _pack_mixed(rows: int, cols: int, flip: int):
+        ps, ss, rs, cbs = [], [], [], []
+        for idx in range(e_cnt):
+            cb = "zero8" if ((idx + flip) % 2 == 0) else "lloyd"
+            w = torch.randn(rows, cols, device=dev, dtype=torch.bfloat16) * 0.05
+            if cb == "zero8":
+                w[w.abs() < 0.02] = 0.0
+            m = w3.pack(w, codebook=cb)
+            ps.append(m.planes); ss.append(m.scales); rs.append(m.row_scale); cbs.append(w3._codebook(cb))
+        stacked = w3.W3Weight(torch.cat(ps), torch.cat(ss), torch.cat(rs), e_cnt * rows, cols,
+                              w3._codebook("lloyd"), w3.lut_of(w3._codebook("lloyd")))
+        luts = torch.tensor([w3.lut_of(cb) for cb in cbs], dtype=torch.int64, device=dev)
+        return stacked, luts, tuple(cbs)
+
+    fc1, fc1_luts, fc1_cbs = _pack_mixed(inter, h, flip=0)
+    fc2, fc2_luts, fc2_cbs = _pack_mixed(h, inter, flip=1)
+    experts = w3_moe.W3Experts.from_stacked(fc1, fc2, e_cnt, fc1_luts=fc1_luts, fc1_codebooks=fc1_cbs,
+                                            fc2_luts=fc2_luts, fc2_codebooks=fc2_cbs)
+    for m in (1, 8, 32):
+        x = torch.randn(m, h, device=dev, dtype=torch.bfloat16) * 0.05
+        ids = torch.randint(0, e_cnt, (m, k), device=dev, dtype=torch.int32)
+        wts = torch.rand(m, k, device=dev, dtype=torch.float32)
+        wts = wts / wts.sum(dim=-1, keepdim=True)
+        got = w3_moe.w3_moe(experts, x, ids, wts)
+        ref = w3_moe.reference(experts, x, ids, wts)
+        cos = torch.nn.functional.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item()
+        assert cos > 0.9999, (m, cos)
+
+    # Also verify CalibratedWeights.expert_luts slicing for expert parallelism
+    cal = object.__new__(CalibratedWeights)
+    cal.weights = {"e": {"expert_codebooks": "ZLZLZLZL", "expert_codebook_palette": {"L": "lloyd", "Z": "zero8"}}}
+    sl_luts, sl_cbs = cal.expert_luts("e", 4, dev, base=2)
+    assert torch.equal(sl_luts, fc1_luts[2:6]) and sl_cbs == fc1_cbs[2:6]
+

@@ -10,7 +10,6 @@ runs on the CUDA cores up to 8 rows (58 against 64 us at M=1-4 on tensor-core fr
 from __future__ import annotations
 
 import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -25,10 +24,10 @@ MAX_ROWS = 16
 def _module():
     from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes() + _HEADER.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_nemotron_moe_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+    return load(name=f"hibana_nemotron_moe_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
 _COUNTERS: dict[torch.device, torch.Tensor] = {}

@@ -3,11 +3,13 @@
     hibana serve 27b                 # Qwen3.8-27B on 127.0.0.1:30001, in the foreground (Ctrl-C stops it)
     hibana serve flashnext --detach  # Qwen3.8-Flash-Next on :30004 as a background service (hibana stop, hibana logs -f)
     hibana serve nemotron            # Nemotron-3.5-Super (120B-A12B, NVFP4) on :30005, one Spark
-    hibana serve bolt                # Nemotron-3.5-Bolt (74B-A9B, packed) on :30006, one Spark
     hibana serve inkling             # Inkling-2-Mini (26B-A3.4B, looped) on :30007, one Spark
     hibana serve qwen4               # Qwen4-35B-A3B on :30008, one Spark
+    hibana serve nemochonk           # NemoChonk-Nano-95B on :30009, one Spark
+    hibana serve glm54 --tp 4        # GLM-5.4-NVFP4 on :30010, four DGX Sparks (RoCE ring)
+    hibana fetch nemochonk           # pre-download model snapshot and 3-bit copy (--w3-only for just 3-bit)
     hibana serve 27b --tp 2          # tensor-parallel on two DGX Sparks
-    hibana serve bolt --dp 4         # a copy on each of four DGX Sparks behind one endpoint
+    hibana serve flashnext --dp 4    # a copy on each of four DGX Sparks behind one endpoint
     hibana chat                      # chat with whichever target is serving
     hibana launch claude             # Claude Code (or opencode, aider) set up for the serving target
     hibana status | stop | logs
@@ -29,21 +31,21 @@ from pathlib import Path
 from hibana.engine.config import FORMER_NAMES
 from hibana.launch.settings import LEGACY_PREFIX, PROFILE_NAMES, TARGET_CHOICES, legacy_names
 
-PROFILE_HELP = {"exact": "the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)",
-                "fast": "the default: every measured speed option, lossy ones included (docs/operations.md#serving-profiles)",
-                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64; Bolt as fast) for evals and many agents"}
+PROFILE_HELP = {"exact": "exact acceptance, no lossy weight copies (the only profile for GLM-5.4)",
+                "fast": "default except on GLM-5.4, includes lossy speed options (docs/operations.md#serving-profiles)",
+                "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64, NemoChonk 16), unavailable on GLM-5.4"}
 
 
 def add_engine_args(p: argparse.ArgumentParser) -> None:
     """`hibana engine`: the server itself, with every setting explicit (what `hibana serve` and the ranks run)."""
     p.add_argument("--target", default=None, help="pinned serving target (default: HIBANA_TARGET, else qwen38)")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
-    p.add_argument("--port", type=int, default=None, help="default: the target's, as `hibana serve` (27B 30001, Flash-Next 30004, Nemotron 30005, Bolt 30006, Inkling 30007)")
-    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help="default: the target's (27B, Bolt and Inkling dflash2; Flash-Next and Super mtp)")
+    p.add_argument("--port", type=int, default=None, help="default: the target's, as `hibana serve` (27B 30001, Flash-Next 30004, Nemotron 30005, Inkling 30007, Qwen4 30008, NemoChonk 30009, GLM-5.4 30010)")
+    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help="default: the target's (27B, Inkling and GLM-5.4 dflash2; Flash-Next, Super and NemoChonk mtp)")
     p.add_argument("--verify-state", choices=("snapshots", "reconstruct"), default=None, help="default: the target's (Inkling snapshots, else reconstruct)")
     p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help="parallel draft matrix precision (default: the target's)")
     p.add_argument("--spec", type=int, default=None, help="draft tokens per round (0 = off; default: HIBANA_SPEC, else the proposer's validated depth)")
-    p.add_argument("--draft", default=None, help="DFlash2/LiLiCorr checkpoint directory to serve instead of the pinned draft (default: HIBANA_DRAFT)")
+    p.add_argument("--draft", default=None, help="DFlash2 checkpoint directory to serve instead of the pinned draft (default: HIBANA_DRAFT)")
     p.add_argument("--traces", default=None, help="directory for opt-in request traces (default: HIBANA_TRACES; unset disables recording)")
     p.add_argument("--traces-max-mib", type=int, default=None, help="prune the oldest trace files above this size (default: HIBANA_TRACES_MAX_MIB or 32768)")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request, up to 262144 (default: HIBANA_MAX_CONTEXT, else 262144)")
@@ -56,16 +58,20 @@ def add_engine_args(p: argparse.ArgumentParser) -> None:
                    "(default: HIBANA_ACCEPT_SOFT_GATE, else off: every draft)")
     p.add_argument("--accept-soft", type=float, default=None, help="relaxed acceptance for sampled requests without accept_soft, as s: no token comes out more than "
                    "e^s times as often as the target gives it (default: HIBANA_ACCEPT_SOFT, else 0, exact)")
-    p.add_argument("--tp", type=int, default=1, help="tensor-parallel ranks, one GPU (Spark) each; rank 0 serves HTTP")
+    p.add_argument("--tp", type=int, default=1, help="tensor-parallel ranks, one GPU (Spark) each; rank 0 serves HTTP/HTTPS")
     p.add_argument("--tp-rank", type=int, default=0, help="this process's tensor-parallel rank")
     p.add_argument("--tp-address", default=None, help="HOST:PORT on rank 0's host where the ranks meet (required with --tp > 1)")
+    p.add_argument("--https", action="store_true", help="serve over HTTPS/TLS (uses --ssl-certfile/--ssl-keyfile, else auto-generates a self-signed cert)")
+    p.add_argument("--ssl-certfile", default=None, help="PEM TLS certificate file (enables HTTPS; default: HIBANA_SSL_CERTFILE)")
+    p.add_argument("--ssl-keyfile", default=None, help="PEM TLS private key file (default: HIBANA_SSL_KEYFILE)")
+    p.add_argument("--ssl-ca-certs", default=None, help="optional PEM CA certificate bundle (default: HIBANA_SSL_CA_CERTS)")
 
 
 def resolved_engine_env(args) -> dict[str, str]:
     """The engine's environment with what `hibana serve` would resolve beneath it, and the flags it would pass filled in.
 
     `hibana serve` hands the engine every setting (its flags and HIBANA_* environment), so for it nothing changes; run
-    by hand, `hibana engine` serves the same target settings and profile (HIBANA_PROFILE, else fast) as `hibana serve`."""
+    by hand, `hibana engine` serves the same target settings and profile as `hibana serve`."""
     from hibana.launch import preflight
     from hibana.launch.run import serve_overrides
     from hibana.launch.settings import resolve
@@ -77,9 +83,14 @@ def resolved_engine_env(args) -> dict[str, str]:
     env = {**s.engine_env(preflight.ensure_w3(s, fetch=False)), **os.environ}
     for name, value in (("host", s.host), ("port", s.port), ("proposer", s.proposer),
                         ("verify_state", s.get("HIBANA_VERIFY_STATE", "reconstruct")),
-                        ("draft_precision", s.get("HIBANA_DRAFT_PRECISION", "bf16"))):
+                        ("draft_precision", s.get("HIBANA_DRAFT_PRECISION", "bf16")),
+                        ("ssl_certfile", str(s.ssl_certfile) if s.ssl_certfile else None),
+                        ("ssl_keyfile", str(s.ssl_keyfile) if s.ssl_keyfile else None),
+                        ("ssl_ca_certs", str(s.ssl_ca_certs) if s.ssl_ca_certs else None)):
         if getattr(args, name) is None:
             setattr(args, name, value)
+    if s.https:
+        args.https = True
     return env
 
 
@@ -104,10 +115,21 @@ def run_engine(args, parser) -> int:
             parser.error("--tp > 1 needs --tp-address and a --tp-rank below --tp")
         if cfg.tp_allreduce not in ("rdma", "nccl"):
             parser.error("HIBANA_TP_ALLREDUCE must be rdma or nccl")
+        from hibana.launch.settings import target_name
+        is_glm54 = target_name(args.target or cfg.target) == "glm54"
+        if is_glm54:
+            from hibana.v1.models.glm54.target.fabric import configure_ring
+            configure_ring(env or os.environ)
         init_distributed(args.tp_rank, args.tp, args.tp_address, cfg.tp_allreduce)
         cfg = broadcast_pyobj(cfg)  # every rank serves with the primary's environment, not its own
         primary_home, home = broadcast_pyobj(str(Path.home())), str(Path.home())
         cfg = cfg.remap_home(primary_home, home)
+        if is_glm54 or target_name(cfg.target) == "glm54":
+            glm_env = broadcast_pyobj({k: v for k, v in (env or os.environ).items() if k.startswith("GLM54_")})
+            for k in [key for key in os.environ if key.startswith("GLM54_") and key not in glm_env]:
+                os.environ.pop(k, None)
+            for k, v in glm_env.items():
+                os.environ[k] = rehome(v, primary_home, home)
         for attr in ("traces", "draft"):
             if isinstance(getattr(args, attr, None), str):
                 setattr(args, attr, rehome(getattr(args, attr), primary_home, home))
@@ -144,12 +166,10 @@ def run_engine(args, parser) -> int:
         parser.error(f"--max-batch must be in [1, {MAX_BATCH}]")
     spec_depths = args.spec_depths if args.spec_depths is not None else cfg.spec_depths
     target = args.target or cfg.target
-    if target == "bolt" and args.spec and (args.proposer != "dflash2" or not 1 <= args.spec <= 7):
-        parser.error("Bolt has no in-checkpoint MTP; use LiLiCorr DFlash2 at depth 1..7, or --spec 0")
     if args.tp > 1:
         family = targets.get(target).family
-        if family not in ("qwen38", "flashnext", "nemotron"):
-            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and Bolt (Inkling serves on one Spark)")
+        if family not in ("qwen38", "flashnext", "nemotron", "glm54"):
+            parser.error("tensor parallel serves the 27B, Flash-Next, Qwen4, Nemotron and GLM-5.4 (Inkling serves on one Spark)")
         if family == "qwen38" and args.spec and args.proposer == "mtp":
             parser.error("the 27B serves tensor-parallel with DFlash2, not MTP")
         if target == "flashnext" and args.spec and args.proposer == "dflash2":
@@ -163,7 +183,9 @@ def run_engine(args, parser) -> int:
     serve(args.host, args.port, spec=args.spec, proposer=args.proposer, state_strategy=args.verify_state,
           draft_precision=args.draft_precision, traces=traces, traces_max_mib=max_mib, draft_dir=draft_dir,
           accept_default=accept_default, target=target,
-          max_context=max_context, max_batch=max_batch, accept_soft=accept_soft, accept_soft_gate=soft_gate)
+          max_context=max_context, max_batch=max_batch, accept_soft=accept_soft, accept_soft_gate=soft_gate,
+          https=bool(getattr(args, "https", False)), ssl_certfile=getattr(args, "ssl_certfile", None),
+          ssl_keyfile=getattr(args, "ssl_keyfile", None), ssl_ca_certs=getattr(args, "ssl_ca_certs", None))
     if args.tp > 1:
         close_distributed()
     return 0
@@ -175,7 +197,7 @@ def engine_parser() -> argparse.ArgumentParser:
     return p
 
 
-def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini) or qwen4 (Qwen4-35B-A3B)") -> None:
+def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or glm54 (GLM-5.4-NVFP4, --tp 4)") -> None:
     p.add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET", help=help)
 
 
@@ -184,19 +206,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p = sub.add_parser("serve", help="serve a model (in the foreground; --detach for a background service)")
-    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini) or qwen4 (Qwen4-35B-A3B); default: HIBANA_TARGET")
+    add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or glm54 (GLM-5.4-NVFP4, --tp 4); default: HIBANA_TARGET")
     g = p.add_mutually_exclusive_group()
     for name in PROFILE_NAMES:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
     p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
     p.add_argument("--dp", type=int, default=1, help="N: data parallel, a copy on each of N DGX Sparks behind one endpoint (docs/data-parallel.md)")
-    p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30006 for Bolt, 30007 for Inkling")
+    p.add_argument("--port", type=int, default=None, help="default: 30001 for the 27B, 30004 for Flash-Next, 30005 for Nemotron Super, 30007 for Inkling, 30008 for Qwen4, 30009 for NemoChonk, 30010 for GLM-5.4")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
+    p.add_argument("--https", action="store_true", help="serve over HTTPS/TLS (uses --ssl-certfile/--ssl-keyfile, else auto-generates a self-signed cert)")
+    p.add_argument("--ssl-certfile", default=None, help="PEM TLS certificate file (enables HTTPS)")
+    p.add_argument("--ssl-keyfile", default=None, help="PEM TLS private key file")
+    p.add_argument("--ssl-ca-certs", default=None, help="optional PEM CA certificate bundle")
     p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144)")
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: the profile's)")
     p.add_argument("--traces", action="store_true", help="record each request's token IDs and speculative rounds (HIBANA_TRACES, else $HIBANA_RESULTS/traces)")
-    p.add_argument("--draft", default=None, help="serve this DFlash2/LiLiCorr checkpoint directory instead of the publisher's draft")
+    p.add_argument("--draft", default=None, help="serve this DFlash2 checkpoint directory instead of the publisher's draft")
     p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help=argparse.SUPPRESS)
     p.add_argument("--spec", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help=argparse.SUPPRESS)
@@ -204,6 +230,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accept-default", default=None, help=argparse.SUPPRESS)
     p.add_argument("--service", default=None, help=argparse.SUPPRESS)  # the systemd unit name (tools that serve their own arm)
     p.add_argument("--no-fetch", action="store_true", help=argparse.SUPPRESS)  # the detached child: the parent fetched
+
+    p = sub.add_parser("fetch", help="download a model's pinned checkpoint and calibrated 3-bit copy without serving")
+    add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B) or glm54 (GLM-5.4-NVFP4); default: HIBANA_TARGET")
+    fg = p.add_mutually_exclusive_group()
+    for name in PROFILE_NAMES:
+        fg.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
+    fg.add_argument("--w3-only", action="store_true", help="only download/import the published calibrated 3-bit copy")
 
     sub.add_parser("stop", help="stop a detached server").add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET")
     sub.add_parser("status", help="what is serving, with which settings").add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET")
@@ -285,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
         lxcfs.reexec_if_needed()
     if args.command == "serve":
         return run.serve(args)
+    if args.command == "fetch":
+        return run.fetch(args)
     if args.command == "engine":
         return run_engine(args, parser)
     if args.command == "stop":

@@ -27,6 +27,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from hibana.hardware.gb10 import CAPABILITIES as _CAPABILITIES
 from hibana.model.flashnext.reference import gemma_rms, rope_neox
 from hibana.model.rope import rotate
 
@@ -68,8 +69,8 @@ class FlashNextIndexer:
             reason = "stable numerics is enabled"
         elif not supported or index_geometry != (4, 128, 4, 2048, 64):
             reason = f"unsupported TP={tp_size} attention/index geometry {geometry}/{index_geometry}"
-        elif not self.qk.is_cuda or torch.cuda.get_device_capability(self.qk.device) != (12, 1):
-            reason = "requires CUDA on SM121"
+        elif not self.qk.is_cuda or torch.cuda.get_device_capability(self.qk.device) not in _CAPABILITIES:
+            reason = "requires CUDA on a supported GPU (SM121 or SM110)"
         if reason is not None:
             if self._prefill_backend == "optimized":
                 raise ValueError(f"HIBANA_QSA_PREFILL_BACKEND=optimized: {reason}")

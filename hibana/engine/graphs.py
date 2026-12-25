@@ -52,8 +52,9 @@ class DecodeGraphs:
         self.variants = graph_variants(executor)
         self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
         self._static: dict[int, dict] = {}
-        self._wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper] = {}
-        self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
+        self._wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper | None] = {}
+        self._ws = (torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
+                    if executor.attention.geometry.use_flashinfer else None)
 
     def _make_static(self, b: int) -> dict:
         d = self.device
@@ -77,6 +78,10 @@ class DecodeGraphs:
         st = self._static[b]
         indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)  # host: no sync in plan()
         indices = torch.cat(pages)
+        if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
+            st["indptr"].copy_(indptr, non_blocking=True)
+            st["indices"][:indices.shape[0]].copy_(indices)
+            return
         self.ex.attention.decode(self._wrappers[b], indptr, indices, st["last_page_len_host"], guard=False)  # graph-bound buffers
 
     def _ctx(self, b: int, variant: str = "dense") -> ForwardContext:
@@ -96,6 +101,8 @@ class DecodeGraphs:
         )
         if variant == "selecting":
             ctx = dataclasses.replace(ctx, extras=self.ex.extras.selecting(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
+        elif not self.ex.attention.geometry.use_flashinfer:
+            ctx = dataclasses.replace(ctx, extras=self.ex.extras.dense(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
         return ctx
 
     def capture(self, log=print) -> None:
@@ -111,7 +118,7 @@ class DecodeGraphs:
                 paged_kv_indptr_buffer=st["indptr"],
                 paged_kv_indices_buffer=st["indices"],
                 paged_kv_last_page_len_buffer=st["last_page_len"],
-            )
+            ) if self._ws is not None else None
             # Dummy rows: slot 0, one page (page 0). Position 0 keeps rope in range.
             dummy_pages = [torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(b)]
             self._plan(b, [1] * b, dummy_pages)

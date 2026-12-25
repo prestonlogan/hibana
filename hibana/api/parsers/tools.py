@@ -22,6 +22,8 @@ import uuid
 BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 FUNC = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DOTALL)
 PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+GLM_ARG = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>\n?(.*?)\n?</arg_value>", re.DOTALL)
+_GLM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]*$")
 TOOL_CALL_START = "<tool_call>"
 
 
@@ -84,6 +86,35 @@ def _json_call(body: str) -> dict | None:
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
 
 
+def _glm_call(body: str, schemas: dict[str, dict]) -> dict | None:
+    """Parse GLM-5.4 XML tool calls: `<tool_call>fn_name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`."""
+    first = body.find("<arg_key>")
+    name = (body if first < 0 else body[:first]).strip()
+    if not name or any(ch in name for ch in ("<", ">", "{", "}", "\n")):
+        return None
+    if first < 0:
+        if schemas and name not in schemas:
+            return None
+        if not schemas and not _GLM_NAME.fullmatch(name):
+            return None
+    args = {}
+    if first >= 0:
+        tail = body[first:]
+        pos = 0
+        count = 0
+        for am in GLM_ARG.finditer(tail):
+            if tail[pos:am.start()].strip():
+                return None
+            key = am.group(1).strip()
+            args[key] = _cast(am.group(2), schemas.get(name, {}).get(key))
+            pos = am.end()
+            count += 1
+        if count == 0 or tail[pos:].strip():
+            return None
+    return {"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
 def parse_tool_calls(text: str, tools: list[dict] | None) -> tuple[str, list[dict]]:
     """Returns (content_before_calls, openai_tool_calls)."""
     if not has_tool_call(text):
@@ -95,9 +126,10 @@ def parse_tool_calls(text: str, tools: list[dict] | None) -> tuple[str, list[dic
         schemas[fn.get("name", "")] = params
     calls = []
     for block in BLOCK.finditer(text):
-        m = FUNC.search(block.group(1))
+        body = block.group(1)
+        m = FUNC.search(body)
         if not m:
-            call = _json_call(block.group(1))  # a {"name", "arguments"} block (parsers/inkling.py writes them)
+            call = _json_call(body) or _glm_call(body, schemas)
             if call is not None:
                 calls.append(call)
             continue

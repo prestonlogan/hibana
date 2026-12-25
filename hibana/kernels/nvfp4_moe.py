@@ -11,7 +11,6 @@ count. A shape added here needs its struct and its dispatch line in csrc/nvfp4_m
 from __future__ import annotations
 
 import hashlib
-import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -46,17 +45,20 @@ assert all(s.max_rows <= MAX_ROWS for s in SHAPES.values())
 def _module():
     from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes() + _HEADER.read_bytes()).hexdigest()[:16]
     # FlashInfer's JIT flags: the epilogue's exp, division and flush to zero compile as TensorRT-LLM's do
-    return load(name=f"hibana_nvfp4_moe_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"],
+    return load(name=f"hibana_nvfp4_moe_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"],
                 verbose=False)
 
 
 def supports(w13: torch.Tensor, w2: torch.Tensor, topk: int) -> Shape | None:
     """The shape of these experts (uint8 w13 [E, 2I, H/2], w2 [E, H, I/2]) if the kernel is built for it, else
-    None (an unsupported tensor-parallel slice, or another model)."""
+    None (an unsupported tensor-parallel slice, another model, or a GPU without SM120's block-scaled MMA)."""
+    from hibana.hardware.gb10 import sm120
+    if not w13.is_cuda or not sm120(w13.device.index):
+        return None
     for s in SHAPES.values():
         if (w13.dtype == w2.dtype == torch.uint8 and tuple(w13.shape) == (s.experts, 2 * s.inter, s.hidden // 2)
                 and tuple(w2.shape) == (s.experts, s.hidden, s.inter // 2) and topk <= s.topk):

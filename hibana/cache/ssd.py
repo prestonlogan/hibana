@@ -1646,7 +1646,8 @@ class SsdTier:
         """What a block stores a row of per token: the KV pool's layers (the sliding pool's are a tail's alone), its
         page aux rows, and the extra per-page tensors."""
         kvp = self.kv_pool
-        out = [(f"kv.{j}.{t}", pool) for j, lid in enumerate(kvp.layer_ids) for t, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid]))]
+        out = [(f"kv.{j}.{t}", pool) for j, lid in enumerate(kvp.layer_ids)
+               for t, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid])) if pool is not None]
         return out + [(f"paux.{name}", pool) for name, pool in kvp.page_aux.items()] + self.extra_pages
 
     def _window_targets(self):

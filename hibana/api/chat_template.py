@@ -33,16 +33,22 @@ def _tojson(value, ensure_ascii=False, indent=None, separators=None, sort_keys=F
 class ChatTemplate:
     def __init__(self, snap: Path, defaults: tuple[tuple[str, object], ...] = (), chat_format: str = "qwen",
                  efforts: tuple[tuple[str, str], ...] = ()):
-        """`chat_format` (`Target.chat_format`): "inkling" renders with transformers' template dialect (its `tojson`
-        arguments and `generation` blocks) and turns `enable_thinking` into the template's `reasoning_effort`."""
+        """`chat_format` (`Target.chat_format`): "inkling" and "glm" render with transformers' template dialect (its
+        `tojson` keyword arguments and `generation` blocks); "inkling" turns `enable_thinking=False` into
+        `reasoning_effort="none"`, and "glm" closes its trailing `<think>` when `enable_thinking=False`."""
         self.defaults = dict(defaults)  # the target's template variables; a render's own kwargs win
         self.chat_format = chat_format
         self.efforts = dict(efforts) or None  # client effort -> the template's reasoning_effort (api/validation._EFFORT otherwise)
         inkling = chat_format == "inkling"
         source = (snap / "chat_template.jinja").read_text()
-        # transformers' dialect (its `tojson` arguments and `generation` blocks) for Inkling's template and any written
-        # for it (Qwen4's tokenizer-compat template marks its trainable spans with `generation`)
-        transformers = inkling or re.search(r"{%-?\s*generation\b", source) is not None
+        # transformers' dialect (`tojson(ensure_ascii=...)` and `generation` blocks) for Inkling, GLM-5.4, and any
+        # template using `generation` or keyword arguments on `tojson(...)`
+        transformers = (
+            inkling
+            or chat_format == "glm"
+            or re.search(r"{%-?\s*generation\b", source) is not None
+            or re.search(r"\btojson\s*\([^)]*=", source) is not None
+        )
         env = jinja2.Environment(
             loader=jinja2.BaseLoader(),
             trim_blocks=True,
@@ -72,10 +78,14 @@ class ChatTemplate:
         if self._effort_to_medium and "reasoning_effort" in kwargs:
             effort = kwargs.pop("reasoning_effort")
             kwargs.setdefault("medium_effort", effort in ("low", "medium"))
-        return self._template.render(
+        rendered = self._template.render(
             messages=messages,
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
             tools=tools,
             **{**self.defaults, **kwargs},
         )
+        # GLM-5.4's template always appends `<think>` at the assistant turn; close it without a trailing newline when thinking is off.
+        if self.chat_format == "glm" and add_generation_prompt and not enable_thinking and rendered.endswith("<think>"):
+            rendered += "</think>"
+        return rendered

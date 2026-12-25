@@ -92,10 +92,13 @@ class AcceptanceDepth:
 
     ADAPTIVE_BATCH = 4
 
-    def __init__(self, base, step_cost: float, alpha: float = 0.1, prior: float = 0.8):
+    def __init__(self, base, step_cost: float, alpha: float = 0.1, prior: float = 0.8, adaptive_batch: int | None = None):
         if step_cost <= 0:
             raise ValueError("HIBANA_SPEC_STEP_COST must be positive")
+        if adaptive_batch is not None and adaptive_batch < 1:
+            raise ValueError("HIBANA_SPEC_ADAPTIVE_BATCH must be a positive integer")
         self.base, self.step_cost, self.alpha, self.prior = base, step_cost, alpha, prior
+        self.adaptive_batch = self.ADAPTIVE_BATCH if adaptive_batch is None else adaptive_batch
 
     @property
     def depth(self) -> int:
@@ -112,7 +115,7 @@ class AcceptanceDepth:
 
     def choose(self, requests) -> int:
         cap = self.base.choose(requests)
-        if not cap or len(requests) > self.ADAPTIVE_BATCH:
+        if not cap or len(requests) > self.adaptive_batch:
             return cap
         return max(self.wanted(r, cap) for r in requests)
 
@@ -123,15 +126,18 @@ class AcceptanceDepth:
         request.spec_rate = ((1 - self.alpha) * a + self.alpha * accepted, (1 - self.alpha) * t + self.alpha * tested)
 
     def sizes_for(self, depth: int, sizes: tuple[int, ...]) -> tuple[int, ...]:
-        """The batch buckets verifying at `depth`: up to ADAPTIVE_BATCH those whose cap reaches it, above it those whose
-        cap is it."""
+        """The batch buckets verifying at `depth`: up to the bucket serving `adaptive_batch` those whose cap reaches it,
+        above it those whose cap is it."""
         cap = (lambda b: self.base.depth) if self.base.depths is None else (lambda b: self.base.depths.get(b, 0))
-        return tuple(b for b in sizes if (cap(b) >= depth if b <= self.ADAPTIVE_BATCH else cap(b) == depth))
+        limit = next((b for b in sizes if b >= self.adaptive_batch), sizes[-1]) if sizes else self.adaptive_batch
+        return tuple(b for b in sizes if (cap(b) >= depth if b <= limit else cap(b) == depth))
 
     @property
     def verify_depths(self) -> tuple[int, ...]:
         caps = self.base.depths or {1: self.base.depth}
-        small = max((d for b, d in caps.items() if b <= self.ADAPTIVE_BATCH), default=0)
+        buckets = sorted(caps)
+        limit = next((b for b in buckets if b >= self.adaptive_batch), buckets[-1])
+        small = max((d for b, d in caps.items() if b <= limit), default=0)
         return tuple(sorted(set(range(1, small + 1)) | {d for d in caps.values() if d}))
 
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import os
 from pathlib import Path
 
 import torch
@@ -19,10 +18,10 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "gdn_verify.cu"
 @functools.cache
 def module():
     from hibana.kernels.jit import load
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]
-    return load(name=f"hibana_gdn_verify_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"],
+    return load(name=f"hibana_gdn_verify_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"],
                 verbose=False)
 
 

@@ -6,7 +6,6 @@ The build is cached by torch under $HOME/.cache/torch_extensions, so it persists
 from __future__ import annotations
 
 import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -19,13 +18,12 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "fp8_gemv.cu"
 def _module():
     from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    arch = current().cuda_arch
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     # One build per source revision (as kernels/w3.py): checkouts of different revisions share the build cache.
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
     return load(
-        name=f"hibana_fp8_gemv_{revision}",
+        name=f"hibana_fp8_gemv_{revision}_{tag}",
         sources=[str(_SRC)],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
         verbose=False,

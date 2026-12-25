@@ -1,5 +1,6 @@
 """Constrained output: grammar masks for sampling and for a verify block of drafted tokens, and acceptance on
 masked logits. A small plain-text vocabulary stands in for Qwen's."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -55,6 +56,20 @@ def test_thinking_is_free_until_think_end(grammars):
     assert state.accept(ID['hmm']) and state.accept(ID['</think>'])
     state.fill(mask, 0)
     assert ID['hmm'] not in allowed(mask) and ID['{"'] in allowed(mask)
+
+
+@pytest.mark.parametrize('first', ['<think>', ' '])
+def test_an_open_start_may_open_a_thinking_block_first(grammars, first):
+    """A model that opens its thinking block itself (Mistral's [THINK]): the first token opens it or starts the grammar."""
+    state = GrammarState(replace(grammars.json_object(armed=False), think_start=ID['<think>']))
+    mask, walk = host_bitmask(1, V), host_bitmask(5, V)
+    state.fill_draft(ids('<think>', 'hmm', '</think>', '{"'), walk, 0)
+    assert allowed(walk, 1) == allowed(walk, 2) == set(range(V)) and ID['{"'] in allowed(walk, 3) and ID['hmm'] not in allowed(walk, 3)
+    state.fill(mask, 0)
+    assert allowed(mask) == allowed(walk, 0) and {ID['<think>'], ID['{"']} <= allowed(mask) and ID['hmm'] not in allowed(mask)
+    assert state.accept(ID[first]) and (first != '<think>' or state.accept(ID['hmm']) and state.accept(ID['</think>']))
+    state.fill(mask, 0)
+    assert ID['<think>'] not in allowed(mask) and ID['hmm'] not in allowed(mask)
 
 
 def test_draft_walk_masks_each_row_by_the_drafted_prefix_and_restores_the_state(grammars):

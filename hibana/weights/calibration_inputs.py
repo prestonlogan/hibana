@@ -270,7 +270,7 @@ def main():
     g.add_argument("--temperature", type=float, default=0.7)
     g.add_argument("--concurrency", type=int, default=16)
     b = sub.add_parser("build", help="render and tokenize the answers with the target's template")
-    b.add_argument("--target", required=True, help="qwen38, flashnext, nemotron or bolt")
+    b.add_argument("--target", required=True, help="qwen38, flashnext or nemotron")
     b.add_argument("--answers", type=Path, required=True)
     b.add_argument("--output", type=Path, required=True)
     b.add_argument("--max-tokens", type=int, default=4096, help="2048 for the 27B (its capture's limit)")

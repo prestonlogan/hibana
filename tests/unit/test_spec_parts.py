@@ -123,8 +123,13 @@ def test_acceptance_depth_follows_each_requests_rate_under_the_cap():
     assert wide.choose([hard] * 8) == 4 and wide.choose([hard] * 20) == 3 and wide.choose([hard]) <= 2
     assert wide.verify_depths == tuple(range(1, 9)) and wide.sizes_for(3, (1, 2, 4, 8, 16, 32)) == (1, 2, 4, 16, 32)
     assert wide.sizes_for(2, (1, 2, 4, 8, 16, 32)) == (1, 2, 4) and wide.sizes_for(4, (1, 2, 4, 8, 16, 32)) == (1, 2, 4, 8)
+    wide8 = AcceptanceDepth(BatchDepth({1: 6, 2: 5, 4: 4, 8: 4, 16: 3}, 6), step_cost=0.10, adaptive_batch=8)
+    assert wide8.choose([hard] * 8) <= 2 and wide8.choose([hard] * 16) == 3
+    assert wide8.sizes_for(2, (1, 2, 4, 8, 16)) == (1, 2, 4, 8) and wide8.sizes_for(3, (1, 2, 4, 8, 16)) == (1, 2, 4, 8, 16)
     with pytest.raises(ValueError):
         AcceptanceDepth(FixedDepth(4), 0.0)
+    with pytest.raises(ValueError):
+        AcceptanceDepth(FixedDepth(4), 0.1, adaptive_batch=0)
 
 
 # Adaptive verification for a scoring drafter (DFlash2): engine/depth.RowBudget

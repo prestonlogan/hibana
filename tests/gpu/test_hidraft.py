@@ -295,7 +295,7 @@ def test_selecting_verify_graph_exposes_queries_written_before_signal():
         max_context=16, max_batch=1, device=DEV, mrope=False, extras=Extras(), model=Model(),
         kv_pool=types.SimpleNamespace(nvfp4=False, pad_pages=lambda n: torch.zeros(n, dtype=torch.int32, device=DEV)),
         state_pool=None, target=types.SimpleNamespace(num_attention_heads=1),
-        attention=types.SimpleNamespace(paged_prefill=lambda *a, **kw: None),
+        attention=types.SimpleNamespace(paged_prefill=lambda *a, **kw: None, geometry=types.SimpleNamespace(use_flashinfer=True)),
     )
     spec = types.SimpleNamespace(
         ex=ex, device=DEV, k=1, inter_ssm=None, replay=None, conv_windows=None, aux_windows={},

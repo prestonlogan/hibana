@@ -29,7 +29,7 @@ When `HIBANA_MODEL_ALIAS` is set, chat and text completion responses report the 
 | `messages` | Nonempty conversation rendered with the pinned snapshot template; `image_url` parts on a target serving images ([images](#images)). Earlier assistant turns' `reasoning_content` is rendered on every target (Nemotron's template variable `truncate_history_thinking` defaults to false here; `chat_template_kwargs` can set it), so a new user turn appends to the cached prompt instead of changing it |
 | `stream` | Server-sent events ending with `[DONE]` |
 | `max_tokens` / `max_completion_tokens` | Requested output budget |
-| `temperature`, `top_p`, `top_k`, `seed` | Validated sampling parameters. An omitted `temperature` is OpenAI's 1.0 (with Hibana's defaults top_p 0.95 and top_k 20, kept because the fused sampled verify needs a top_k; not every model's generation config sets them); send `temperature: 0` for greedy. OpenCode sends no sampling fields, and greedy thinking looped until `max_tokens` in its runs. `/v1/completions` and `/generate` keep greedy as their default |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Validated sampling parameters. An omitted `temperature` is OpenAI's 1.0 (with Hibana's defaults top_p 0.95, top_k 20, and min_p 0, kept because the fused sampled verify needs a top_k; not every model's generation config sets them; `min_p` in `[0, 1]` drops tokens with probability below `min_p * max_p`); send `temperature: 0` for greedy. OpenCode sends no sampling fields, and greedy thinking looped until `max_tokens` in its runs. `/v1/completions` and `/generate` keep greedy as their default |
 | `stop` | A nonempty string or list of nonempty stop strings |
 | `n` | 1 to 16 choices (non-streaming). The prompt is prefilled once by a one-token primer and published to the prefix cache; the n samples resume at its last chunk end (at most 64 tokens re-prefilled each) and decode side by side, up to the batch size at a time. With a `seed`, choice i uses seed + i; use a temperature above 0 for distinct choices |
 | `chat_template_kwargs.enable_thinking` | True or false sets thinking on or off, over any effort level. Omitted, the effort decides (below), and with no effort thinking is on |
@@ -41,7 +41,7 @@ When `HIBANA_MODEL_ALIAS` is set, chat and text completion responses report the 
 | `response_format` omitted/null/`{"type":"text"}` | Ordinary text output |
 | `response_format: {"type":"json_object"}` / `{"type":"json_schema","json_schema":{"schema":{...}}}` | Constrained: a JSON object / JSON valid against the schema ([constrained output](#constrained-output)) |
 | `trace` | `false` excludes this request from the opt-in [trace sink](operations.md#request-traces); accepted on every generation route |
-| `accept_top_k`, `accept_margin` | Relaxed speculative acceptance for greedy requests: a drafted token is also accepted when the target ranks it within its top `accept_top_k` and within `accept_margin` logits of the argmax (a log-probability ratio; 1.0 means at least 37% of the top probability). Faster, and no longer the target's exact continuation; the per-request `spec_relaxed_tokens` counts such tokens. **A greedy request that sets neither field gets the server's default**, which the serving profile chooses ([operations](operations.md#serving-profiles); `fast`: top-3 within 2.0, Flash-Next with DFlash2 top-2 within 1.0, Inkling top-2 within 0.5, Bolt off; `exact`: off). Send `accept_top_k: 1` for the exact continuation on one request. On a sampled request with `accept_soft` the two fields are its gate instead: only a draft the request's law ranks within its top `accept_top_k` and within `accept_margin` nats of its top token gets e^s. A sampled request that sets both gets that gate (`1` and `0`: none); one that does not set both gets the server's `--accept-soft-gate` (none unless the server sets one; Inkling's `fast`: 3:2.0), whatever single field it sends. Accepted on every generation route |
+| `accept_top_k`, `accept_margin` | Relaxed speculative acceptance for greedy requests: a drafted token is also accepted when the target ranks it within its top `accept_top_k` and within `accept_margin` logits of the argmax (a log-probability ratio; 1.0 means at least 37% of the top probability). Faster, and no longer the target's exact continuation; the per-request `spec_relaxed_tokens` counts such tokens. **A greedy request that sets neither field gets the server's default**, which the serving profile chooses ([operations](operations.md#serving-profiles); `fast`: top-3 within 2.0, Flash-Next with DFlash2 top-2 within 1.0, Inkling top-2 within 0.5; `exact`: off). Send `accept_top_k: 1` for the exact continuation on one request. On a sampled request with `accept_soft` the two fields are its gate instead: only a draft the request's law ranks within its top `accept_top_k` and within `accept_margin` nats of its top token gets e^s. A sampled request that sets both gets that gate (`1` and `0`: none); one that does not set both gets the server's `--accept-soft-gate` (none unless the server sets one; Inkling's `fast`: 3:2.0), whatever single field it sends. Accepted on every generation route |
 | `accept_soft` | Relaxed speculative acceptance for sampled requests, s ≥ 0: a drafted token y (MTP, DFlash2 or DSpark) keeps its acceptance draw u and is also accepted when u · q(y) < e^s · p(y), q the draft's law and p the request's. No token then comes out more than e^s times as often as the target's law gives it (KL to the target ≤ s); `0` is exact sampling. Unset: the server's `--accept-soft` (`HIBANA_ACCEPT_SOFT`; `fast` 0.5 on Flash-Next and Nemotron, 0.25 on Inkling, gated 3:2.0; 0 elsewhere). With a gate (`accept_top_k` and `accept_margin` above, or the server's `--accept-soft-gate`, `HIBANA_ACCEPT_SOFT_GATE`) a draft outside it takes the exact test, so it never comes out more often than the target gives it. Greedy requests ignore it |
 
 `GET /get_server_info` reports `speculative.draft` (the served draft
@@ -116,8 +116,8 @@ engine.
 
 ## Images
 
-Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both), and the 27B and
-Flash-Next theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+Nemotron Super serves its checkpoint's vision encoder (`HIBANA_VISION`, on by default), and the 27B,
+Flash-Next, Qwen4 and NemoChonk theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
 then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
 base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
 server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
@@ -156,6 +156,9 @@ cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning
 parser does, everything is then content.
+
+NemoChonk serves its checkpoint's Pixtral vision encoder with `HIBANA_VISION=1` (off by default; `patch = 14`,
+`spatial_merge = 2`, `max_image_size = 1540`, row-break tokens; [NemoChonk](nemochonk.md#tokenizer-chat-format-and-vision)).
 
 ## Anthropic Messages
 

@@ -2,7 +2,7 @@
 import pytest
 
 from hibana import config
-from hibana.target import DEFAULT_TARGET, FLASHNEXT, INKLING, NEMOTRON, NEMOTRON_BOLT, QWEN38, QWEN4, TARGETS, get
+from hibana.target import DEFAULT_TARGET, FLASHNEXT, GLM54, INKLING, NEMOCHONK, NEMOTRON, QWEN38, QWEN4, TARGETS, get
 from hibana.cache import ledger, state_pool
 from hibana.cache.spec_budget import verify_bytes
 
@@ -10,7 +10,8 @@ from hibana.cache.spec_budget import verify_bytes
 def test_default_target_matches_the_pinned_constants():
     t = QWEN38
     assert get(None) is DEFAULT_TARGET is t and get("qwen38") is t and TARGETS == {
-        "qwen38": t, "flashnext": FLASHNEXT, "nemotron": NEMOTRON, "bolt": NEMOTRON_BOLT, "inkling": INKLING, "qwen4": QWEN4}
+        "qwen38": t, "flashnext": FLASHNEXT, "nemotron": NEMOTRON, "inkling": INKLING, "qwen4": QWEN4,
+        "nemochonk": NEMOCHONK, "glm54": GLM54}
     assert (t.model_id, t.model_revision, t.model_cache_key, t.architecture) == (config.MODEL_ID, config.MODEL_REVISION, config.MODEL_CACHE_KEY, config.MODEL_ARCHITECTURE)
     assert (t.hidden_size, t.num_layers, t.vocab_size, t.context_length) == (config.HIDDEN_SIZE, config.NUM_LAYERS, config.VOCAB_SIZE, config.CONTEXT_LENGTH)
     assert (t.num_attention_heads, t.num_kv_heads, t.head_dim, t.rotary_dim) == (config.NUM_ATTENTION_HEADS, config.NUM_KV_HEADS, config.HEAD_DIM, int(config.HEAD_DIM * config.PARTIAL_ROTARY_FACTOR))
@@ -70,3 +71,23 @@ def test_inkling_numbers_its_layer_visits():
     assert t.kv_bytes_per_token == 2 * 8 * 128 * 48 and t.rotary_dim == 0
     assert t.state_bytes_per_slot == 48 * 3 * (2 * 1024 + 2 * 2304) * 2 == ledger.Ledger(target=t).target.state_bytes_per_slot
     assert (t.chat_format, t.stop_token_ids, t.kv_formats) == ("inkling", (200006,), ("fp8", "sim-bf16"))
+
+
+def test_nemochonk_target_geometry():
+    t = NEMOCHONK
+    assert get("nemochonk") is t and t.family == "nemochonk" and t.recurrence == "gdp"
+    assert (t.num_layers, len(t.gdn_layer_ids), len(t.attention_layer_ids)) == (40, 32, 8)
+    assert t.attention_layer_ids == [3, 7, 12, 17, 22, 27, 32, 36]
+    assert (t.ffn_layer_types.count("dense"), t.ffn_layer_types.count("moe"), t.ffn_layer_types.count("none")) == (4, 28, 8)
+    assert (t.linear_num_householder, t.conv_dim, t.conv_state_len) == (3, 16896, 3)
+    assert t.kv_bytes_per_token == (528 + 132) * 8 == 5280
+    assert (t.mtp_prefix, t.kv_formats, t.chat_format, t.stop_token_ids) == ("mtp_", ("fp8",), "mistral", (2,))
+
+
+def test_glm54_target_geometry():
+    t = GLM54
+    assert get("glm54") is t and t.family == "glm54"
+    assert (t.hidden_size, t.num_layers, t.vocab_size) == (6144, 78, 154880)
+    assert len(t.attention_layer_ids) == 78 and t.gdn_layer_ids == []
+    assert (t.num_experts, t.experts_per_token, t.moe_intermediate_size) == (256, 8, 2048)
+    assert (t.indexer_budget, t.stop_token_ids, t.chat_format) == (2048, (154820, 154827, 154829), "glm")

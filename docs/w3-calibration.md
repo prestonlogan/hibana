@@ -69,7 +69,7 @@ at `bc7984f`), ShareGPT reasoning traces and MMLU validation answers. Their buil
 
 The profiles that use 3-bit copies (`fast`, `throughput`)
 serve `$HIBANA_RESULTS/w3-checkpoints/<target>-current` (`qwen38-current`,
-`flashnext-current`, `nemotron-current`). Every `hibana serve` (one Spark or two) keeps that link on the target's published
+`flashnext-current`, `nemotron-current`, `nemochonk-current`). Every `hibana serve` (one Spark or two) keeps that link on the target's published
 checkpoint, pinned by revision in the target's config (`W3_REPO`, `W3_REVISION`)
 (`python -m hibana.weights.w3_checkpoint fetch`; `HF_TOKEN` is passed through for a private repository):
 
@@ -82,7 +82,8 @@ Every target has one: Flash-Next's (`yemara/Qwen3.8-Flash-Next-NVFP4-sharar-w3-q
 quantization-aware distillation, [below](#qad-trunk-flash-next), and the GPTQ routed experts) and the 27B's
 (`yemara/Qwen3.8-27B-NVFP4-sharar-w3`, GPTQ from the FP8 release on the `bc7984f`
 inputs), and Nemotron's (`shadowpa0327/NVIDIA-Nemotron-3.5-Super-NVFP4-sharar-w3`: the GPTQ trunk projections and
-routed experts), which its `fast` and `throughput` require: without one they refuse to start. To serve a new
+routed experts), and NemoChonk's (`shadowpa0327/NemoChonk-Nano-95B-A7B-W3-GPTQ`: the GPTQ mixers, LM head, and
+14,336 routed experts), which their `fast` and `throughput` profiles require: without one they refuse to start. To serve a new
 calibration, point the link at its directory or set
 `HIBANA_W3_CHECKPOINT=/path/to/calibrated-w3`.
 

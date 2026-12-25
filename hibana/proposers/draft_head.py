@@ -65,6 +65,16 @@ def _weight_scale(lin) -> torch.Tensor | None:
     return lin.scale if hasattr(lin, "scale") else lin.weight_scale
 
 
+def _is_mxfp8_scale(lin, scale: torch.Tensor | None) -> bool:
+    """Whether `scale` is an `Mxfp8Linear`'s (NemoChonk): an E8M0 exponent per block of 32 weights, not one scalar."""
+    return (
+        scale is not None
+        and scale.dtype == torch.uint8
+        and scale.dim() == 2
+        and scale.shape == (lin.out_features, lin.in_features // 32)
+    )
+
+
 class ShortlistHead:
     """The rows `ids` of an FP8 lm_head (Flash-Next's `TrunkLinear`; every row when `ids` is None, also of Nemotron's
     `Fp8Linear`), as they are or as a 3-bit (`fmt="w3"`) or 2-bit (`"w2"`) copy; with `rescore` > 1 the copy's logits only pick
@@ -132,7 +142,7 @@ class ShortlistHead:
             cand, exact = self._shortlist(flat, logits, max(self.rescore, k))
             values, order = exact.topk(k, dim=-1)
             scale = _weight_scale(self.source)
-            scale = scale.float().reshape(()) if scale is not None else 1.0
+            scale = scale.float().reshape(()) if scale is not None and not _is_mxfp8_scale(self.source, scale) else 1.0
             values, ids = (values * scale).to(torch.bfloat16), cand.gather(-1, order)
         else:
             values, local = logits.topk(k, dim=-1)
@@ -152,7 +162,8 @@ class ShortlistHead:
             cand, exact = self._shortlist(flat, logits, max(self.rescore, r))
             values, order = exact.topk(r, dim=-1)
             scale = _weight_scale(self.source)
-            values, ids = values * (scale.float().reshape(()) if scale is not None else 1.0), cand.gather(-1, order)
+            mult = scale.float().reshape(()) if scale is not None and not _is_mxfp8_scale(self.source, scale) else 1.0
+            values, ids = values * mult, cand.gather(-1, order)
         else:
             values, local = logits.topk(r, dim=-1)
             values, ids = values.float(), self._global(local)
@@ -160,9 +171,14 @@ class ShortlistHead:
 
     def _shortlist(self, x: torch.Tensor, logits: torch.Tensor, r: int) -> tuple[torch.Tensor, torch.Tensor]:
         """The shortlist's global ids [M, r] and their logits by the target head's FP8 rows, without the
-        common weight scale [M, r]."""
+        common weight scale (an MXFP8 head's per-block scales are applied) [M, r]."""
         cand = self._global(logits.topk(r, dim=-1).indices)
         rows = self.source.weight[cand].float()  # [M, r, K] of the target's head
+        scale = _weight_scale(self.source)
+        if _is_mxfp8_scale(self.source, scale):
+            from hibana.kernels.mxfp8 import e8m0_to_f32
+            m, cr, k = rows.shape
+            rows = (rows.view(m, cr, k // 32, 32) * e8m0_to_f32(scale[cand])[..., None]).reshape(m, cr, k)
         return cand, torch.bmm(rows, x.float().unsqueeze(-1)).squeeze(-1)
 
 
@@ -177,6 +193,13 @@ def pack_head(lin, fmt: str = "w3", rows_per_chunk: int = 16384):
     """3-bit (`w3`) or 2-bit (`w2`: four levels, fitted group scales) copy of an FP8 head [N, K] (`TrunkLinear` or
     `Fp8Linear`), dequantized a slice at a time (the whole lm_head in FP32 would be a 2.5 GB temporary)."""
     scale = _weight_scale(lin)
+    if _is_mxfp8_scale(lin, scale):
+        from hibana.kernels.mxfp8 import e8m0_to_f32
+        def read_mxfp8(r0: int, r1: int) -> torch.Tensor:
+            s_f32 = e8m0_to_f32(scale[r0:r1])
+            w = lin.weight[r0:r1].float().view(r1 - r0, lin.in_features // 32, 32)
+            return (w * s_f32[..., None]).reshape(r1 - r0, lin.in_features)
+        return pack_rows(read_mxfp8, lin.out_features, lin.in_features, fmt, rows_per_chunk)
     return pack_rows(lambda r0, r1: lin.weight[r0:r1].float() * scale.float() if scale is not None else lin.weight[r0:r1].float(),
                      lin.out_features, lin.in_features, fmt, rows_per_chunk)
 

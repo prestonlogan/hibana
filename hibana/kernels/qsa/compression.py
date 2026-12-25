@@ -3,14 +3,26 @@
 from functools import lru_cache
 import math
 from pathlib import Path
+import re
 
 import torch
 
+from hibana.hardware.gb10 import CAPABILITIES
 from .maintenance_plan import CompressionPlan
 
 
-CUDA_FLAGS = ['-std=c++20', '-O3', '-lineinfo', '--fmad=false',
-              '-gencode=arch=compute_121,code=sm_121']
+CUDA_FLAGS = ['-std=c++20', '-O3', '-lineinfo', '--fmad=false']
+
+
+def cuda_flags() -> list[str]:
+    """CUDA_FLAGS for the GPU's architecture, without the arch-specific features (`hardware.gb10.build_arch`, e.g.
+    12.1a -> sm_121, 11.0a -> sm_110)."""
+    from hibana.hardware.gb10 import build_arch
+    match = re.match(r'(\d+)\.(\d+)', build_arch())
+    if not match:
+        raise ValueError(f'unexpected CUDA arch {build_arch()!r}')
+    sm = match.group(1) + match.group(2)
+    return [*CUDA_FLAGS, f'-gencode=arch=compute_{sm},code=sm_{sm}']
 
 
 @lru_cache(maxsize=None)
@@ -20,11 +32,11 @@ def load_compressor(build_directory=None):
     build = Path(build_directory).resolve() if build_directory is not None else None
     if build is not None:
         build.mkdir(parents=True, exist_ok=True)
-    if torch.cuda.get_device_capability() != (12, 1):
-        raise RuntimeError('QSA key compression is compiled only for SM121')
+    if torch.cuda.get_device_capability() not in CAPABILITIES:
+        raise RuntimeError('QSA key compression requires a supported GPU (SM121 or SM110)')
     module = tvm_ffi.cpp.load('qsa_compress_fp32_rope',
         sources=str(Path(__file__).parent/'csrc/compression.cu'),
-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
+        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
     return Compressor(module)
 
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hibana"
-version = "0.3.0"
-description = "Local inference engine for Qwen3.8-27B, Qwen3.8-Flash-Next, Nemotron 3.5 Super and Nemotron 3.5 Bolt on one or two NVIDIA GB10 (DGX Spark)"
+version = "0.5.0"
+description = "Local inference engine for Qwen3.8-27B, Qwen3.8-Flash-Next, Nemotron 3.5 Super, Inkling 2 Mini, Qwen4-35B-A3B, NemoChonk and GLM-5.4 on NVIDIA GB10 (DGX Spark) and Jetson AGX Thor"
 readme = "README.md"
 requires-python = "==3.12.*"  # the tested interpreter: uv installs and uses a managed 3.12
 license = {file = "LICENSE"}
@@ -45,7 +45,7 @@ gb10 = [
   "torch==2.13.0+cu130",
   "flashinfer-python==0.6.17",
   "flashinfer-jit-cache==0.6.17+cu130",
-  "b12x==1.5.0",  # Bolt's projections and routed experts (model/bolt/linear.py, kernels/b12x_iq2_moe.py)
+  "nvidia-cutlass-dsl-libs-cu13==4.7.1",  # FlashInfer's CuTe DSL kernels load the CUDA 13 build only when it is installed
   "triton==3.8.0",
   "einops==0.8.2",
   "ninja==1.13.2",  # first-use builds of the CUDA kernels
@@ -68,7 +68,6 @@ constraint-dependencies = [
   "annotated-types==0.8.0",
   "anyio==4.15.0",
   "apache-tvm-ffi==0.1.13.post3",
-  "b12x==1.5.0",
   "certifi==2026.7.22",
   "charset-normalizer==3.5.1",
   "click==8.5.0",
@@ -193,3 +192,4 @@ hibana = ["benchmark_data/*.txt"]
 "hibana.kernels" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp"]
 "hibana.kernels.qsa" = ["csrc/*.cu", "csrc/LICENSE.*", "LICENSE.vllm", "README.md"]
 "hibana.kernels.cute.gdn" = ["LICENSE", "README.md"]
+"hibana.v1.models.glm54.target.kernels" = ["csrc/*.cu", "csrc/*.cuh", "csrc/moe_LICENSE.txt"]

@@ -38,8 +38,7 @@ copy's under `data_parallel`; `POST /flush_cache` fans out to every copy.
 Flash-Next `fast` on four Sparks: the 11-item feature check (thinking, sampling, streaming, tools, JSON schema,
 `/v1/messages`) passes through the router; 16 concurrent 512-token requests 743 tok/s against 240 on one Spark, 32 at
 911 (one Spark's queue rejects that many); four 16K-token conversations at once land on four copies, and their second
-turns start in 0.10-0.25 s from the cached prefix (6-7.5 s cold). Bolt `fast` (no tensor-parallel mode): the same
-feature check passes; 16 concurrent requests 760 tok/s, 32 at 620-805.
+turns start in 0.10-0.25 s from the cached prefix (6-7.5 s cold).
 
 ## Limits
 

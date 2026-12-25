@@ -12,7 +12,9 @@ supplies the allowed-token mask wherever a token is chosen:
   verify graphs are unchanged.
 
 Reasoning is free: when the output starts inside a thinking block, the grammar applies from the first token after
-`</think>`. The grammar allows leading whitespace and, once complete, only the stop tokens.
+`</think>`. A template whose model opens the block itself (Mistral's `[THINK]`) gives an open start instead: the first
+token may be `think_start`, else the grammar applies from it. The grammar allows leading whitespace and, once
+complete, only the stop tokens.
 """
 
 from __future__ import annotations
@@ -39,9 +41,10 @@ class Constraint:
     armed: bool = True  # False: the output starts inside a thinking block; the grammar starts after `think_end`
     think_end: int | None = None
     ebnf: str = ""
+    think_start: int | None = None  # with armed False: the first token may open the block, else the grammar starts
 
     def __reduce__(self):
-        return Constraint, (None, self.kind, self.armed, self.think_end, self.ebnf)
+        return Constraint, (None, self.kind, self.armed, self.think_end, self.ebnf, self.think_start)
 
 
 class GrammarState:
@@ -51,9 +54,18 @@ class GrammarState:
         self.matcher = xgr.GrammarMatcher(constraint.compiled, max_rollback_tokens=ROLLBACK)
         self.armed = constraint.armed
         self.think_end = constraint.think_end
+        self.think_start = None if constraint.armed else constraint.think_start  # set until the first token
+
+    def _opens(self, token: int) -> bool:
+        """The first token of an open start: True if it opens the thinking block, else the grammar applies from it."""
+        opens, self.think_start = token == self.think_start, None
+        self.armed = not opens
+        return opens
 
     def accept(self, token: int) -> bool:
         """Advance by one emitted token; False if the grammar forbids it (the request is then finished)."""
+        if self.think_start is not None and self._opens(token):
+            return True
         if not self.armed:
             if token == self.think_end:
                 self.armed = True
@@ -66,7 +78,12 @@ class GrammarState:
 
     def fill(self, bitmask: torch.Tensor, row: int) -> None:
         """The allowed next tokens into bitmask[row] (int32 words, bit i of word w is token 32w + i)."""
-        if self.armed and not self.matcher.is_terminated():
+        if self.think_start is not None:  # the grammar's first tokens or think_start
+            self.matcher.fill_next_token_bitmask(bitmask, row)
+            word, bit = divmod(self.think_start, 32)
+            value = (int(bitmask[row, word]) & 0xFFFFFFFF) | (1 << bit)
+            bitmask[row, word] = value - (1 << 32) if value >= 1 << 31 else value
+        elif self.armed and not self.matcher.is_terminated():
             self.matcher.fill_next_token_bitmask(bitmask, row)
         else:  # thinking, or the grammar already took its stop token (the request ends with it)
             bitmask[row].fill_(-1)
@@ -75,12 +92,14 @@ class GrammarState:
         """Masks for a verify block: row + j gets the state after drafted[:j], for j = 0 .. len(drafted). Rows after
         the first drafted token the grammar forbids allow everything (acceptance never reaches them). The state is
         restored afterwards."""
-        armed, taken = self.armed, 0
+        armed, think_start, taken = self.armed, self.think_start, 0
         for j in range(len(drafted) + 1):
             self.fill(bitmask, row + j)
             if j == len(drafted):
                 break
             token = drafted[j]
+            if self.think_start is not None and self._opens(token):
+                continue
             if not self.armed:
                 if token == self.think_end:
                     self.armed = True
@@ -94,7 +113,7 @@ class GrammarState:
                 break
         if taken:
             self.matcher.rollback(taken)
-        self.armed = armed
+        self.armed, self.think_start = armed, think_start
 
 
 def host_bitmask(rows: int, vocab: int) -> torch.Tensor:
@@ -156,16 +175,32 @@ class Grammars:
     WS = "root ::= [ \\t\\n]{0,4}"
     MAX_WS = 24  # one JSON whitespace run: a newline and deep indentation
 
-    def __init__(self, vocab: list[str], vocab_size: int, stop_ids, think_end: int | None, byte_level: bool = True):
-        """vocab: token strings by id, byte-level BPE encoded (Qwen) or, for tests, plain text (byte_level=False)."""
+    def __init__(self, vocab: list[str] | list[bytes | str], vocab_size: int, stop_ids, think_end: int | None,
+                 byte_level: bool = True, tool_vocab: list[bytes | str] | None = None, think_start: int | None = None):
+        """vocab: token strings by id, byte-level BPE encoded (Qwen) or raw bytes/plain text (byte_level=False).
+        think_start: the token that opens a thinking block, for an open start (Constraint.think_start)."""
         self._vocab, self.vocab_size, self.stop_ids, self.think_end = vocab, vocab_size, list(stop_ids), think_end
+        self.think_start = think_start
         self.byte_level = byte_level
+        self._tool_vocab = tool_vocab
         self._compiler = None
+        self._tool_compiler = None
         self._lock = threading.Lock()
 
     @classmethod
+    def from_tekken(cls, tokenizer, vocab_size: int, stop_ids) -> "Grammars":
+        """`tokenizer` is a `TekkenTokenizer` or its `_tok` adapter (`VocabType.RAW`)."""
+        adapter = getattr(tokenizer, "_tok", tokenizer)
+        vocab = adapter.raw_vocab()
+        tool_vocab = adapter.raw_vocab(("[TOOL_CALLS]", "[ARGS]"))
+        return cls(vocab, vocab_size, stop_ids, adapter.token_to_id("[/THINK]"),
+                   byte_level=False, tool_vocab=tool_vocab, think_start=adapter.token_to_id("[THINK]"))
+
+    @classmethod
     def from_tokenizer(cls, tokenizer, vocab_size: int, stop_ids) -> "Grammars":
-        """`tokenizer` is a `tokenizers.Tokenizer` (byte-level BPE, as Qwen's)."""
+        """`tokenizer` is a `tokenizers.Tokenizer` (byte-level BPE, as Qwen's) or a Tekken adapter."""
+        if getattr(tokenizer, "is_tekken", False):
+            return cls.from_tekken(tokenizer, vocab_size, stop_ids)
         ids = tokenizer.get_vocab(with_added_tokens=True)
         vocab = [""] * (max(ids.values()) + 1)
         for text, i in ids.items():
@@ -181,6 +216,17 @@ class Grammars:
                                          stop_token_ids=self.stop_ids, add_prefix_space=False)
                 self._compiler = xgr.GrammarCompiler(info, cache_enabled=True)
             return self._compiler
+
+    @property
+    def tool_compiler(self):
+        if self._tool_vocab is None:
+            return self.compiler
+        with self._lock:
+            if self._tool_compiler is None:
+                info = xgr.TokenizerInfo(self._tool_vocab, vocab_type=xgr.VocabType.RAW, vocab_size=self.vocab_size,
+                                         stop_token_ids=self.stop_ids, add_prefix_space=False)
+                self._tool_compiler = xgr.GrammarCompiler(info, cache_enabled=True)
+            return self._tool_compiler
 
     def _compile(self, grammar, kind: str, armed: bool) -> Constraint:
         ebnf = str(xgr.Grammar.concat(xgr.Grammar.from_ebnf(self.WS), grammar))
@@ -204,8 +250,36 @@ class Grammars:
         return self._compile(grammar, "json_object", armed)
 
     def tool_call(self, tools: list[dict], name: str | None, armed: bool) -> Constraint:
-        """Qwen3.8's XML tool calls (api/parsers/tools.py): one call to `name`, or one or more calls to any tool.
-        Function and parameter names come from the schemas; values are free text without `</`."""
+        """Tool-call grammar: Mistral `[TOOL_CALLS]name[ARGS]{...}` on Tekken, or Qwen3.8 XML blocks."""
+        if self._tool_vocab is not None:
+            specs = []
+            for tool in tools:
+                fn = tool.get("function", tool)
+                fn_name = fn.get("name") if isinstance(fn, dict) else None
+                if not isinstance(fn_name, str) or not fn_name:
+                    raise ValueError("each tool definition must include a non-empty function name")
+                if name is not None and fn_name != name:
+                    continue
+                schema = fn.get("parameters") or {"type": "object"}
+                try:
+                    specs.append(xgr.structural_tag.SequenceFormat(elements=[
+                        xgr.structural_tag.TokenFormat(token="[TOOL_CALLS]"),
+                        xgr.structural_tag.ConstStringFormat(value=fn_name),
+                        xgr.structural_tag.TokenFormat(token="[ARGS]"),
+                        xgr.structural_tag.JSONSchemaFormat(json_schema=schema),
+                    ]))
+                except Exception as exc:  # noqa: BLE001 - xgrammar raises RuntimeError/ValidationError on bad schemas
+                    raise ValueError(f"unsupported tool schema for {fn_name!r}: {exc}") from exc
+            if not specs:
+                raise ValueError(f"tool_choice names {name!r}, which is not among the tools")
+            one = specs[0] if len(specs) == 1 else xgr.structural_tag.OrFormat(elements=specs)
+            fmt = one if name is not None else xgr.structural_tag.PlusFormat(content=one)
+            try:
+                st = xgr.StructuralTag(format=fmt)
+                compiled = self.tool_compiler.compile_structural_tag(st)
+            except Exception as exc:  # noqa: BLE001 - xgrammar raises RuntimeError for unsupported tool schemas
+                raise ValueError(f"unsupported tool schema: {exc}") from exc
+            return Constraint(compiled, "tool_call", armed, self.think_end)
         calls = []
         for tool in tools:
             fn = tool.get("function", tool)

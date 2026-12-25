@@ -61,9 +61,10 @@ def graph_bytes(max_batch: int) -> int:
     return max(GIB // 2, int(1.77 * GIB * max_batch / 64))
 
 
-def workspace_bytes(max_batch: int) -> int:
-    """FlashInfer's decode, prefill and verify workspaces (`Executor.__init__`); the prefill and verify ones grow with
-    each 64 rows."""
+def workspace_bytes(max_batch: int, target=None) -> int:
+    """FlashInfer's decode, prefill and verify workspaces (`Executor.__init__`); 0 for targets with native attention."""
+    if target is not None and not target.use_flashinfer:
+        return 0
     wide = max(1, -(-max_batch // 64))
     return (128 + 256 * wide + 128 * wide) * 2**20
 
@@ -71,7 +72,7 @@ def workspace_bytes(max_batch: int) -> int:
 def after_plan_bytes(max_batch: int, target=None) -> dict[str, int]:
     """Hibana's own allocations after the pool plan, by part (the cached activations `target`'s own when it sets them)."""
     activations = (target.activation_bytes if target is not None else 0) or ACTIVATION_BYTES
-    return {"workspaces": workspace_bytes(max_batch), "graphs": graph_bytes(max_batch), "first_use": FIRST_USE_BYTES,
+    return {"workspaces": workspace_bytes(max_batch, target), "graphs": graph_bytes(max_batch), "first_use": FIRST_USE_BYTES,
             "activations": activations}
 
 

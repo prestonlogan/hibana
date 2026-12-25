@@ -11,7 +11,7 @@ def test_defaults_match_the_old_module_defaults():
     assert (c.w3_decode, c.w3_checkpoint, c.w3_warning, c.stable_numerics, c.device_accept) == (False, None, None, False, False)
     assert (c.flashnext_trunk, c.draft_head, c.draft_head_rescore, c.draft_vocab) == ("fp8", "fp8", 8, 0)
     assert (c.accept_default, c.qsa_sparse_graphs, c.ssd_gib, c.traces_max_mib) == ("off", True, 200.0, 32768)
-    assert not c.ssd and c.max_context is None and c.spec is None and c.cuda_arch == "12.1a"
+    assert not c.ssd and c.max_context is None and c.spec is None and c.cuda_arch is None
 
 
 def test_accept_soft_is_a_finite_number_at_least_zero():

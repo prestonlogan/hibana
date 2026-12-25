@@ -125,10 +125,11 @@ class MtpProposer:
         return self.cache_identity, export, import_
 
     def stored_pages(self):
-        """The draft layer's KV, indexed by the target's page ids: stored with the target's KV blocks, so a restored
-        prefix keeps the draft's attention history too."""
+        """The draft layer's KV (and any indexer `page_aux`), indexed by the target's page ids: stored with the target's
+        KV blocks, so a restored prefix keeps the draft's attention history too."""
         kv = self.head.kv
-        return [(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
+        return ([(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
+                + [(f"draft.paux.{name}", pool) for name, pool in kv.page_aux.items()])
 
     def _state(self, req) -> MtpState:
         if req.proposer_state is None:
@@ -276,6 +277,25 @@ class MtpProposer:
         if self._upload_done is not None:
             self._upload_done.record()
             self._upload_pending = True
+        if getattr(self.head, "BATCH_WRITE_KV", False):
+            hids, page_slices, updates = [], [], []
+            for row, (req, tokens) in enumerate(zip(requests, emitted)):
+                state = self._state(req)
+                count = len(tokens)
+                start, end = req.committed_len - count, req.committed_len
+                norm = features.norm[row, :count]
+                hids.append(state.pending_hidden if count == 1 else torch.cat([state.pending_hidden, norm[:count - 1]]))
+                page_slices.append(req.pages[start:end])
+                updates.append((state, req, tokens, norm, count, row))
+            all_hidden = hids[0] if len(hids) == 1 else torch.cat(hids, dim=0)
+            all_pages = page_slices[0] if len(page_slices) == 1 else torch.cat(page_slices, dim=0)
+            self.head.write_kv(device_tokens, all_hidden, None, all_pages)
+            for state, req, tokens, norm, count, row in updates:
+                state.last_hidden = norm[-1].clone()
+                state.pending_token = None if req.finished else int(tokens[-1])
+                state.pending_hidden = None if req.finished else features.norm[row, count - 1:count]
+                state.draft_pos = req.committed_len
+            return
         offset = 0
         for row, (req, tokens) in enumerate(zip(requests, emitted)):
             self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])

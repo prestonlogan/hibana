@@ -6,14 +6,12 @@ the Triton kernel of `inkling_attention`, re-exported here.
 from __future__ import annotations
 
 import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 
 from hibana.kernels.inkling_attention import attention  # noqa: F401 (re-exported: kernels.attention)
-from hibana.kernels.nf12 import Nf12
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "inkling.cu"
 MOE_ROWS = 64  # calls up to this many rows (decode, verification) route with `route`
@@ -25,10 +23,10 @@ QKV_ROWS = 24  # rows `qkv` takes (from GEMV_ROWS + 1)
 def _module():
     from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_inkling_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+    return load(name=f"hibana_inkling_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
 def mix(states: torch.Tensor, count: int, partial: torch.Tensor, queries: torch.Tensor, outputs: int, weight: torch.Tensor,
@@ -92,24 +90,19 @@ def route_logits(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor:
     return _module().route_logits(x, router)
 
 
-def _operands(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None, second: int | None,
+def _operands(x: torch.Tensor, weight: torch.Tensor, first: int | None, second: int | None,
               scales: torch.Tensor | None) -> tuple:
-    """`gemv`'s and `qkv`'s matrix arguments for the extension: (w, first, second, scales, escapes), empty for none."""
-    if isinstance(weight, Nf12):
-        if (first, second, scales) != (None, None, None):
-            raise ValueError("an NF12 copy carries its own segments and scales")
-        return (weight.packed, *weight.bounds, weight.scales, weight.escapes)
+    """`gemv`'s and `qkv`'s matrix arguments for the extension: (w, first, second, scales), empty for none."""
     n = weight.shape[0]
     return (weight, n if first is None else first, n if second is None else second,
-            x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
+            x.new_empty(0, dtype=torch.float32) if scales is None else scales)
 
 
-def gemv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
+def gemv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second: int | None = None,
          scales: torch.Tensor | None = None) -> torch.Tensor:
     """x [M, K] BF16 (M <= GEMV_ROWS) and a matrix [N, K] -> x @ weight.T, BF16 [M, N], accumulated in FP32. The matrix
     may be up to three stacked ones, from rows `first` and `second`, each BF16 or E4M3 with its FP32 scale in
-    `scales`; with x [S, M, K] the second reads x[1] and the third x[2]. Or `weight` is a BF16 matrix's 12-bit copy
-    (`nf12.Nf12`, its stacked parts the segments): the BF16 matrix's result bit for bit, from three quarters of the bytes."""
+    `scales`; with x [S, M, K] the second reads x[1] and the third x[2]."""
     return _module().gemv(x, *_operands(x, weight, first, second, scales))
 
 
@@ -139,18 +132,17 @@ def qkv_splits(n: int, k: int, device: torch.device | None = None) -> int:
     return max(d for d in range(1, steps + 1) if steps % d == 0 and tiles * d <= 2 * sms)
 
 
-def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
+def qkv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second: int | None = None,
         scales: torch.Tensor | None = None, *, splits: int = 1, act: int = 0) -> torch.Tensor:
     """`gemv` of GEMV_ROWS + 1 to QKV_ROWS rows on the tensor cores, activations kept BF16: x [M, K] or [S, M, K] and
     one to three stacked matrices [N, K] (K a multiple of 256; rows from `first` and `second`), BF16 or E4M3 with
-    their `scales`, or a BF16 matrix's 12-bit copy (its parts the segments; the matrix's bits) -> BF16 [M, N]. Its
-    sums differ from `gemv`'s and cuBLAS's in FP32's order. A single matrix may split K in `splits` slices
-    (`qkv_splits`; a row's bits depend on it, not on M), whose sums meet in a per-device workspace: one stream at a
-    time, as `route`'s counters. A single E4M3 one takes `act` (`flashnext_fused.ACT_*`): F.silu of x, or `silu_mul` of
-    a [gate | up] x [M, 2K], with their bits."""
-    w, first, second, scales, escapes = _operands(x, weight, first, second, scales)
+    their `scales` -> BF16 [M, N]. Its sums differ from `gemv`'s and cuBLAS's in FP32's order. A single matrix may
+    split K in `splits` slices (`qkv_splits`; a row's bits depend on it, not on M), whose sums meet in a per-device
+    workspace: one stream at a time, as `route`'s counters. A single E4M3 one takes `act` (`flashnext_fused.ACT_*`):
+    F.silu of x, or `silu_mul` of a [gate | up] x [M, 2K], with their bits."""
+    w, first, second, scales = _operands(x, weight, first, second, scales)
     if splits == 1:
-        return _module().qkv(x, w, first, second, scales, escapes, 1, act, x.new_empty(0, dtype=torch.float32),
+        return _module().qkv(x, w, first, second, scales, 1, act, x.new_empty(0, dtype=torch.float32),
                              x.new_empty(0, dtype=torch.int32))
     split = _qkv_split.get(x.device)
     if split is None:  # 1 MiB of partial sums and a counter an output tile (zero between calls), kept for the graphs that
@@ -159,7 +151,7 @@ def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, 
             raise RuntimeError("qkv's split workspace is allocated by an eager call: make one before capturing a graph")
         split = _qkv_split[x.device] = (torch.empty(1 << 18, dtype=torch.float32, device=x.device),
                                         torch.zeros(256, dtype=torch.int32, device=x.device))
-    return _module().qkv(x, w, first, second, scales, escapes, splits, act, *split)
+    return _module().qkv(x, w, first, second, scales, splits, act, *split)
 
 
 def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:

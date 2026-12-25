@@ -483,10 +483,10 @@ def test_nf12_projections_are_the_bf16_ones(index, sets):
     for rows in range(1, kernels.GEMV_ROWS + 1):
         x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
         one = x if sets == 3 else x[0]
-        assert torch.equal(kernels.gemv(one, packed.qkv12).view(torch.int16), kernels.gemv(one, plain.qkv, nq, nq + nk).view(torch.int16))
+        assert torch.equal(nf12.gemv(one, packed.qkv12).view(torch.int16), kernels.gemv(one, plain.qkv, nq, nq + nk).view(torch.int16))
         a = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
         assert torch.equal(project(packed.wo, a).view(torch.int16), project(plain.wo, a).view(torch.int16))
-        assert torch.equal(kernels.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
+        assert torch.equal(nf12.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
     for rows in (kernels.GEMV_ROWS + 1, 16, kernels.QKV_ROWS, kernels.QKV_ROWS + 1):  # the last: cuBLAS on the BF16 matrix
         wide = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
         assert torch.equal(project(packed.wo, wide).view(torch.int16), project(plain.wo, wide).view(torch.int16))
@@ -897,9 +897,9 @@ def test_qkv_reads_a_bf16_trunk(rows, sets):
     want = torch.cat([x[min(i, sets - 1)].double() @ part.T for i, part in enumerate(w.double().split(sizes))], dim=1)
     assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
     assert cosine(got, want) > 0.99999
-    assert torch.equal(kernels.qkv(x if sets == 3 else x[0], nf12.checked(w, sizes)).view(torch.int16), got.view(torch.int16))
+    assert torch.equal(nf12.qkv(x if sets == 3 else x[0], nf12.checked(w, sizes)).view(torch.int16), got.view(torch.int16))
     single = w[:2320].contiguous()  # 72 tiles and a half
     got, want = kernels.qkv(x[0], single), x[0].double() @ single.double().T
     assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01
     assert cosine(got, want) > 0.99999
-    assert torch.equal(kernels.qkv(x[0], nf12.checked(single)).view(torch.int16), got.view(torch.int16))
+    assert torch.equal(nf12.qkv(x[0], nf12.checked(single)).view(torch.int16), got.view(torch.int16))

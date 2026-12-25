@@ -89,7 +89,8 @@ class SpecDecoder:
         if current().spec_step_cost and proposer.requirements.capabilities.short_drafts:
             # Adaptive depth per request: the depth above is the cap, and every depth below it verifies.
             from hibana.engine.depth import AcceptanceDepth
-            self.depth_policy = AcceptanceDepth(self.depth_policy, current().spec_step_cost)
+            self.depth_policy = AcceptanceDepth(self.depth_policy, current().spec_step_cost,
+                                                adaptive_batch=current().spec_adaptive_batch or None)
             self.verify_depths = self.depth_policy.verify_depths
         if current().spec_policy not in ("fixed", "budget"):
             raise ValueError("HIBANA_SPEC_POLICY must be fixed or budget")
@@ -136,6 +137,10 @@ class SpecDecoder:
             elif executor.target.recurrence == "mamba2":  # replays the verified x, B and dt
                 from hibana.kernels.mamba2 import AcceptedState
                 self.replay = AcceptedState(executor.state_pool, n, self.steps, executor.target.linear_num_key_heads)
+            elif executor.target.recurrence == "gdp":
+                from hibana.kernels.gdp import AcceptedState
+                self.replay = AcceptedState(executor.state_pool, n, self.steps, executor.target.linear_num_key_heads,
+                                            executor.target.linear_num_householder)
             else:  # the commit replays with the arithmetic the model's verify uses
                 from hibana.kernels.fla.accepted_state import AcceptedState
                 cuda = any(getattr(layer.mixer, "cuda_verify", False) for layer in getattr(executor.model, "layers", ()))

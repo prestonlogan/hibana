@@ -11,7 +11,6 @@ partials through cudaHostAlloc buffers registered with the ConnectX-7 RDMA devic
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import sys
 import time
@@ -22,7 +21,7 @@ import torch.distributed as dist
 
 from hibana.kernels.jit import load
 
-from hibana.engine.config import current
+from hibana.hardware.gb10 import build_tag
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "rdma_oneshot.cu"
 _SYSFS = Path("/sys/class/infiniband")
@@ -31,9 +30,9 @@ IPV4_GID = "0000:0000:0000:0000:0000:ffff:"
 
 @lru_cache(maxsize=1)
 def _module():
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_rdma_oneshot_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"],
+    return load(name=f"hibana_rdma_oneshot_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"],
                 extra_include_paths=[str(Path(sys.prefix) / "ibverbs/usr/include")],
                 extra_ldflags=["-l:libibverbs.so.1"], verbose=False)
 

@@ -1,7 +1,7 @@
 import pytest
 
 from hibana.api.chat_template import ChatTemplate
-from hibana.target import NEMOTRON, NEMOTRON_BOLT
+from hibana.target import NEMOTRON
 from hibana.tokenizer import SnapshotTokenizer
 
 
@@ -16,7 +16,7 @@ def test_render_no_thinking_ends_with_generation_prompt(snapshot):
     assert tok.decode(ids) == text
 
 
-@pytest.mark.parametrize("target", [NEMOTRON, NEMOTRON_BOLT], ids=lambda t: t.name)
+@pytest.mark.parametrize("target", [NEMOTRON], ids=lambda t: t.name)
 def test_nemotron_keeps_earlier_reasoning_so_a_new_user_turn_appends(target):
     try:
         snap = target.snapshot_dir()
@@ -50,7 +50,7 @@ def test_nemotron_keeps_earlier_reasoning_so_a_new_user_turn_appends(target):
     ("reasoning_effort", {"reasoning_effort": "low"}, "low"),  # a template that reads reasoning_effort gets it as is
 ])
 def test_a_client_effort_level_reaches_a_template_that_reads_only_medium_effort(tmp_path, variables, kwargs, want):
-    """Nemotron's templates (Super, Bolt) take medium_effort, not reasoning_effort."""
+    """Nemotron Super's template takes medium_effort, not reasoning_effort."""
     body = ("{{ 'efficient' if medium_effort is defined and medium_effort else 'full' }}" if variables == "medium_effort"
             else "{{ reasoning_effort }}")
     (tmp_path / "chat_template.jinja").write_text(body)

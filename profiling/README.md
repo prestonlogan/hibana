@@ -22,7 +22,6 @@ To measure a served build (quality suites, AIPerf speed, a lossy option) use the
 | `flashnext_moe_w3.py` | Flash-Next's 3-bit routed experts against FlashInfer's CUTLASS fused MoE on real expert weights: time, distinct experts and effective bandwidth per layer at each verify row count, inside CUDA graphs |
 | `w3_bench.py` | 3-bit decode GEMM: correctness against the dequantized reference and DRAM bandwidth per decode shape at 16, 32 and 64 rows, split-K sweep |
 | `mamba_prefill.py` | Separate versus fused Mamba prefill core through the public entry point: state/checkpoint parity, paired CUDA-graph GPU time and direct-call wall time, FP32/FP16 and int8/int4 window state; excludes projection GEMMs and plan preparation |
-| `bolt_b12x_moe.py` | Compare b12x 1.5.0's routed IQ2_XXS/ReLU² experts (Bolt's default backend) with the BF16 kernel on real weights; `--sibling` adds the grouped FP8 IQ2 kernel from a frozen source tree. Checks lossless packing size, independent FP8 reference, changed expert ids, padding and graph replay; rotates timing order across route sets larger than L2 |
 | `inputs.py`, `workloads/family_v1.json` | The frozen long prompts the profilers read: 18 synthetic task families and the three benchmark prompts, 10,000 tokens each, built from source with any tokenizer |
 
 Each tool's `--help` and docstring give its inputs and output. Freeze inputs, output budgets, warmups, precision

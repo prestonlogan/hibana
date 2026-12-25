@@ -2,7 +2,6 @@
 (csrc/verify_attn.cu), compiled on first use."""
 import functools
 import hashlib
-import os
 from pathlib import Path
 
 import torch
@@ -13,10 +12,10 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "verify_attn.cu"
 @functools.cache
 def module():
     from hibana.kernels.jit import load
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]
-    return load(name=f"hibana_verify_attn_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
+    return load(name=f"hibana_verify_attn_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
 
 
 def verify_splits(batch: int, kv_heads: int, sms: int) -> int:

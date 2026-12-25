@@ -119,7 +119,7 @@ def test_block_matches_reference(weights, moe, m):
     with torch.inference_mode():
         out = moe(x, None)
         assert out.dtype == torch.bfloat16 and out.shape == x.shape
-        b12x = m > moe.SMALL_ROWS  # b12x rounds less exactly than cutlass and Hibana's kernels
+        b12x = moe.b12x is not None and m > moe.small_rows  # b12x rounds less exactly than cutlass and Hibana's kernels
         assert cos(out, moe.reference(x, quantize_activations=True)) > (B12X_BLOCK_COS if b12x else 0.9999)
         assert cos(out, moe.reference(x)) > 0.998
 
@@ -142,6 +142,8 @@ def test_routing_is_torch_topk(weights, moe, m):
     assert torch.equal(lat, fused[:, moe.experts:].bfloat16())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="the small-call kernels use SM120's block-scaled MMA: GB10 only")
 @pytest.mark.parametrize("m,k,slots,steps", [(16, 22, None, 1), (12, 22, [5, 0, 9], 4), (8, 6, None, 1)])
 def test_small_router_routes_as_route_topk(weights, moe, m, k, slots, steps):
     """The small-call router kernel's own routing (and its padded rows, and a reduced k) is route_topk's, bitwise."""
@@ -155,6 +157,8 @@ def test_small_router_routes_as_route_topk(weights, moe, m, k, slots, steps):
     assert torch.equal(ids, ref_ids) and torch.equal(w, ref_w)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="b12x is SM120 CuTe: GB10 only")
 @pytest.mark.parametrize("m", [1, 9, 64, 600])
 def test_b12x_routed_matches_cutlass(weights, moe, m):
     """FlashInfer's b12x MoE (calls past 16 rows) on the checkpoint's tensors: the routed sum against
@@ -178,6 +182,8 @@ def test_b12x_routed_matches_cutlass(weights, moe, m):
             assert cos(out, ref) > B12X_COS
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="the small-call kernels use SM120's block-scaled MMA: GB10 only")
 def test_small_budget_path(weights, moe):
     """Budgeted selection on a small verify call: route_budget's ids through the small kernels (the plan from them)
     equal the large-call path's experts (the routed sum through `cutlass_routed`), to the W4A4 bound."""
@@ -186,7 +192,7 @@ def test_small_budget_path(weights, moe):
     m.keep, m.budget, m.per_request = 6, 64, 0
     ctx = ctx_for("verify", [3, 2], 4)
     big = copy.copy(m)
-    big.SMALL_ROWS = 0
+    big.small_rows = 0
     big.routed = lambda lat, ids, w: cutlass_routed(big, lat, ids, w)
     with torch.inference_mode():
         assert cos(m(x, ctx), big(x, ctx)) > 0.9999

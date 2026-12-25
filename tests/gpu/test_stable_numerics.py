@@ -34,7 +34,8 @@ def test_fp8_window_pad_reproduces_the_wide_algorithm(monkeypatch):
     engine_config.install(engine_config.current().replace(stable_numerics=False))
     wide = ops.fp8_linear(x, out_proj)
     narrow = ops.fp8_linear(x[:30], out_proj)
-    assert not torch.equal(narrow, wide[:30])  # cuBLASLt's 27..32 algorithm
+    if torch.cuda.get_device_capability()[0] == 12:  # GB10's cuBLASLt takes another algorithm at 27..32 rows
+        assert not torch.equal(narrow, wide[:30])
     engine_config.install(engine_config.current().replace(stable_numerics=True))
     assert torch.equal(ops.fp8_linear(x[:30], out_proj), wide[:30])
     assert torch.equal(ops.fp8_linear(x[:26], out_proj), wide[:26])

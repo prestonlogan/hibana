@@ -19,7 +19,7 @@ def draft_snapshot(proposer, draft_dir=None, target=None):
     directory = Path(draft_dir)
     if not (directory / "config.json").is_file() or not (directory / "model.safetensors").is_file():
         raise FileNotFoundError(f"draft directory {directory} needs config.json and model.safetensors")
-    wanted = ("DFlash2DraftModel", "LiLiCorrDraftModel")
+    wanted = ("DFlash2DraftModel",)
     architectures = json.loads((directory / "config.json").read_text()).get("architectures")
     if not architectures or len(architectures) != 1 or architectures[0] not in wanted:
         raise ValueError(f"draft directory {directory} holds {architectures}, expected one of {wanted} for {proposer}")
@@ -28,21 +28,27 @@ def draft_snapshot(proposer, draft_dir=None, target=None):
 
 def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', draft_dir=None, padding_rows=0):
     if proposer == "mtp":
-        from hibana.model.mtp import MtpHead
         from hibana.proposers.mtp import MtpProposer
-        from hibana.weights.safetensors import SnapshotWeights
-        w = SnapshotWeights(model.target.snapshot_dir())
-        try:
-            if model.target.family == "flashnext":
-                from hibana.model.flashnext.mtp import FlashNextMtpHead
-                head = FlashNextMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
-            elif model.target.family == "nemotron":
-                from hibana.model.nemotron.mtp import NemotronMtpHead
-                head = NemotronMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
-            else:
-                head = MtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
-        finally:
-            w.close()
+        if model.target.family == "nemochonk":
+            from hibana.model.nemochonk.mtp import NemoChonkMtpHead
+            from hibana.weights.mistral import MistralWeights
+            w = MistralWeights(model.target.snapshot_dir())
+            head = NemoChonkMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+        else:
+            from hibana.model.mtp import MtpHead
+            from hibana.weights.safetensors import SnapshotWeights
+            w = SnapshotWeights(model.target.snapshot_dir())
+            try:
+                if model.target.family == "flashnext":
+                    from hibana.model.flashnext.mtp import FlashNextMtpHead
+                    head = FlashNextMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+                elif model.target.family == "nemotron":
+                    from hibana.model.nemotron.mtp import NemotronMtpHead
+                    head = NemotronMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+                else:
+                    head = MtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+            finally:
+                w.close()
         head.target = getattr(model, "full_target", model.target)  # a tensor-parallel draft is whole on every rank
         from hibana.engine.config import current
         cfg = current()
@@ -50,6 +56,8 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         fmt = cfg.draft_head  # the draft head's own precision: fp8 (the target's head), w3 or w2
         if (vocab or fmt != "fp8") and not getattr(head, "DRAFT_HEADS", False):
             raise ValueError("HIBANA_DRAFT_VOCAB / HIBANA_DRAFT_HEAD need the Flash-Next MTP head")
+        if vocab and model.target.family == "nemochonk":
+            raise ValueError("HIBANA_DRAFT_VOCAB is not supported for nemochonk (tekken.json)")
         if vocab or fmt != "fp8":
             from hibana.proposers.draft_vocab import draft_vocab
             ids = draft_vocab(model.target.snapshot_dir(), vocab, head.lm_head.out_features) if vocab else None
@@ -60,14 +68,10 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         from hibana.model.parallel_draft import ParallelDraftModel
         from hibana.proposers.parallel import ParallelProposer
         snapshot = draft_snapshot(proposer, draft_dir, model.target)
-        cls = ParallelDraftModel
-        if json.loads((snapshot / 'config.json').read_text())['architectures'] == ['LiLiCorrDraftModel']:
-            from hibana.model.lilicorr import LiLiCorrDraftModel
-            cls = LiLiCorrDraftModel
-        adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
+        adapter = ParallelProposer(ParallelDraftModel(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
         from hibana.engine.config import current
         cfg = current()
-        if cfg.draft_head != "fp8" and not cfg.w3_decode and cls is ParallelDraftModel and model.target.name == "qwen4":
+        if cfg.draft_head != "fp8" and not cfg.w3_decode and model.target.name == "qwen4":
             # Qwen4 (no 3-bit decode copies): the selector's top-k from a low-bit copy of the lm_head, its shortlist
             # rescored by the FP8 rows; the shortlist is 4x the top-k, so the exact top-k is nearly always on it
             # (verification is unchanged). Tensor-parallel ranks each hold a slice of the vocabulary and agree on the

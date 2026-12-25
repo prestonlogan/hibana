@@ -12,23 +12,32 @@ the matrix's side buffer, and the buffer holds its eight values (times 2^s) as t
 come out zero by themselves (eight positive values in the window's lowest two exponents) is stored the same way, and
 so are the all-zero groups of padding rows, which share one entry.
 
-Layout, for `kernels.inkling.gemv`: a row is K / 256 chunks of 384 bytes, a chunk the 32 groups a warp reads: their
-meta words (128 bytes, lane l's at 4l), then their low bytes (256 bytes, lane l's at 128 + 8l). The kernel rebuilds
-the BF16 values in registers and multiplies its sums by 2^-s, so its output is the BF16 matrix's bit for bit: the
-scale only moves exponents, and no sum here comes near FP32's range.
+Layout, for `csrc/nf12_gemm.cu` (`gemv` and `qkv`, or the unified `nf12_linear` dispatch): a row is K / 256 chunks
+of 384 bytes, a chunk the 32 groups a warp reads: their meta words (128 bytes, lane l's at 4l), then their low bytes
+(256 bytes, lane l's at 128 + 8l). The kernel rebuilds the BF16 values in registers and multiplies its sums by 2^-s, so
+its output is the BF16 matrix's bit for bit (for M <= 24, matching `kernels.inkling` bit for bit), from three quarters
+of the bytes.
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import warnings
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import accumulate
+from pathlib import Path
 
 import torch
 
+_SRC = Path(__file__).resolve().parent / "csrc" / "nf12_gemm.cu"
 CHUNK = 256  # values a chunk
 WINDOW = 112  # the stored exponent fields are 112..127
 SLICE = 1 << 24  # values a pass holds at a time
+GEMV_ROWS = 4  # rows `gemv` stages in a launch
+QKV_ROWS = 48  # rows `qkv` takes on tensor cores (NT = 1..6 eight-row groups)
+MAX_ROWS = QKV_ROWS  # largest decode/verify row count `nf12_linear` handles
 
 
 @dataclass
@@ -184,3 +193,71 @@ def copy(weight: torch.Tensor, parts: tuple[int, ...] | None = None) -> Nf12 | N
     except ValueError as exc:
         warnings.warn(f"no NF12 copy of a {tuple(weight.shape)} matrix ({exc}): its decode calls read the BF16 matrix")
         return None
+
+
+@lru_cache(maxsize=1)
+def _module():
+    from torch.utils.cpp_extension import load
+
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
+    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
+    return load(name=f"hibana_nf12_gemm_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+
+
+def gemv_row_bytes() -> int:
+    """The longest BF16 matrix row `gemv` takes, in bytes (its warps a row times the bytes each loads)."""
+    return _module().GEMV_ROW_BYTES
+
+
+_qkv_split: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+@lru_cache(maxsize=None)
+def _sm_count(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def qkv_splits(n: int, k: int, device: torch.device | None = None) -> int:
+    """The K slices `qkv` splits an [n, k] NF12 matrix into: none when its 32-row output tiles fill the SMs, else the
+    most that divide k's 256-column steps while tiles times slices stay one wave of two blocks an SM. A function of
+    the matrix and the device's SM count, not of M, so a row's bits do not depend on the call's other rows."""
+    tiles, steps = -(-n // 32), k // CHUNK
+    sms = _sm_count(torch.cuda.current_device() if device is None or device.index is None else device.index)
+    if tiles >= sms:
+        return 1
+    return max(d for d in range(1, steps + 1) if steps % d == 0 and tiles * d <= 2 * sms)
+
+
+def gemv(x: torch.Tensor, weight: Nf12) -> torch.Tensor:
+    """x [M, K] or [S, M, K] BF16 (1 <= M <= GEMV_ROWS) and an NF12 copy -> x @ weight.T, BF16 [M, N], accumulated
+    in FP32: the BF16 matrix's result bit for bit, from three quarters of the bytes."""
+    return _module().gemv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes)
+
+
+def qkv(x: torch.Tensor, weight: Nf12, *, splits: int = 1) -> torch.Tensor:
+    """Tensor-core NF12 projection for up to QKV_ROWS (48) rows: x [M, K] or [S, M, K] BF16 and an NF12 copy of one
+    to three stacked matrices (K a multiple of 256) -> BF16 [M, N]. A single matrix may split K in `splits` slices
+    (`qkv_splits`; a row's bits depend on it, not on M), reduced through a per-device workspace."""
+    if splits == 1:
+        return _module().qkv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes, 1,
+                             x.new_empty(0, dtype=torch.float32), x.new_empty(0, dtype=torch.int32))
+    rows, n = x.shape[-2], weight.out_features
+    need_ws = max(1 << 20, splits * rows * n)
+    need_done = max(512, (n + 31) // 32)
+    split = _qkv_split.get(x.device)
+    if split is None or split[0].numel() < need_ws or split[1].numel() < need_done:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("qkv's split workspace is allocated by an eager call: make one before capturing a graph")
+        split = _qkv_split[x.device] = (torch.empty(need_ws, dtype=torch.float32, device=x.device),
+                                        torch.zeros(need_done, dtype=torch.int32, device=x.device))
+    return _module().qkv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes, splits, *split)
+
+
+def nf12_linear(x: torch.Tensor, weight: Nf12, *, splits: int = 1) -> torch.Tensor:
+    """Unified NF12 decode/verify projection (`1 <= M <= MAX_ROWS`): dispatches `M <= GEMV_ROWS` (within
+    `gemv_row_bytes()`) to `gemv` and wider calls up to `QKV_ROWS` (48) to tensor-core `qkv`."""
+    rows, k = x.shape[-2], x.shape[-1]
+    if 1 <= rows <= GEMV_ROWS and k * 2 <= gemv_row_bytes():
+        return gemv(x, weight)
+    return qkv(x, weight, splits=splits)

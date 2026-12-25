@@ -163,13 +163,20 @@ class AcceptGraphs:
         pool = self.ex.state_pool
         slots = vst["slots"][:b]
         self.spec.replay.run(pool, slots, counts.to(torch.int32))
-        rows = torch.arange(b, device=self.device)
-        # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
-        # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
-        # per-tensor activation scale carries the padded rows into the real ones)
-        live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
-        conv = self.spec.conv_windows_all[:, rows, last]
-        pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
+        if ((commit_conv := getattr(self.spec.replay, "commit_conv", None)) is not None
+                and commit_conv(pool, self.spec.conv_windows_all, slots, counts)):
+            rows = torch.arange(b, device=self.device) if self.spec.aux_windows else None
+            live = (counts > 0) if self.spec.aux_windows else None
+            last = (counts - 1).clamp(min=0) if self.spec.aux_windows else None
+            at = slots.long() if self.spec.aux_windows else None
+        else:
+            rows = torch.arange(b, device=self.device)
+            # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
+            # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
+            # per-tensor activation scale carries the padded rows into the real ones)
+            live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
+            conv = self.spec.conv_windows_all[:, rows, last]
+            pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
         for name, win in self.spec.aux_windows.items():
             aux = win[rows, last]
             pool.aux[name][at] = torch.where(live.view(b, *[1] * (aux.dim() - 1)), aux, pool.aux[name][at])

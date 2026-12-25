@@ -324,6 +324,8 @@ def test_inject_logits_are_cublas(t):
             assert torch.equal(_bits(fk.inject_logits(x, w)), _bits(x @ w.T)), (kind, seed)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                   reason="the split-K inject GEMV reproduces GB10's cuBLAS: GB10 only")
 @pytest.mark.parametrize("t", [2, 5, 8, 16, 17, 28, 32])
 def test_inject_combine_norm_with_the_gemv_bitwise(t):
     """`inject_combine_norm` given (x, W) is the call given cuBLAS's x @ W^T, outputs and maxima, also captured."""
@@ -538,6 +540,8 @@ def _path_cases(name, rows, layouts, exact_rows):
             + [(name, r, lay, False) for r in exact_rows for lay in ("one", "padded") if r % len(_LAYOUTS[lay]) == 0])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                   reason="nvfp4_moe uses SM120's block-scaled MMA: GB10 only")
 @pytest.mark.parametrize("name,rows,layout,sharing",
                          _path_cases("qwen4", (1, 3, 8, 10, 16, 24, 40, 64), _LAYOUTS, (3, 10, 40))
                          # Flash-Next: one request of 64 rows faults inside FlashInfer's CUTLASS MoE (every tactic)
@@ -596,6 +600,8 @@ def test_nvfp4_moe_paths_bitwise(name, rows, layout, sharing, monkeypatch):
         assert torch.equal(_bits(full[named]), _bits(one[named])) and torch.equal(_bits(full[named]), _bits(pairs))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                   reason="nvfp4_moe uses SM120's block-scaled MMA: GB10 only")
 @pytest.mark.parametrize("name,tp", [("qwen4", 1), ("qwen4", 2), ("qwen4", 4), ("flashnext", 1)])
 def test_nvfp4_moe_pairs_bitwise(name, tp):
     """`nvfp4_moe` at its row limit on ids routing rarely gives: one expert named by every row (several passes), a row
