@@ -57,6 +57,7 @@ def load(name, sources, *, build_directory=None, **kwargs):
     from torch.utils.cpp_extension import _get_build_directory, load as torch_load
 
     directory = Path(build_directory or _get_build_directory(name, verbose=False))
+    directory.mkdir(parents=True, exist_ok=True)
     baton = directory / "lock"
     # A lock file of our own serializes Hibana's loaders; a torch build holding the baton is seen by the lease check,
     # also from another container sharing the cache.

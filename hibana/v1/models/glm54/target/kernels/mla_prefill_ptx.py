@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from torch.utils.cpp_extension import load
+from hibana.kernels.jit import load
 
 from hibana.v1.models.glm54.target.kernels.native import abi_tag, sm120_arch, sources
 

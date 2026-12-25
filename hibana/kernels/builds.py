@@ -26,7 +26,7 @@ _builds: list[threading.Thread] = []
 
 def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] | None = None):
     """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src`, arch, and `extra_cuda_cflags`."""
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.hardware.gb10 import build_tag
 

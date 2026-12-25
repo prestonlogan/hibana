@@ -80,7 +80,7 @@ def first_bank(routed, x, ids, weights, side_stream):
 
 @lru_cache(maxsize=2)
 def module(arch: int):
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.v1.models.glm54.target.kernels.native import abi_tag, sources
 

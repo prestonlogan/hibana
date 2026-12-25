@@ -197,7 +197,7 @@ def copy(weight: torch.Tensor, parts: tuple[int, ...] | None = None) -> Nf12 | N
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.hardware.gb10 import build_tag
     tag = build_tag()

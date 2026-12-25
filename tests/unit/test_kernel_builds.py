@@ -166,3 +166,31 @@ def test_a_build_lock_it_cannot_check_is_kept(tmp_path, monkeypatch):
 
     monkeypatch.setattr(jit.fcntl, "fcntl", refused)
     assert jit._remove_unheld_lock(lock) == jit._UNVERIFIED and lock.exists()
+
+
+def test_jit_load_creates_missing_build_directory(tmp_path, monkeypatch):
+    import torch.utils.cpp_extension as cpp_ext
+
+    called = {}
+
+    def fake_load(**kw):
+        called.update(kw)
+        return "ok"
+
+    monkeypatch.setattr(cpp_ext, "load", fake_load)
+    missing = tmp_path / "new_dir" / "ext"
+    assert jit.load("ext", ["a.cu"], build_directory=str(missing), verbose=False) == "ok"
+    assert missing.is_dir() and called["build_directory"] == str(missing)
+
+
+def test_all_jit_loaders_route_through_kernels_jit():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "hibana"
+    direct = []
+    for path in sorted(root.rglob("*.py")):
+        if path.relative_to(root) == Path("kernels/jit.py"):
+            continue
+        if "from torch.utils.cpp_extension import load" in path.read_text():
+            direct.append(str(path.relative_to(root)))
+    assert direct == [], f"route torch.utils.cpp_extension.load through hibana.kernels.jit: {direct}"
