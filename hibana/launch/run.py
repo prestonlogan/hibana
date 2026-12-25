@@ -27,7 +27,8 @@ def engine_runtime_env() -> dict[str, str]:
 
 def install_env(env: dict[str, str]) -> None:
     """This process's environment for the engine: the resolved settings, and none of the caller's that they replace."""
-    for key in ("HIBANA_DRAFT", "HIBANA_TRACES", "HIBANA_W3_CHECKPOINT", "HIBANA_SSD_DIR", "HIBANA_W3_WARNING"):
+    for key in ("HIBANA_DRAFT", "HIBANA_TRACES", "HIBANA_W3_CHECKPOINT", "HIBANA_SSD_DIR", "HIBANA_W3_WARNING",
+                "HIBANA_HTTPS", "HIBANA_SSL_CERTFILE", "HIBANA_SSL_KEYFILE", "HIBANA_SSL_CA_CERTS"):
         if key not in env:
             os.environ.pop(key, None)
     os.environ.update(env)
@@ -39,10 +40,18 @@ def serve_overrides(args) -> dict[str, str]:
     for flag, key in (("port", "HIBANA_PORT"), ("host", "HIBANA_HOST"), ("context_length", "HIBANA_MAX_CONTEXT"),
                       ("max_batch", "HIBANA_MAX_BATCH"), ("proposer", "HIBANA_PROPOSER"), ("spec", "HIBANA_SPEC"),
                       ("draft_precision", "HIBANA_DRAFT_PRECISION"), ("spec_depths", "HIBANA_SPEC_DEPTHS"),
-                      ("accept_default", "HIBANA_ACCEPT_DEFAULT"), ("service", "HIBANA_SERVICE")):
+                      ("accept_default", "HIBANA_ACCEPT_DEFAULT"), ("accept_soft", "HIBANA_ACCEPT_SOFT"),
+                      ("service", "HIBANA_SERVICE")):
         value = getattr(args, flag, None)
         if value is not None:
             o[key] = str(value)
+    if getattr(args, "https", False):
+        o["HIBANA_HTTPS"] = "1"
+    for flag, key in (("ssl_certfile", "HIBANA_SSL_CERTFILE"), ("ssl_keyfile", "HIBANA_SSL_KEYFILE"),
+                      ("ssl_ca_certs", "HIBANA_SSL_CA_CERTS")):
+        value = getattr(args, flag, None)
+        if value:
+            o[key] = str(Path(value).expanduser().resolve())
     if getattr(args, "draft", None):
         o["HIBANA_DRAFT"] = str(Path(args.draft).expanduser().resolve())
     return o
@@ -55,13 +64,28 @@ def settings_for(args, **kw) -> Settings:
 def serve(args) -> int:
     if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
         # serving takes the GPU and may start a download of 26-135 GB: only on a model someone named
-        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, inkling, qwen4 or nemochonk (or set HIBANA_TARGET)")
+        sys.exit("hibana serve: name a model: 27b, flashnext, nemotron, inkling, qwen4, nemochonk or glm54 (or set HIBANA_TARGET)")
     try:
         s = settings_for(args, traces=args.traces, tp=args.tp)
     except ValueError as exc:
         sys.exit(f"hibana serve: {exc}")
     if args.dp < 1 or (args.dp > 1 and (args.tp > 1 or args.detach)):
         sys.exit("hibana serve: --dp N takes N >= 1, on one Spark's copies (not with --tp or --detach)")
+    if args.dp > 1 and s.https:
+        sys.exit("hibana serve: --https is not supported with --dp > 1")
+    if s.https:
+        from hibana.launch import tls
+        try:
+            tls.prepare_server_tls(
+                https=s.https,
+                ssl_certfile=s.ssl_certfile,
+                ssl_keyfile=s.ssl_keyfile,
+                ssl_ca_certs=s.ssl_ca_certs,
+                results=s.results,
+                host=s.host,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            sys.exit(f"hibana serve: {exc}")
     if args.detach:
         argv = [a for a in sys.argv[1:] if a not in ("--detach", "-d")]
         try:
@@ -81,7 +105,7 @@ def serve(args) -> int:
         if missing:
             raise preflight.PreflightError(f"missing from the model cache: {', '.join(missing)}")
         w3 = preflight.ensure_w3(s, fetch=not args.no_fetch)
-    except preflight.PreflightError as exc:
+    except (preflight.PreflightError, FileNotFoundError, RuntimeError, ValueError) as exc:
         sys.exit(f"hibana serve: {exc}")
     print(preflight.summary(s, host, w3, args.tp), flush=True)
     for d in (s.traces, s.ssd):
@@ -107,7 +131,7 @@ def serve(args) -> int:
 def fetch(args) -> int:
     """Download the pinned model snapshots and/or calibrated 3-bit copy without starting a server."""
     if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
-        sys.exit("hibana fetch: name a model: 27b, flashnext, nemotron, inkling, qwen4 or nemochonk (or set HIBANA_TARGET)")
+        sys.exit("hibana fetch: name a model: 27b, flashnext, nemotron, inkling, qwen4, nemochonk or glm54 (or set HIBANA_TARGET)")
     overrides = {"HIBANA_W3_DECODE": "1"} if args.w3_only else {}
     try:
         s = resolve(getattr(args, "target", None), getattr(args, "profile", None), overrides)
@@ -137,13 +161,21 @@ def stop(args) -> int:
     targets = [args.target] if args.target else list(SERVED)
     stopped = False
     for name in targets:
-        s = resolve(name)
+        try:
+            s = resolve(name)
+        except ValueError:
+            if args.target:
+                raise
+            continue
         if service.stop(s.service):
             print(f"stopped {s.service}")
             stopped = True
-        elif ctl.server_info(str(s.port)) is not None and args.target:
-            print(f"{s.url} is served in the foreground: stop it with Ctrl-C in its terminal")
-            stopped = True
+        else:
+            info = ctl.server_info(str(s.port))
+            if info is not None and args.target:
+                url = f"{'https' if info.get('tls') else 'http'}://127.0.0.1:{s.port}"
+                print(f"{url} is served in the foreground: stop it with Ctrl-C in its terminal")
+                stopped = True
     if not stopped:
         print("nothing to stop (no detached server)")
     return 0
@@ -154,7 +186,10 @@ def serving(target: str | None = None) -> Settings | None:
     if target:
         return resolve(target)
     for name in SERVED:
-        s = resolve(name)
+        try:
+            s = resolve(name)
+        except ValueError:
+            continue
         if ctl.server_info(str(s.port)) is not None:
             return s
     return None
@@ -163,7 +198,12 @@ def serving(target: str | None = None) -> Settings | None:
 def status(args) -> int:
     any_up = False
     for name in ([args.target] if args.target else SERVED):
-        s = resolve(name)
+        try:
+            s = resolve(name)
+        except ValueError:
+            if args.target:
+                raise
+            continue
         info = ctl.server_info(str(s.port))
         how = "a detached service" if service.running(s.service) else "the foreground"
         if info is None:
@@ -173,7 +213,8 @@ def status(args) -> int:
             continue
         any_up = True
         cfg, spec, stats = info.get("config") or {}, info.get("speculative") or {}, info.get("spec_stats") or {}
-        print(f"{s.target}: serving on {s.url} from {how}, profile {cfg.get('profile')}, {info.get('tp_size', 1)} Spark(s), "
+        url = f"{'https' if info.get('tls') else 'http'}://127.0.0.1:{s.port}"
+        print(f"{s.target}: serving on {url} from {how}, profile {cfg.get('profile')}, {info.get('tp_size', 1)} Spark(s), "
               f"context {info.get('context_length')}, up to {info.get('max_running_requests')} requests")
         own = "the checkpoint's bundled DSpark" if spec.get("algorithm") == "dspark" else "the target MTP head"
         print(f"  draft {spec.get('draft') or own}, precision {spec.get('draft_precision')}")
@@ -199,7 +240,8 @@ def cache(args) -> int:
         print(f"  SSD store {directory}: {d['prefixes']:,} prefixes, {d['blocks']:,} blocks, {d['bytes'] / 2**30:.1f} GiB")
         return 0
     cfg, cache = info.get("config") or {}, (info.get("scheduler") or {}).get("cache")
-    print(f"{s.target}: serving on {s.url}")
+    url = f"{'https' if info.get('tls') else 'http'}://127.0.0.1:{s.port}"
+    print(f"{s.target}: serving on {url}")
     if cache is None:
         print("  no prefix cache")
         return 0

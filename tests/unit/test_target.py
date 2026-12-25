@@ -2,7 +2,7 @@
 import pytest
 
 from hibana import config
-from hibana.target import DEFAULT_TARGET, FLASHNEXT, INKLING, NEMOCHONK, NEMOTRON, QWEN38, QWEN4, TARGETS, get
+from hibana.target import DEFAULT_TARGET, FLASHNEXT, GLM54, INKLING, NEMOCHONK, NEMOTRON, QWEN38, QWEN4, TARGETS, get
 from hibana.cache import ledger, state_pool
 from hibana.cache.spec_budget import verify_bytes
 
@@ -10,7 +10,8 @@ from hibana.cache.spec_budget import verify_bytes
 def test_default_target_matches_the_pinned_constants():
     t = QWEN38
     assert get(None) is DEFAULT_TARGET is t and get("qwen38") is t and TARGETS == {
-        "qwen38": t, "flashnext": FLASHNEXT, "nemotron": NEMOTRON, "inkling": INKLING, "qwen4": QWEN4, "nemochonk": NEMOCHONK}
+        "qwen38": t, "flashnext": FLASHNEXT, "nemotron": NEMOTRON, "inkling": INKLING, "qwen4": QWEN4,
+        "nemochonk": NEMOCHONK, "glm54": GLM54}
     assert (t.model_id, t.model_revision, t.model_cache_key, t.architecture) == (config.MODEL_ID, config.MODEL_REVISION, config.MODEL_CACHE_KEY, config.MODEL_ARCHITECTURE)
     assert (t.hidden_size, t.num_layers, t.vocab_size, t.context_length) == (config.HIDDEN_SIZE, config.NUM_LAYERS, config.VOCAB_SIZE, config.CONTEXT_LENGTH)
     assert (t.num_attention_heads, t.num_kv_heads, t.head_dim, t.rotary_dim) == (config.NUM_ATTENTION_HEADS, config.NUM_KV_HEADS, config.HEAD_DIM, int(config.HEAD_DIM * config.PARTIAL_ROTARY_FACTOR))
@@ -81,3 +82,12 @@ def test_nemochonk_target_geometry():
     assert (t.linear_num_householder, t.conv_dim, t.conv_state_len) == (3, 16896, 3)
     assert t.kv_bytes_per_token == (528 + 132) * 8 == 5280
     assert (t.mtp_prefix, t.kv_formats, t.chat_format, t.stop_token_ids) == ("mtp_", ("fp8",), "mistral", (2,))
+
+
+def test_glm54_target_geometry():
+    t = GLM54
+    assert get("glm54") is t and t.family == "glm54"
+    assert (t.hidden_size, t.num_layers, t.vocab_size) == (6144, 78, 154880)
+    assert len(t.attention_layer_ids) == 78 and t.gdn_layer_ids == []
+    assert (t.num_experts, t.experts_per_token, t.moe_intermediate_size) == (256, 8, 2048)
+    assert (t.indexer_budget, t.stop_token_ids, t.chat_format) == (2048, (154820, 154827, 154829), "glm")

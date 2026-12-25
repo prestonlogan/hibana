@@ -183,7 +183,7 @@ Not sure which to pick? Side by side:
 | `hibana serve <model>` | Serve a model in the foreground (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4`, `nemochonk`) |
 | `hibana fetch <model>` | Pre-download the pinned checkpoint and calibrated 3-bit copy without serving (`--w3-only` for just the 3-bit copy, `--exact` to skip it) |
 | `hibana serve <model> --detach` | The same as a background service; `hibana stop`, `hibana logs -f` |
-| `hibana serve <model> --exact` | The model's own outputs, for benchmarks (the default `fast` profile is faster and slightly lossy; also `--throughput`) |
+| `hibana serve <model> --exact` | Exact acceptance for benchmarks. [GLM-5.4](docs/tensor-parallel.md#glm-54) supports only `exact`. Other models default to `fast` and also support `--throughput`. |
 | `hibana serve <model> --tp 2` | The Qwen models on two Sparks linked by their ConnectX ports ([tensor parallel](docs/tensor-parallel.md)) |
 | `hibana serve <model> --dp N` | A copy of any model on each of N Sparks behind one endpoint ([data parallel](docs/data-parallel.md)) |
 | `hibana status` | What is serving, with which settings |

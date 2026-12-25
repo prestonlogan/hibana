@@ -91,7 +91,7 @@ else used the GPU keeps that noise). The server reads the resolved settings once
 | Setting | Launcher default | Override |
 |---|---|---|
 | Target | the one named on `serve` (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4` or `nemochonk`) | `HIBANA_TARGET`; Flash-Next reads its model from `HIBANA_FLASHNEXT_CACHE` and takes `HIBANA_FLASHNEXT_TRUNK=fp8\|bf16` (Qwen4 too); Inkling takes `HIBANA_INKLING_TRUNK=bf16\|nf12\|fp8\|w3` (nf12: the BF16 trunk, decode reading its lossless 12-bit copies, the same outputs; w3: the 3-bit checkpoint's attention copies in decode, with `HIBANA_W3_DECODE=1`; [Inkling](inkling.md#3-bit-checkpoint)); NemoChonk takes `HIBANA_NEMOCHONK_TRUNK=nf12\|fp8\|bf16` (`nf12` in `exact`, `fp8` with calibrated `HIBANA_W3_DECODE=1` W3-GPTQ mixers + MoE experts in `fast` and `throughput`; `bf16` option) and `HIBANA_NEMOCHONK_LM_HEAD=bf16\|fp8\|w3` (`bf16` in `exact`, `w3` 3-bit decode + MXFP8 prefill in `fast` and `throughput`, `fp8` MXFP8 option; [NemoChonk](nemochonk.md)) |
-| Serving profile | `fast` | `hibana serve --exact\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
+| Serving profile | `exact` for GLM-5.4, `fast` for other models | `hibana serve --exact\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
 | Proposer / draft proposals | 27B: DFlash2, 15 (16 verify rows); Flash-Next: MTP, 4 (`fast`: up to 8, adaptive, below), or with `HIBANA_PROPOSER=dflash2` (one Spark) DFlash2, 9 (`exact`: 7, `throughput`: 4); Inkling: DFlash2, 7 (`HIBANA_PROPOSER=dspark`: its bundled DSpark, 7, of which 3 are verified); NemoChonk: MTP, 3 in `exact` (`fast`/`throughput`: up to 6, adaptive, 2-bit draft head `HIBANA_DRAFT_HEAD=w2` with top-16 rescore) | `HIBANA_PROPOSER`, `HIBANA_SPEC` (0 = plain decode; with adaptive depth, the cap) |
 | Draft precision | 27B: FP8; Flash-Next: BF16 (MTP), FP8 (DFlash2) | `HIBANA_DRAFT_PRECISION=bf16` for the 27B publisher's precision |
 | Draft checkpoint | the publisher's pinned draft | `hibana serve --draft DIR` or `HIBANA_DRAFT=/dir`: a DFlash2 checkpoint of the same architecture, trained on the served target's features |
@@ -223,6 +223,25 @@ a layer), so the 27B `fast` prefills a 32K prompt in 11.0 s and a 128K one in 74
 A profile sets the default of every speed/fidelity knob (`profile_defaults` in
 [hibana/launch/settings.py](../hibana/launch/settings.py)); a knob set on the command line, in the environment or in
 the config file wins. `/get_server_info` reports the profile under `config`.
+
+**GLM-5.4 supports only `exact`.** Use `hibana serve glm54 --tp 4`. If a shared configuration sets
+`HIBANA_PROFILE=fast` or `throughput`, pass `--exact` to override it. DFlash2 adjusts the number of rows
+verified per step. Relaxed acceptance is rejected both at launch and per request. Keep
+`HIBANA_ACCEPT_DEFAULT=off` and `HIBANA_ACCEPT_SOFT=0`. The [four-Spark ring](tensor-parallel.md#glm-54)
+uses `GLM54_RDMA=fast` and two-stripe BF16 prefill reductions (`GLM54_PREFILL_BF16=2`). These reductions
+can round differently from ordered FP32 accumulation.
+
+The ordered router stores the checkpoint's BF16 weights once (`GLM54_ROUTER_STORAGE=packed`).
+Prefill expands each layer to FP32 as needed. This saves 450 MiB per Spark across 75 routed layers.
+
+To leave room for repeated long prompts, rank 3 holds rank 0's layer 3 expert slice and sends the
+result back before reduction (`GLM54_PAIRED_EXPERT_LAYERS=r3`). Ranks 1 and 2 keep their own slices.
+Ranks 2 and 3 split the DFlash2 projections (`GLM54_DRAFT_TP=2`). Rank 3 releases 1,440 MiB of
+redundant draft weights (`GLM54_DRAFT_COMPACT=1`). The launcher keeps the full weights when a draft
+path needs them. Prefill processes up to 4,096 rows at a time (`GLM54_PREFILL_GROUP=4096`), leaving
+room for the cached verification graphs without shortening the 17,408-token context.
+
+The following table covers the other models.
 
 | Knob | exact | fast (default) | throughput |
 |---|---|---|---|

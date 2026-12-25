@@ -19,6 +19,7 @@ from pathlib import Path
 from hibana.distributed import div_even
 from hibana.engine.profile import DEFAULT_PROFILE, ServingProfile
 from hibana.hardware.gb10 import GPUS, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB, supported
+from hibana.v1.models.glm54.target import config as glm54_config
 
 
 @dataclass(frozen=True)
@@ -292,6 +293,8 @@ class Target:
         if self.family == "nemochonk":
             from hibana.model.nemochonk.config import check_config
             return check_config(self, snap)
+        if self.family == "glm54":
+            return glm54_config.check_config(self, snap)
         cfg = json.loads((snap / "config.json").read_text())
         text = cfg["text_config"]
         expected = {
@@ -537,7 +540,8 @@ def _nemochonk() -> Target:
 
 QWEN4 = _qwen4()
 NEMOCHONK = _nemochonk()
-TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, INKLING, QWEN4, NEMOCHONK)}
+GLM54 = glm54_config.build_target()
+TARGETS: dict[str, Target] = {t.name: t for t in (QWEN38, FLASHNEXT, NEMOTRON, INKLING, QWEN4, NEMOCHONK, GLM54)}
 DEFAULT_TARGET = QWEN38
 
 
@@ -562,6 +566,9 @@ def load_model(target: Target, snap: Path, **kwargs):
         from hibana.model.inkling.model import Inkling as cls
     elif target.family == "nemochonk":
         from hibana.model.nemochonk.model import load_nemochonk as cls
+    elif target.family == "glm54":
+        from hibana.v1.models.glm54.engine import load as load_glm54
+        return load_glm54(target, snap, **kwargs)
     else:
         raise ValueError(f"no loader for target {target.name!r}")
     from hibana.distributed import get_tp_info

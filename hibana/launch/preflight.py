@@ -16,6 +16,7 @@ from pathlib import Path
 from hibana.hardware.gb10 import GPUS, supported
 from hibana.launch import guard
 from hibana.launch.settings import TARGET_SETTINGS, Settings, model_config, soft_gate
+from hibana.v1 import registry
 
 HEADROOM = 10 * 2**30  # left free after a download: logs, JIT caches, stored prefixes
 LOAD_PEAK_KIB = 24 * 2**20  # the streaming load's measured MemAvailable drop, with margin (qwen38_config.WEIGHT_LOAD_PEAK_BYTES)
@@ -34,7 +35,9 @@ def meminfo() -> dict[str, int]:
 
 
 def load_peak_kib(target: str) -> int:
-    """The MemAvailable a target's streaming load takes, in KiB: NemoChonk's own peak, `LOAD_PEAK_KIB` for the rest."""
+    """The MemAvailable a target's streaming load takes, in KiB."""
+    if target in registry.ENGINES:
+        return registry.settings(target).LOAD_PEAK_KIB
     if target == "nemochonk":
         return model_config(target).WEIGHT_LOAD_PEAK_BYTES // 1024
     return LOAD_PEAK_KIB
@@ -119,6 +122,11 @@ def pinned_snapshots(s: Settings) -> list[tuple[Path, str, str]]:
 
 def ensure_snapshots(s: Settings, log=print, fetch: bool = True) -> list[str]:
     """Download whatever the cache lacks; returns what is still missing (with fetch False: what would be downloaded)."""
+    if s.target == "glm54" and s.get("GLM54_ROOT"):
+        root = Path(s.get("GLM54_ROOT")).expanduser().resolve()
+        if (root / "target").is_dir() or (root / "config.json").is_file():
+            return []
+        raise PreflightError(f"GLM54_ROOT={root} does not contain target/ or config.json")
     missing = []
     for cache, repo, revision in pinned_snapshots(s):
         if snapshot_dir(cache, repo, revision) is not None:
@@ -196,7 +204,7 @@ def summary(s: Settings, host: dict[str, str], w3: Path | None, tp: int = 1) -> 
     lines = [f"Hibana {s.target} ({f'{tp} Sparks' if tp > 1 else 'one Spark'}) on {s.url}, profile {s.profile}",
              f"  GPU: {host.get('gpu', '?')}; memory: {host.get('memory', '?')}",
              f"  speculation: {s.proposer}, {s.spec} drafts, draft {draft}",
-             f"  acceptance: greedy {s.get('HIBANA_ACCEPT_DEFAULT')}, sampled "
+             f"  acceptance: greedy {s.get('HIBANA_ACCEPT_DEFAULT', 'off')}, sampled "
              + (f"s={soft}" if float(soft) > 0 else "exact")
              + (f" inside {s.get('HIBANA_ACCEPT_SOFT_GATE')}" if float(soft) > 0
                 and soft_gate(s.get("HIBANA_ACCEPT_SOFT_GATE", "off")) not in (None, (1, 0.0)) else ""),

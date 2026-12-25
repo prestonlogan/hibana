@@ -48,6 +48,14 @@ def main():
                     'hibana/kernels/qsa/csrc/topk_pages.cu',
                     'hibana/kernels/qsa/csrc/LICENSE.sglang',
                     'hibana/kernels/qsa/LICENSE.vllm',
+                    'hibana/v1/models/glm54/target/kernels/csrc/mla_prefill_sm121.cu',
+                    'hibana/v1/models/glm54/target/kernels/csrc/moe_nvfp4.cu',
+                    'hibana/v1/models/glm54/target/kernels/csrc/moe_nvfp4.cuh',
+                    'hibana/v1/models/glm54/target/kernels/csrc/moe_LICENSE.txt',
+                    'hibana/v1/models/glm54/target/kernels/csrc/prefill_bf16.cu',
+                    'hibana/v1/models/glm54/target/kernels/csrc/prefill_bf16.cuh',
+                    'hibana/v1/models/glm54/target/kernels/csrc/prefill_ring.cu',
+                    'hibana/v1/models/glm54/target/kernels/csrc/prefill_ring.cuh',
                     'hibana/benchmark_data/request_state_7aebbe6.txt']
         with zipfile.ZipFile(wheel) as archive:
             for name in required:
@@ -59,6 +67,8 @@ def main():
         env = {**os.environ, 'PYTHONPATH': str(installed), 'CUDA_VISIBLE_DEVICES': ''}
         run([sys.executable, '-c',
              'from hibana.kernels.fp8_gemv_cuda import _SRC; assert _SRC.is_file(); '
+             'from hibana.v1.models.glm54.target.kernels.prefill_bf16 import _SRC, _HEADER; '
+             'assert _SRC.is_file() and _HEADER.is_file(); '
              'from hibana.kernels.qsa.prefill import PrefillKernels; '
              'from hibana.benchmark_workloads import materialize; '
              'assert len(materialize(lambda text: list(text.encode()), "code", 10000)) == 10000'], cwd=work, env=env)

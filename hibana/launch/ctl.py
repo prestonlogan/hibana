@@ -12,12 +12,55 @@ from pathlib import Path
 from hibana.launch.settings import SERVE_HINT, Settings, former, model_config
 
 
+def _open(req_or_url, timeout: float, *, ca_certs: str | Path | None = None, insecure: bool = False):
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    if url.startswith("https://"):
+        from hibana.launch import tls
+        ctx = tls.client_ssl_context(ca_certs, insecure=insecure)
+        return urllib.request.urlopen(req_or_url, timeout=timeout, context=ctx)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
+def _client_ca(s: Settings) -> Path | None:
+    if s.ssl_ca_certs and s.ssl_ca_certs.is_file():
+        return s.ssl_ca_certs
+    if s.ssl_certfile and s.ssl_certfile.is_file():
+        return s.ssl_certfile
+    from hibana.launch import tls
+    default_cert, _ = tls.default_cert_paths(s.results)
+    if default_cert.is_file():
+        return default_cert
+    return None
+
+
+def _client_insecure() -> bool:
+    return os.environ.get("HIBANA_SSL_INSECURE", "0") == "1"
+
+
+def _default_ca_from_env() -> Path | None:
+    from hibana.launch import tls
+    from hibana.launch.settings import config_file, read_config_file
+    cfg = read_config_file(config_file())
+    for key in ("HIBANA_SSL_CA_CERTS", "HIBANA_SSL_CERTFILE"):
+        raw = os.environ.get(key) or cfg.get(key)
+        if raw and Path(raw).expanduser().is_file():
+            return Path(raw).expanduser()
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    res = Path(os.environ.get("HIBANA_RESULTS") or cfg.get("HIBANA_RESULTS") or former(data / "hibana", data / "sharar")).expanduser()
+    cert, _ = tls.default_cert_paths(res)
+    return cert if cert.is_file() else None
+
+
 def server_info(port: str) -> dict | None:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/get_server_info", timeout=3) as r:
-            return json.loads(r.read())
-    except Exception:  # noqa: BLE001 - not serving
-        return None
+    for scheme in ("http", "https"):
+        try:
+            ca = _default_ca_from_env() if scheme == "https" else None
+            with _open(f"{scheme}://127.0.0.1:{port}/get_server_info", timeout=3,
+                       ca_certs=ca, insecure=_client_insecure()) as r:
+                return json.loads(r.read())
+        except Exception:  # noqa: BLE001 - not serving on this scheme
+            continue
+    return None
 
 
 def stored_on_disk(directory: Path) -> dict:
@@ -41,7 +84,8 @@ HARNESSES = ("claude", "opencode", "aider", "codex", "show")
 ALIASES = {"qwen38": ("qwen3.8-27b", "Qwen3.8-27B"), "flashnext": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
            "nemotron": ("nemotron-3.5-super", "Nemotron-3.5-Super"),
            "inkling": ("inkling-2-mini", "Inkling-2-Mini"),
-           "qwen4": ("qwen4-35b-a3b", "Qwen4-35B-A3B"), "nemochonk": ("nemochonk-nano-95b", "NemoChonk-Nano-95B")}
+           "qwen4": ("qwen4-35b-a3b", "Qwen4-35B-A3B"), "nemochonk": ("nemochonk-nano-95b", "NemoChonk-Nano-95B"),
+           "glm54": ("glm-5.4", "GLM-5.4-NVFP4")}
 OUTPUT_TOKENS = 32768  # reply budget the harness configs declare (thinking included); the context is the server's
 
 
@@ -58,9 +102,22 @@ def cmd_launch(args, s: Settings, dry: bool = False) -> int:
     if args.harness == "codex":
         sys.exit("Codex needs the OpenAI Responses API (/v1/responses), which Hibana does not serve")
     url = (os.environ.get("HIBANA_URL") or s.url).rstrip("/")
+    ca = _client_ca(s)
+    insecure = _client_insecure()
+    if not os.environ.get("HIBANA_URL"):
+        probed = server_info(str(s.port))
+        if probed:
+            url = f"{'https' if probed.get('tls') else 'http'}://127.0.0.1:{s.port}"
     try:
-        with urllib.request.urlopen(f"{url}/get_server_info", timeout=3) as r:
+        with _open(f"{url}/get_server_info", timeout=3, ca_certs=ca, insecure=insecure) as r:
             info = json.loads(r.read())
+    except urllib.error.URLError as exc:
+        if not dry:
+            import ssl
+            if isinstance(exc.reason, ssl.SSLError):
+                sys.exit(f"TLS verification failed for {url}: {exc.reason} (set HIBANA_SSL_CA_CERTS or HIBANA_SSL_INSECURE=1)")
+            sys.exit(f"nothing is serving at {url}: {SERVE_HINT} first")
+        info = {}
     except Exception:  # noqa: BLE001 - not serving
         if not dry:
             sys.exit(f"nothing is serving at {url}: {SERVE_HINT} first")
@@ -70,6 +127,12 @@ def cmd_launch(args, s: Settings, dry: bool = False) -> int:
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     conf = former(config / "hibana", config / "sharar")
     henv = dict(os.environ)
+    if url.startswith("https://") and ca is not None:
+        from hibana.launch import tls
+        henv.setdefault("NODE_EXTRA_CA_CERTS", str(ca))
+        bundle = tls.combined_ca_bundle(ca, s.results / "tls" / "ca-bundle.crt")
+        henv.setdefault("SSL_CERT_FILE", str(bundle))
+        henv.setdefault("REQUESTS_CA_BUNDLE", str(bundle))
     if args.harness == "show":
         print(f"Hibana is serving {display} at {url} (context {context} tokens)")
         print(f"  OpenAI-compatible tools:  base URL {url}/v1, model {alias}, any API key")
@@ -119,9 +182,12 @@ def cmd_launch(args, s: Settings, dry: bool = False) -> int:
 def cmd_chat(args, s: Settings) -> int:
     """Streaming multi-turn chat against the running server; /reset, /think, /quit."""
     import time
-    url = f"{s.url}/v1/chat/completions"
-    if server_info(str(s.port)) is None:
+    info = server_info(str(s.port))
+    if info is None:
         sys.exit("serving is not up (hibana serve)")
+    base_url = f"{'https' if info.get('tls') else 'http'}://127.0.0.1:{s.port}"
+    ca, insecure = _client_ca(s), _client_insecure()
+    url = f"{base_url}/v1/chat/completions"
     messages = []
     if args.system:
         messages.append({"role": "system", "content": args.system})
@@ -165,7 +231,7 @@ def cmd_chat(args, s: Settings) -> int:
         first = None
         reply, reasoning, usage, finish = [], [], None, None
         try:
-            with urllib.request.urlopen(request, timeout=args.timeout) as response:
+            with _open(request, timeout=args.timeout, ca_certs=ca, insecure=insecure) as response:
                 print("hibana> ", end="", flush=True)
                 for raw in response:
                     raw = raw.decode().strip()
@@ -214,16 +280,22 @@ def cmd_chat(args, s: Settings) -> int:
 def verify(url: str, s: Settings) -> int:
     """A running server: health, the pinned model and context, the model list, and a short exact answer."""
     c = model_config(s.target)
+    if url == s.url:
+        probed = server_info(str(s.port))
+        if probed:
+            url = f"{'https' if probed.get('tls') else 'http'}://127.0.0.1:{s.port}"
+    ca, insecure = _client_ca(s), _client_insecure()
 
     def get(route):
-        with urllib.request.urlopen(f"{url}{route}", timeout=30) as r:
+        with _open(f"{url}{route}", timeout=30, ca_certs=ca, insecure=insecure) as r:
             return json.loads(r.read()) if route != "/health" else r.status
 
     try:
         get("/health")
         info = get("/get_server_info")
+        expected_kv = "bfloat16" if s.target == "glm54" else "float8_e4m3fn"
         expected = {"engine": "hibana", "model_path": c.MODEL_ID, "revision": c.MODEL_REVISION,
-                    "kv_cache_dtype": "float8_e4m3fn"}
+                    "kv_cache_dtype": expected_kv}
         wrong = {k: (info.get(k), v) for k, v in expected.items() if info.get(k) != v}
         if wrong:
             sys.exit(f"hibana verify: {url} serves something else: {wrong}")
@@ -233,7 +305,7 @@ def verify(url: str, s: Settings) -> int:
         body = {"model": c.MODEL_ID, "messages": [{"role": "user", "content": "Reply with exactly HIBANA_OK and nothing else."}],
                 "max_tokens": 16, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}, "trace": False}
         request = urllib.request.Request(f"{url}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=120) as r:
+        with _open(request, timeout=120, ca_certs=ca, insecure=insecure) as r:
             answer = json.loads(r.read())["choices"][0]["message"]["content"].strip()
     except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
         sys.exit(f"hibana verify: {url}: {exc}")
