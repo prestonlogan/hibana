@@ -20,8 +20,8 @@ from hibana.kernels import gdp_verify
 from hibana.kernels.conv1d import causal_conv1d_fn, causal_conv1d_update
 from hibana.kernels.fla.chunk import chunk_gated_delta_rule
 from hibana.kernels.verify_conv import verify_convolve
-from hibana.model.gdn_plan import prepare_gdn_prefill
-from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear
+from hibana.model.gdn_plan import checkpoint_segments, prepare_gdn_prefill
+from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear, fourbit_enabled
 
 
 @triton.jit
@@ -62,6 +62,9 @@ def gated_rms_norm_after_gate(x: torch.Tensor, z: torch.Tensor, weight: torch.Te
     return out
 
 
+SPLIT_CHECKPOINTS = os.environ.get("HIBANA_NEMOCHONK_SPLIT_CKPTS", "0") == "1"
+
+
 class NemochonkGDP:
     """One GDP linear-attention mixer (all projections BF16 in the published checkpoint, optional NF12 decode)."""
 
@@ -81,6 +84,7 @@ class NemochonkGDP:
         self.out_dim = self.num_v_heads * self.head_v_dim  # 1536
 
         gdp_mxfp8 = os.environ.get("HIBANA_NEMOCHONK_GDP_MXFP8", "0") == "1"
+        q4_gdp = (not gdp_mxfp8) and fourbit_enabled(prefix, "gdp")  # 4-bit main rows; the BF16 tail stays exact, and so does wo's format (no faster at 4 bits)
         if gdp_mxfp8:
             wqkv_bf = torch.cat([w.get(f"{prefix}.{k}.weight").to(device) for k in ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta")], dim=0)
             self.wqkv_gate = MxFp8Linear.from_bf16(wqkv_bf)
@@ -89,8 +93,8 @@ class NemochonkGDP:
             gdp_q8asym = os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1"
             self.wqkv_gate = Bf16Linear.load(
                 w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight", f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
-                device, use_nf12=use_nf12, use_q8asym=gdp_q8asym,
-                q8asym_tail=self.num_v_heads * (1 + self.num_h),
+                device, use_nf12=use_nf12, use_q8asym=gdp_q8asym or q4_gdp,
+                q8asym_tail=self.num_v_heads * (1 + self.num_h), q8asym_4bit=q4_gdp,
             )
         self.conv_weight = torch.cat([
             w.get(f"{prefix}.q_conv1d.weight"),
@@ -105,7 +109,7 @@ class NemochonkGDP:
             # Trial 192: prefill-only MXFP8 twins (decode paths untouched); quality-matched.
             self.wqkv_gate.mxfp8_twin = MxFp8Linear.from_bf16(self.wqkv_gate.weight)
             self.wo.mxfp8_twin = MxFp8Linear.from_bf16(self.wo.weight)
-        if not gdp_mxfp8 and os.environ.get("HIBANA_NEMOCHONK_Q8_MIXED5", "0") == "1":
+        if not gdp_mxfp8 and not q4_gdp and os.environ.get("HIBANA_NEMOCHONK_Q8_MIXED5", "0") == "1":  # no extra 6/5-bit copies on 4-bit layers
             # Trial 236: sensitivity-selective mixed levels on wqkv_gate (bottom-40% rows at 5 bits).
             import numpy as _np
             from hibana.kernels import q8g32_asym as _qa
@@ -125,7 +129,7 @@ class NemochonkGDP:
             _lin.q8asym.mp5 = _qa._packB_bytes(_c5[_bot], 5)
             _lin.q8asym.msz5 = _sz5[_bot]
             _lin.q8asym.perm = torch.cat([_top, _bot])
-        if not gdp_mxfp8 and os.environ.get("HIBANA_NEMOCHONK_Q8_G64", "0") == "1":
+        if not gdp_mxfp8 and not q4_gdp and os.environ.get("HIBANA_NEMOCHONK_Q8_G64", "0") == "1":
             # Trial 243: group-64 packed-6 on wqkv_gate (scales once per 64 weights).
             from hibana.kernels import q8g32_asym as _qa2
             _lin2 = self.wqkv_gate
@@ -188,7 +192,8 @@ class NemochonkGDP:
             conv_states[slot] = mixed_qkv[end - CONV_STATE_LEN:end].transpose(0, 1)
 
         from hibana.kernels import b12x_gdp
-        use_b12x = t >= b12x_gdp.MIN_TOKENS and plan.b12x_ckpt_ok and mixed_qkv.is_cuda
+        split_ckpts = SPLIT_CHECKPOINTS and not plan.b12x_ckpt_ok and len(plan.seq_lens) == 1 and plan.slot_cpu >= 0
+        use_b12x = t >= b12x_gdp.MIN_TOKENS and (plan.b12x_ckpt_ok or split_ckpts) and mixed_qkv.is_cuda
         if use_b12x:
             # Write q, k, v as three contiguous row-major blocks directly from conv1d (zero copies before/after).
             conv_out = causal_conv1d_fn(
@@ -204,9 +209,20 @@ class NemochonkGDP:
             q = flat[:q_end].view(t, self.num_k_heads, self.head_k_dim)
             k = flat[q_end:k_end].view(t, self.num_k_heads, self.num_h, self.head_k_dim)
             v = flat[k_end:].view(t, self.num_v_heads, self.num_h, self.head_v_dim)
-            core = b12x_gdp.gdp_prefill_with_plan(
-                q, k, v, decay, beta, self.A_log, self.dt_bias, ssm_states, plan,
-            )
+            if not split_ckpts:
+                core = b12x_gdp.gdp_prefill_with_plan(
+                    q, k, v, decay, beta, self.A_log, self.dt_bias, ssm_states, plan,
+                )
+            else:  # the b12x kernel saves one checkpoint per call, so run up to each earlier checkpoint and copy the state
+                parts = []
+                for part in checkpoint_segments(plan):
+                    a, b = part.start, part.end
+                    parts.append(b12x_gdp.gdp_prefill_with_plan(
+                        q[a:b], k[a:b], v[a:b], decay[a:b], beta[a:b], self.A_log, self.dt_bias, ssm_states, part,
+                    ))
+                    for slot in part.copy_to:
+                        ssm_states[slot].copy_(ssm_states[part.slot])
+                core = torch.cat(parts)
             return self._finish(core, gate)
 
         mixed_qkv = causal_conv1d_fn(

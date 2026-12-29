@@ -44,11 +44,63 @@ class GdnPrefillPlan:
     b12x_cp_off: torch.Tensor | None = None
     b12x_ns: torch.Tensor | None = None
     b12x_nt: torch.Tensor | None = None
+    slot_cpu: int = -1  # state slot of a single-sequence chunk, when known without a GPU read
+
+
+@dataclass
+class GdpSegment:
+    """One b12x call of a chunk that holds several checkpoints: rows [start, end), then copy the state to `copy_to`."""
+    start: int
+    end: int
+    slot: int
+    copy_to: tuple[int, ...]
+    seq_lens: tuple[int, ...]
+    b12x_cu: torch.Tensor
+    b12x_init: torch.Tensor
+    b12x_fin: torch.Tensor
+    b12x_cp_idx: torch.Tensor
+    b12x_cp_off: torch.Tensor
+    b12x_ns: torch.Tensor
+    b12x_nt: torch.Tensor
+
+
+_SEGMENTS: dict[int, tuple[object, list[GdpSegment]]] = {}
+
+
+def checkpoint_segments(plan: GdnPrefillPlan) -> list[GdpSegment]:
+    """Split a single-sequence chunk at every checkpoint. Built once per chunk and shared by all layers."""
+    cached = _SEGMENTS.get(0)
+    if cached is not None and cached[0] is plan:
+        return cached[1]
+    slots: dict[int, list[int]] = {}
+    for slot, end, _ in plan.checkpoints:
+        slots.setdefault(end, []).append(slot)
+    total, device, cap = plan.seq_lens[0], plan.b12x_cu.device, plan.b12x_fin.shape[0]
+    stops = sorted({*slots, total})
+    # One upload for every segment's small integer inputs: cu | init | [tokens].
+    table = []
+    start = 0
+    for end in stops:
+        n = end - start
+        table += [0] + [n] * cap + ([plan.slot_cpu] + [-1] * (cap - 1)) + [n]
+        start = end
+    row = 2 * cap + 2
+    ints = upload(table, torch.int32, device)
+    none, zero = torch.full((cap,), -1, dtype=torch.int32, device=device), torch.zeros(cap, dtype=torch.int32, device=device)
+    parts, start = [], 0
+    for i, end in enumerate(stops):
+        cu, init, nt = ints[i * row:(i + 1) * row].split([cap + 1, cap, 1])
+        parts.append(GdpSegment(start, end, plan.slot_cpu, tuple(slots.get(end, ())), (end - start,), cu,
+                                plan.b12x_init if i == 0 else init, plan.b12x_fin, none, zero, plan.b12x_ns, nt))
+        start = end
+    _SEGMENTS[0] = (plan, parts)
+    return parts
 
 
 def prepare_gdn_prefill(ctx: ForwardContext | None, tokens: int, device: torch.device | str) -> GdnPrefillPlan:
     if ctx is not None and ctx.gdn_plan is not None:
         return ctx.gdn_plan
+    single_slot = -1
     if ctx is not None and ctx.batched:
         lengths = tuple(ctx.seq_lens)
         prefixes = tuple(ctx.seq_prefix_lens)
@@ -60,6 +112,7 @@ def prepare_gdn_prefill(ctx: ForwardContext | None, tokens: int, device: torch.d
         lengths = (tokens,)
         prefixes = (ctx.prefix_len if ctx is not None else 0,)
         slot = ctx.slot if ctx is not None and ctx.state_pool is not None else 0
+        single_slot = slot
         cu = upload([0, tokens], torch.int32, device)
         slots = upload([slot], torch.int32, device)
         checkpoint_seqs = [0] * (len(ctx.checkpoint_positions) if ctx is not None else 0)
@@ -136,6 +189,7 @@ def prepare_gdn_prefill(ctx: ForwardContext | None, tokens: int, device: torch.d
         b12x_cp_off=b12x_cp_off,
         b12x_ns=b12x_ns,
         b12x_nt=b12x_nt,
+        slot_cpu=single_slot,
     )
     if ctx is not None:
         ctx.gdn_plan = plan

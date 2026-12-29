@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice as tldevice
 
-from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear
+from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear, fourbit_enabled
 from hibana.model.nemotron.norm import RMSNorm
 
 _INT64_MIN = tl.constexpr(-(2**63))
@@ -39,13 +39,20 @@ def clamped_relu2(x: torch.Tensor, clamp_scale: float = 16.0) -> torch.Tensor:
     return out
 
 
+# Batches up to this many rows keep the older kernels, so short prompts and all writing are bit-identical with the
+# tensor-core prompt kernels on or off.
+TENSOR_CORE_MIN_ROWS = 256
+
+
 class ClampedReLU2MLP:
     """Dense non-gated FFN (layers 0, 1, 38, 39) or shared expert (28 MoE layers): MXFP8 w1 -> clamped_relu2 -> MXFP8 w2."""
 
     def __init__(self, w, prefix: str, device: torch.device, clamp_scale: float = 16.0):
         self.clamp_scale = clamp_scale
-        self.w1 = MxFp8Linear.load(w, [f"{prefix}.w1"], device)
-        self.w2 = MxFp8Linear.load(w, [f"{prefix}.w2"], device)
+        # 4-bit candidates: shared w1 ("shared") and dense FFN w1/w2 ("ffn"); shared w2 always stays MXFP8.
+        fam = "shared" if ".shared_experts" in prefix else "ffn"
+        self.w1 = MxFp8Linear.load(w, [f"{prefix}.w1"], device, fourbit=fourbit_enabled(prefix, fam))
+        self.w2 = MxFp8Linear.load(w, [f"{prefix}.w2"], device, fourbit=fam == "ffn" and fourbit_enabled(prefix, "ffn"))
         if self.w2.in_features == 4096 and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1":
             self.w2.enable_sparse_col()
 
@@ -245,6 +252,35 @@ def _bf16_router_fp32_kernel(
         wv = tl.load(w_ptr + offs_n[:, None] * sw_n + (k0 + offs_k)[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
         acc += tl.sum(wv * xv[None, :], axis=1)
     tl.store(out_ptr + m * so_m + offs_n, acc, mask=mask_n)
+
+
+@triton.jit
+def _bf16_router_tc_kernel(
+    x_ptr, w_ptr, out_ptr, sx_m, sw_n, so_m, M,
+    N: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Router logits for many rows on tensor cores: BF16 inputs, FP32 sums and output (no BF16 rounding of the logits)."""
+    offs_m = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        a = tl.load(x_ptr + offs_m[:, None] * sx_m + (k0 + offs_k)[None, :], mask=mask_m[:, None], other=0.0)
+        b = tl.load(w_ptr + offs_n[None, :] * sw_n + (k0 + offs_k)[:, None])
+        acc = tl.dot(a, b, acc)
+    tl.store(out_ptr + offs_m[:, None] * so_m + offs_n[None, :], acc, mask=mask_m[:, None])
+
+
+def router_logits_tc(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    x = x.contiguous()
+    m, (n, k) = x.shape[0], w.shape
+    out = torch.empty((m, n), dtype=torch.float32, device=x.device)
+    _bf16_router_tc_kernel[(triton.cdiv(m, 128), n // 64)](
+        x, w, out, x.stride(0), w.stride(0), out.stride(0), m, N=n, K=k, BLOCK_M=128, BLOCK_N=64, BLOCK_K=64,
+        num_warps=4, num_stages=3,
+    )
+    return out
 
 
 @triton.jit
@@ -585,6 +621,7 @@ class MxFp4Experts:
         self.num_experts, self.inter, self.latent = w1.shape[0], w1.shape[1], w1.shape[2] * 2
         self.clamp_scale = float(clamp_scale)
         self.use_cuda_moe = os.environ.get('HIBANA_NEMOCHONK_CUDA_MOE', '0') == '1'
+        self.w4a8_prefill = os.environ.get('HIBANA_NEMOCHONK_W4A8_PREFILL', '0') == '1'
         self.use_sparse_w2 = (os.environ.get('HIBANA_NEMOCHONK_SPARSE_W2', '1') == '1'
                               and w2.is_cuda and self.latent % 2 == 0 and self.inter % 32 == 0)
         if self.use_sparse_w2:
@@ -646,6 +683,7 @@ class MxFp4Experts:
 
     def _prefill_grouped(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
         """Single-launch Triton grouped MXFP4 tensor-core GEMM across all active experts."""
+        from hibana.kernels import mxfp4_moe
         m, topk = topk_ids.shape
         device = x.device
         x = x.contiguous()
@@ -664,7 +702,9 @@ class MxFp4Experts:
         counts = torch.bincount(sorted_ids, minlength=self.num_experts)
         starts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=device)
         starts[1:] = counts.cumsum(0, dtype=torch.int32)
-        block_m = 16 if m <= 256 else 32
+        tensor_core = (self.w4a8_prefill and self.use_sparse_w2 and m > TENSOR_CORE_MIN_ROWS and x.is_cuda and x.dtype == torch.bfloat16
+                       and self.inter % 256 == 0 and self.latent % 256 == 0)
+        block_m = mxfp4_moe.PREFILL_ROWS if tensor_core else 16 if m <= 256 else 32
         block_n = 64 if m <= 256 else 128
         stages = 2 if m <= 256 else 3
         n_tiles = ((counts + block_m - 1) // block_m).to(torch.int64)
@@ -682,6 +722,12 @@ class MxFp4Experts:
         pair_idx = order.to(torch.int32).contiguous()
         tok_idx = (order // topk).to(torch.int32).contiguous()
         pairs_total = m * topk
+        if tensor_core:
+            return mxfp4_moe.prefill_module().grouped_moe(
+                x, topk_ids.to(torch.int32).contiguous(), topk_weights.float().contiguous(), tok_idx, pair_idx,
+                tile_expert, tile_start.to(torch.int32), tile_len.to(torch.int32),
+                self.w1, self.s1, self.w2_col, self.s2_col, self.clamp_scale,
+            )
 
         x_even = x[:, 0::2].contiguous()
         x_odd = x[:, 1::2].contiguous()
@@ -786,6 +832,7 @@ class NemochonkMoe:
         self.topk = target.experts_per_token
         self.routed_scale = target.routed_scaling_factor
         self.eps = target.rms_norm_eps
+        self.router_tc = os.environ.get("HIBANA_NEMOCHONK_ROUTER_TC", "0") == "1"
 
         self.gate_weight = w.get(f"{prefix}.gate.weight").to(device=device, dtype=torch.bfloat16).contiguous()
         self.router_biases = w.get(f"{prefix}.router_biases").to(device=device, dtype=torch.float32).contiguous()
@@ -794,7 +841,9 @@ class NemochonkMoe:
                                          use_q8asym=_lat7 or os.environ.get("HIBANA_NEMOCHONK_LATENT_DOWN_ASYM6", "0") == "1",
                                          q8asym_bits=7 if _lat7 else 0)
         self.routed_norm = RMSNorm(w.get(f"{prefix}.routed_expert_norm.weight").to(device), self.eps)
-        self.up_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_up_proj.weight"], device, use_nf12=use_nf12, use_q8asym=os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1")
+        _q4_up = fourbit_enabled(prefix, "latup")
+        self.up_proj = Bf16Linear.load(w, [f"{prefix}.routed_expert_up_proj.weight"], device, use_nf12=use_nf12,
+                                       use_q8asym=os.environ.get("HIBANA_NEMOCHONK_Q8G32_ASYM", "0") == "1" or _q4_up, q8asym_4bit=_q4_up)
         self.shared = ClampedReLU2MLP(w, f"{prefix}.shared_experts", device, clamp_scale=16.0)
         self.shortcut_norm = w.get(f"{prefix}.shortcut_moe_pre_norm.weight").to(device).contiguous()
         self.shortcut_read_logit = (
@@ -818,6 +867,10 @@ class NemochonkMoe:
     def forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (routed_out, shared_out), both BF16 [T, H]."""
         shared_out = self.shared(ffn_in)
+        return self.routed(shortcut_in), shared_out
+
+    def routed(self, shortcut_in: torch.Tensor) -> torch.Tensor:
+        """The routed experts alone: they read the pre-attention shortcut, so they do not depend on the mixer."""
         if (shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
                 and 0 < shortcut_in.shape[0] <= 8 and self.num_experts == 512 and self.topk <= 16):
             from hibana.kernels import mxfp4_moe
@@ -833,10 +886,13 @@ class NemochonkMoe:
                 N=n_exp, K=k_dim, BLOCK_N=32, BLOCK_K=256, num_warps=4,
             )
             topk_weights, topk_ids = sigmoid_bias_topk(router_logits, self.router_biases, self.topk, self.routed_scale)
+        elif (self.router_tc and shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
+                and self.gate_weight.shape[0] % 64 == 0 and self.gate_weight.shape[1] % 64 == 0 and shortcut_in.shape[0] > TENSOR_CORE_MIN_ROWS):
+            topk_weights, topk_ids = sigmoid_bias_topk(
+                router_logits_tc(shortcut_in, self.gate_weight), self.router_biases, self.topk, self.routed_scale)
         else:
             router_logits = F.linear(shortcut_in.float(), self.gate_weight.float())
             topk_weights, topk_ids = sigmoid_bias_topk(router_logits, self.router_biases, self.topk, self.routed_scale)
         latent = self.down_proj(shortcut_in)
         routed_latent = self.experts(latent, topk_ids, topk_weights)
-        routed_out = self.up_proj(self.routed_norm(routed_latent))
-        return routed_out, shared_out
+        return self.up_proj(self.routed_norm(routed_latent))

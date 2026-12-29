@@ -38,6 +38,9 @@ def _drop_page_cache(snap: Path) -> None:
             os.close(fd)
 
 
+OVERLAP_ROWS = 16  # writing steps only: prompt batches keep one stream
+
+
 class DecoderBlock:
     def __init__(self, w: SnapshotWeights, spec: BlockSpec, device: torch.device, target, max_forget: float,
                  *, use_nf12: bool = False):
@@ -58,6 +61,7 @@ class DecoderBlock:
         else:
             self.mixer = NemochonkAttention(w, f"{ap}.attention", spec.block_idx, device, target, use_nf12=use_nf12)
 
+        self.overlap = None  # a second CUDA stream for the routed experts (HIBANA_NEMOCHONK_OVERLAP)
         self.ffn_norm_w = None
         self.ffn_conn = None
         self.mlp = None
@@ -102,6 +106,14 @@ class DecoderBlock:
         else:
             attn_in, shortcut_in = block_in, None
 
+        main = routed_out = None
+        if self.overlap is not None and shortcut_in is not None and shortcut_in.shape[0] <= OVERLAP_ROWS:
+            # The routed experts need only the shortcut, so they run beside the mixer and join at this block's write.
+            main = torch.cuda.current_stream()
+            self.overlap.wait_stream(main)
+            with torch.cuda.stream(self.overlap):
+                routed_out = self.mlp.routed(shortcut_in)
+
         mixer_out = self.mixer.forward(attn_in, ctx)
 
         if self.mlp is None:
@@ -115,8 +127,11 @@ class DecoderBlock:
             streams, mixer_out, self.ffn_conn.read_logit, self.ffn_norm_w, self.eps, inplace=inplace,
         )
         if isinstance(self.mlp, NemochonkMoe):
-            routed_out, shared_out = self.mlp.forward(ffn_in, shortcut_in)
-            upd, extra = routed_out, shared_out
+            if routed_out is not None:
+                upd, extra = routed_out, self.mlp.shared(ffn_in)
+                main.wait_stream(self.overlap)
+            else:
+                upd, extra = self.mlp.forward(ffn_in, shortcut_in)
         else:
             upd, extra = self.mlp(ffn_in), None
 
@@ -170,6 +185,10 @@ class Nemochonk:
                     _drop_page_cache(snap)
                     if log:
                         log(f"loaded block {spec.block_idx + 1}/{len(specs)} ({time.perf_counter() - started:.1f}s)")
+            if self.device.type == "cuda" and os.environ.get("HIBANA_NEMOCHONK_OVERLAP", "0") == "1":
+                overlap = torch.cuda.Stream(self.device)
+                for blk in self.layers:
+                    blk.overlap = overlap
             self.vision = NemochonkVision(w, cfg, self.embed, self.device) if vision_on else None
         finally:
             w.close()

@@ -172,6 +172,12 @@ class CopyDepth:
 
     def __init__(self, base, copy, deep: int = 8):
         self.base, self.copy, self.deep = base, copy, deep
+        # An adaptive base learns each request's acceptance; None keeps a fixed base from being asked.
+        self.observe = self._observe if hasattr(base, "observe") else None
+
+    def _observe(self, request, depth: int, accepted: int) -> None:
+        if depth != self.deep:  # a deep round tested a copy, which says nothing about the drafter
+            self.base.observe(request, depth, accepted)
 
     @property
     def depth(self) -> int:

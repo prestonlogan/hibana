@@ -188,6 +188,21 @@ def test_copy_depth_goes_deep_only_for_a_long_single_match():
     copy.release(short)
 
 
+def test_copy_depth_passes_drafter_rounds_to_an_adaptive_base():
+    from hibana.engine.depth import AcceptanceDepth, FixedDepth
+    from hibana.proposers.copy import CopyDepth
+
+    class Request:
+        spec_rate = None
+
+    assert CopyDepth(FixedDepth(3), None).observe is None  # a fixed base learns nothing
+    policy, r = CopyDepth(AcceptanceDepth(FixedDepth(3), 0.1), None), Request()
+    policy.observe(r, 8, 8)  # a deep copy round says nothing about the drafter
+    assert r.spec_rate is None
+    policy.observe(r, 3, 0)
+    assert r.spec_rate is not None
+
+
 def test_hybrid_in_the_engine_keeps_greedy_output_and_fires(monkeypatch):
     from hibana.engine.contracts import ProposerContext
     from hibana.engine.sampler import SamplingParams

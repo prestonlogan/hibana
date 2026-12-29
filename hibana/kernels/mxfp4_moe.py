@@ -10,6 +10,8 @@ from pathlib import Path
 import torch
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "mxfp4_moe.cu"
+_PREFILL_SRC = _SRC.with_name("mxfp4_moe_prefill.cu")
+PREFILL_ROWS = 128  # rows per tile in mxfp4_moe_prefill.cu
 
 
 @functools.cache
@@ -20,6 +22,15 @@ def module():
     rev = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:12]
     return load(name=f"hibana_mxfp4_moe_r64_{rev}", sources=[str(_SRC)],
                 extra_cuda_cflags=["-O3", "--maxrregcount=64"], verbose=False)
+
+
+@functools.cache
+def prefill_module():
+    from torch.utils.cpp_extension import load
+    from hibana.engine.config import current
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    rev = hashlib.sha256(_PREFILL_SRC.read_bytes()).hexdigest()[:12]
+    return load(name=f"hibana_mxfp4_moe_prefill_{rev}", sources=[str(_PREFILL_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
 def run_small(x, topk_ids, topk_weights, w1, s1, w2, s2, clamp_scale: float = 16.0) -> torch.Tensor:

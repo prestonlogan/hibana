@@ -14,6 +14,15 @@ FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = 448.0
 
 
+def fourbit_enabled(prefix: str, family: str) -> bool:
+    """Opt-in 4-bit weights: HIBANA_NEMOCHONK_4BIT is a comma list of gdp, latup, shared, ffn, mtp (default off).
+    MTP layers (prefix mtp_layers.*) belong only to `mtp`, never to the other families."""
+    fams = {f.strip() for f in os.environ.get("HIBANA_NEMOCHONK_4BIT", "").split(",") if f.strip()}
+    if prefix.startswith("mtp"):
+        return "mtp" in fams
+    return family in fams
+
+
 def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     """Convert FP32 power-of-two block scales to UE8M0 uint8 exponents."""
     if scale.dtype == torch.uint8:
@@ -176,6 +185,8 @@ class MxFp8Linear:
         self.p6_exp: torch.Tensor | None = None
         self.p6s: torch.Tensor | None = None         # packed-6 sparse-col copy
         self.p6s_exp: torch.Tensor | None = None
+        self.p4: torch.Tensor | None = None          # packed-4 decode copy (HIBANA_NEMOCHONK_4BIT, built from dequantized weights)
+        self.sz4: torch.Tensor | None = None
         self._p6_family = ""
         self._out_features = qweight.shape[0]
         self._in_features = qweight.shape[1]
@@ -194,7 +205,8 @@ class MxFp8Linear:
         return cls(qw, e8m0, shard=shard)
 
     @classmethod
-    def load(cls, w, prefixes: list[str], device: torch.device, shard: Shard = REPLICATED) -> "MxFp8Linear":
+    def load(cls, w, prefixes: list[str], device: torch.device, shard: Shard = REPLICATED,
+             fourbit: bool = False) -> "MxFp8Linear":
         qweights, scales = [], []
         for p in prefixes:
             wt = w.get(f"{p}.weight").to(device)
@@ -206,8 +218,12 @@ class MxFp8Linear:
         qw = qweights[0] if len(qweights) == 1 else torch.cat(qweights, dim=0)
         e8 = scales[0] if len(scales) == 1 else torch.cat(scales, dim=0)
         obj = cls(shard(qw), shard(e8), shard=shard)
+        if fourbit:
+            # Built from the dequantized MXFP8 values (exact in BF16) before any later enable_sparse_col drops qweight.
+            from hibana.kernels import q8g32_asym as q8asym_mod
+            obj.p4, obj.sz4 = q8asym_mod.pack4(obj.dequantize().to(torch.bfloat16))
         _p6_fams = [s for s in os.environ.get("HIBANA_NEMOCHONK_MXFP6_FAMILIES", "").split(",") if s]
-        if _p6_fams:
+        if _p6_fams and not fourbit:  # a 4-bit layer gets no 6-bit copy
             _p0 = prefixes[0]
             _fam = ("mtp" if _p0.startswith("mtp") else
                     "shared" if ".shared_experts." in _p0 else
@@ -238,6 +254,8 @@ class MxFp8Linear:
             b += self.p6.numel() + self.p6_exp.numel()
         if self.p6s is not None:
             b += self.p6s.numel() + self.p6s_exp.numel()
+        if self.p4 is not None:
+            b += self.p4.numel() + self.sz4.numel() * 2
         return b
 
     def enable_sparse_col(self) -> None:
@@ -275,7 +293,10 @@ class MxFp8Linear:
         if (m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
                 and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
             from hibana.kernels import mxfp8_gemv
-            if self.p6s is not None:
+            if self.p4 is not None:
+                from hibana.kernels import q8g32_asym as q8asym_mod
+                out = q8asym_mod.gemv4(flat, self.p4, self.sz4)
+            elif self.p6s is not None:
                 out = mxfp8_gemv.sparse_col6(flat, self.p6s, self.p6s_exp)
             elif self.w_col is not None:
                 out = mxfp8_gemv.sparse_col(flat, self.w_col, self.s_col)
@@ -300,6 +321,9 @@ class MxFp8Linear:
         if (0 < m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
                 and self.qweight is not None and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
             from hibana.kernels import mxfp8_gemv
+            if self.p4 is not None:
+                from hibana.kernels import q8g32_asym as q8asym_mod
+                return q8asym_mod.gemv4_relu2(flat, self.p4, self.sz4, clamp_scale).reshape(*x.shape[:-1], self.out_features)
             if self.p6 is not None:
                 return mxfp8_gemv.gemv6_relu2(flat, self.p6, self.p6_exp, clamp_scale).reshape(*x.shape[:-1], self.out_features)
             return mxfp8_gemv.gemv_relu2(flat, self.qweight, self.scale, clamp_scale).reshape(*x.shape[:-1], self.out_features)
@@ -311,7 +335,8 @@ class Bf16Linear:
     """BF16 matrix with optional bit-exact lossless NF12 decode copy (`hibana.kernels.nf12`)."""
 
     def __init__(self, weight: torch.Tensor, *, parts: tuple[int, ...] | None = None, use_nf12: bool = False,
-                 use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, shard: Shard = REPLICATED):
+                 use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, q8asym_4bit: bool = False,
+                 shard: Shard = REPLICATED):
         self.weight = weight.contiguous()
         self.scale = None
         self.shard = shard
@@ -329,7 +354,7 @@ class Bf16Linear:
                 _obj.sz7 = _sz7
                 self.q8asym = _obj
             else:
-                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail)
+                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail, bits4=q8asym_4bit)
             self.nf11 = None
             self.nf12 = None
         else:
@@ -345,11 +370,13 @@ class Bf16Linear:
 
     @classmethod
     def load(cls, w, names: list[str], device: torch.device, *, use_nf12: bool = False,
-             use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, shard: Shard = REPLICATED) -> "Bf16Linear":
+             use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, q8asym_4bit: bool = False,
+             shard: Shard = REPLICATED) -> "Bf16Linear":
         tensors = [w.get(n).to(device) for n in names]
         parts = tuple(t.shape[0] for t in tensors) if len(tensors) > 1 and len(tensors) <= 3 else None
         weight = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
-        return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, q8asym_bits=q8asym_bits, shard=shard)
+        return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, q8asym_bits=q8asym_bits,
+                   q8asym_4bit=q8asym_4bit, shard=shard)
 
     @property
     def out_features(self) -> int:

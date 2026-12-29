@@ -40,6 +40,108 @@ def _pack7_bytes(codes: torch.Tensor) -> torch.Tensor:
     return _packB_bytes(codes, 7)
 
 
+# Range shrink factors searched per group for 4-bit: each end of the group range is pulled toward its midpoint.
+_SHRINK4 = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7)
+_CHUNK_ELEMS4 = 1 << 20  # ~4 MiB fp32 per work tensor: stays cache-resident (sweep: 721 ms vs 990 ms at 1<<22)
+
+
+def _codes4(wf: torch.Tensor, s: torch.Tensor, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Round to 4-bit codes for FP16-valued (scale, min) and return (codes [R,G,32] fp32, squared error [R,G,1])."""
+    q = torch.round((wf - z) / s).clamp_(0.0, 15.0)
+    err = ((q * s + z - wf) ** 2).sum(-1, keepdim=True)
+    return q, err
+
+
+def _sz4_from_range(lo: torch.Tensor, hi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scale (hi-lo)/15 and min lo, both rounded to FP16 (1e-7 floor keeps the FP16 scale nonzero)."""
+    s = ((hi - lo) / 15.0).clamp_min(1e-7).half().float()
+    z = lo.half().float()
+    return s, z
+
+
+def _search4_chunk(wf: torch.Tensor, search: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-group 4-bit fit for wf [R,G,32] fp32. Returns (codes fp32 [R,G,32], scale [R,G,1], min [R,G,1])."""
+    mn = wf.amin(-1, keepdim=True)
+    mx = wf.amax(-1, keepdim=True)
+    if not search:
+        s, z = _sz4_from_range(mn, mx)
+        q, _ = _codes4(wf, s, z)
+        return q, s, z
+    mid = 0.5 * (mn + mx)
+    half = 0.5 * (mx - mn)
+    best_q = best_s = best_z = best_err = None
+    for fl in _SHRINK4:
+        for fh in _SHRINK4:
+            s, z = _sz4_from_range(mid - fl * half, mid + fh * half)
+            q, err = _codes4(wf, s, z)
+            if best_err is None:
+                best_q, best_s, best_z, best_err = q, s, z, err
+            else:
+                better = err < best_err
+                best_q = torch.where(better, q, best_q)
+                best_s = torch.where(better, s, best_s)
+                best_z = torch.where(better, z, best_z)
+                best_err = torch.where(better, err, best_err)
+    # One least-squares refit of (scale, min) given the chosen codes; keep it per group only if the error drops.
+    n = wf.shape[-1]
+    sq = best_q.sum(-1, keepdim=True)
+    sqq = (best_q * best_q).sum(-1, keepdim=True)
+    sw = wf.sum(-1, keepdim=True)
+    sqw = (best_q * wf).sum(-1, keepdim=True)
+    den = n * sqq - sq * sq
+    ok = den > 0
+    s_ls = (n * sqw - sq * sw) / torch.where(ok, den, torch.ones_like(den))
+    z_ls = (sw - s_ls * sq) / n
+    ok = ok & (s_ls > 0)
+    s_r = s_ls.clamp_min(1e-7).half().float()
+    z_r = z_ls.half().float()
+    s_r = torch.where(ok, s_r, best_s)
+    z_r = torch.where(ok, z_r, best_z)
+    q_r, err_r = _codes4(wf, s_r, z_r)
+    keep = ok & (err_r < best_err)
+    best_q = torch.where(keep, q_r, best_q)
+    best_s = torch.where(keep, s_r, best_s)
+    best_z = torch.where(keep, z_r, best_z)
+    return best_q, best_s, best_z
+
+
+def _iter4(weight: torch.Tensor, search: bool):
+    """Yield (r0, r1, codes uint8 [r1-r0, K], sz half [r1-r0, K/32, 2]) over row chunks of a BF16 [N, K] weight."""
+    n, k = weight.shape
+    g = k // GROUP
+    rows = max(1, _CHUNK_ELEMS4 // k)
+    for r0 in range(0, n, rows):
+        r1 = min(n, r0 + rows)
+        wf = weight[r0:r1].float().view(r1 - r0, g, GROUP)
+        q, s, z = _search4_chunk(wf, search)
+        codes = q.to(torch.uint8).reshape(r1 - r0, k).contiguous()
+        sz = torch.cat([s, z], dim=-1).half().contiguous()
+        yield r0, r1, codes, sz
+
+
+def quant4(weight: torch.Tensor, search: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    """4-bit asymmetric group-32 codes [N, K] (0..15) and half2 (scale, min) [N, K/32, 2].
+    search=False is plain per-group min/max; search=True picks the best shrink grid plus one LS refit by squared error."""
+    n, k = weight.shape
+    codes = torch.empty((n, k), dtype=torch.uint8, device=weight.device)
+    sz = torch.empty((n, k // GROUP, 2), dtype=torch.float16, device=weight.device)
+    for r0, r1, c, s in _iter4(weight, search):
+        codes[r0:r1] = c
+        sz[r0:r1] = s
+    return codes, sz
+
+
+def pack4(weight: torch.Tensor, search: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed-4 bytes [N, K/2] (bit-packed by _packB_bytes) and half2 (scale, min) [N, K/32, 2]."""
+    n, k = weight.shape
+    p4 = torch.empty((n, k // 2), dtype=torch.uint8, device=weight.device)
+    sz = torch.empty((n, k // GROUP, 2), dtype=torch.float16, device=weight.device)
+    for r0, r1, c, s in _iter4(weight, search):
+        p4[r0:r1] = _packB_bytes(c, 4)
+        sz[r0:r1] = s
+    return p4, sz
+
+
 @dataclass
 class Q8G32Asym:
     q: torch.Tensor               # uint8 [N_main, K]
@@ -57,6 +159,8 @@ class Q8G32Asym:
     perm: torch.Tensor | None = None  # Trial 236 mixed: computed-row -> original row index map
     p6g64: torch.Tensor | None = None  # Trial 243: packed-6 bytes with group-64 scales
     sz6g64: torch.Tensor | None = None
+    p4: torch.Tensor | None = None    # packed-4 bytes [N_main, K/2], searched range (HIBANA_NEMOCHONK_4BIT families)
+    sz4: torch.Tensor | None = None   # float16 [N_main, K // 32, 2] for p4 codes
 
     @property
     def out_features(self) -> int:
@@ -73,10 +177,12 @@ class Q8G32Asym:
             b += self.mp6.numel() + self.msz6.numel() * 2 + self.mp5.numel() + self.msz5.numel() * 2
         if self.p6g64 is not None:
             b += self.p6g64.numel() + self.sz6g64.numel() * 2
+        if self.p4 is not None:
+            b += self.p4.numel() + self.sz4.numel() * 2
         return b
 
 
-def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
+def pack(weight: torch.Tensor, tail_rows: int = 0, bits4: bool = False) -> Q8G32Asym:
     n, k = weight.shape
     if not weight.is_cuda or weight.dtype != torch.bfloat16 or k % GROUP != 0:
         raise ValueError("Q8G32Asym requires CUDA BF16 [N, K] with K % 32 == 0")
@@ -88,7 +194,10 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
         w_tail = None
     q, sz = module().pack_q8g32_asym(w_main)
     obj = Q8G32Asym(q, sz, w_tail, k)
-    if os.environ.get("HIBANA_NEMOCHONK_Q8_6BIT", "0") == "1":
+    if bits4:
+        # 4-bit layers keep the 8-bit copy for M>8 but skip the 6-bit copy to save memory.
+        obj.p4, obj.sz4 = pack4(w_main)
+    elif os.environ.get("HIBANA_NEMOCHONK_Q8_6BIT", "0") == "1":
         codes6, sz6 = module().pack_q8g32_asym6(w_main)
         obj.p6 = _packB_bytes(codes6, 6)
         obj.sz6 = sz6
@@ -99,8 +208,22 @@ def pack(weight: torch.Tensor, tail_rows: int = 0) -> Q8G32Asym:
     return obj
 
 
+def gemv4(x: torch.Tensor, p4: torch.Tensor, sz4: torch.Tensor) -> torch.Tensor:
+    """Packed-4 GEMV for 1..8 rows, no tail (used by MxFp8Linear 4-bit copies)."""
+    return module().q8g32_packed4_gemv(x.contiguous(), p4, sz4)
+
+
+def gemv4_relu2(x: torch.Tensor, p4: torch.Tensor, sz4: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    """Packed-4 GEMV with clamped relu2 on the output, for 1..8 rows, no tail."""
+    return module().q8g32_packed4_gemv_relu2(x.contiguous(), p4, sz4, float(clamp_scale))
+
+
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
+    if q8.p4 is not None and 1 <= xc.shape[0] <= 8:
+        if q8.w_tail is not None:
+            return module().q8g32_packed4_gemv_with_bf16_tail(xc, q8.p4, q8.sz4, q8.w_tail)
+        return module().q8g32_packed4_gemv(xc, q8.p4, q8.sz4)
     if q8.p6g64 is not None and 1 <= xc.shape[0] <= 8:
         # Trial 243 group-64 packed-6: scales stored once per 64 weights; tail via F.linear.
         main = module().q8g32_packed6_g64_gemv(xc, q8.p6g64, q8.sz6g64)

@@ -441,15 +441,34 @@ __device__ __forceinline__ void exB(const uint32_t (&qw)[BITS], float (&wf)[32])
   if constexpr (I < 31) exB<BITS, I + 1>(qw, wf);
 }
 
+// Same clamped ReLU^2 as mxfp8_gemv.cu (copied so this TU stands alone): bf16-round, clamp via tanh, square.
+__device__ __forceinline__ __nv_bfloat16 apply_clamped_relu2_bf(float v, float clamp_scale, float inv_clamp) {
+  const float v_bf = __bfloat162float(__float2bfloat16(v));
+  if (v_bf <= 0.f) return __float2bfloat16(0.f);
+  const float clamped_f = clamp_scale * tanhf(v_bf * inv_clamp);
+  const float r = __bfloat162float(__float2bfloat16(clamped_f));
+  return __float2bfloat16(r * r);
+}
+
+// 4-bit codes to FP32 without int-to-float conversions: OR the code into the mantissa of 2^23, then subtract 2^23 (exact).
+__device__ __forceinline__ void exB4(const uint32_t (&qw)[4], float (&wf)[32]) {
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const uint32_t c = (qw[i >> 3] >> ((i & 7) * 4)) & 0xFu;
+    wf[i] = __uint_as_float(0x4B000000u | c) - 8388608.0f;
+  }
+}
+
 // Packed-B GEMV: identical accumulation order to q8g32_asym_gemv_kernel (proc structure),
 // codes bit-packed B bits (4*B bytes per 32-group) instead of uint8.
-template <int BITS, int M, int SPLIT, int RPB, int SZSTEP = 1>
+// RELU2 (default off, so existing instantiations are unchanged) applies clamped relu2 to the final sum.
+template <int BITS, int M, int SPLIT, int RPB, int SZSTEP = 1, bool RELU2 = false>
 __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ q7,
     const __half2* __restrict__ sz,
     __nv_bfloat16* __restrict__ out,
-    int N, int K, int out_stride) {
+    int N, int K, int out_stride, float clamp_scale, float inv_clamp) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int lrow = warp / SPLIT;
@@ -470,7 +489,8 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
     const float s = szf.x;
     const float z = szf.y;
     float wf[32];
-    exB<BITS, 0>(qw, wf);
+    if constexpr (BITS == 4) exB4(qw, wf);
+    else exB<BITS, 0>(qw, wf);
     float dot[M];
     float sumx[M];
 #pragma unroll
@@ -520,7 +540,13 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
       float val = acc[m];
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
-      if (lane == 0) out[static_cast<int64_t>(m) * out_stride + row] = __float2bfloat16(val);
+      if (lane == 0) {
+        if constexpr (RELU2) {
+          out[static_cast<int64_t>(m) * out_stride + row] = apply_clamped_relu2_bf(val, clamp_scale, inv_clamp);
+        } else {
+          out[static_cast<int64_t>(m) * out_stride + row] = __float2bfloat16(val);
+        }
+      }
     }
   } else {
     __shared__ float partial[RPB][SPLIT][M];
@@ -536,19 +562,23 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
       float sum = 0.f;
 #pragma unroll
       for (int p = 0; p < SPLIT; ++p) sum += partial[lrow][p][lane];
-      out[static_cast<int64_t>(lane) * out_stride + row] = __float2bfloat16(sum);
+      if constexpr (RELU2) {
+        out[static_cast<int64_t>(lane) * out_stride + row] = apply_clamped_relu2_bf(sum, clamp_scale, inv_clamp);
+      } else {
+        out[static_cast<int64_t>(lane) * out_stride + row] = __float2bfloat16(sum);
+      }
     }
   }
 }
 
-template <int BITS>
+template <int BITS, bool RELU2 = false>
 void launch_q8g32_packedB_dispatch(
     const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp, __nv_bfloat16* op,
-    int M, int N, int K, int out_stride, cudaStream_t st) {
+    int M, int N, int K, int out_stride, cudaStream_t st, float clamp_scale = 0.f, float inv_clamp = 0.f) {
   const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
   constexpr int RPB = 2;
   constexpr int RPB1 = 4;
-#define GO7(MM, SP, RR) q8g32_packedB_gemv_kernel<BITS, MM, SP, RR><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride)
+#define GO7(MM, SP, RR) q8g32_packedB_gemv_kernel<BITS, MM, SP, RR, 1, RELU2><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride, clamp_scale, inv_clamp)
   if (split == 3) {
     // Trials 246/251: M=6 and M=8 at K>=3072 use SPLIT=1 (streaming +7.4/+9.2 pct at fused shape; M<=5, M=7 unchanged).
     switch (M) { case 1: GO7(1,3,RPB); break; case 2: GO7(2,3,RPB); break; case 3: GO7(3,3,RPB); break; case 4: GO7(4,3,RPB); break; case 5: GO7(5,3,RPB); break; case 6: GO7(6,1,RPB); break; case 7: GO7(7,3,RPB); break; case 8: GO7(8,1,RPB); break; }
@@ -742,7 +772,7 @@ torch::Tensor q8g32_packed6_g64_gemv(torch::Tensor x, torch::Tensor q6, torch::T
   const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
   constexpr int RPB = 2;
   constexpr int RPB1 = 4;
-#define GO64(MM, SP, RR) q8g32_packedB_gemv_kernel<6, MM, SP, RR, 2><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, q6.data_ptr<uint8_t>(), reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, N, K, N)
+#define GO64(MM, SP, RR) q8g32_packedB_gemv_kernel<6, MM, SP, RR, 2><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, q6.data_ptr<uint8_t>(), reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, N, K, N, 0.f, 0.f)
   if (split == 3) {
     switch (M) { case 1: GO64(1,3,RPB); break; case 2: GO64(2,3,RPB); break; case 3: GO64(3,3,RPB); break; case 4: GO64(4,3,RPB); break; case 5: GO64(5,3,RPB); break; case 6: GO64(6,3,RPB); break; case 7: GO64(7,3,RPB); break; case 8: GO64(8,3,RPB); break; }
   } else if (split == 2) {
@@ -813,6 +843,80 @@ torch::Tensor q8g32_packed7_gemv_with_bf16_tail(
   return out;
 }
 
+// 4-bit SPLIT/RPB by K and M, from the GB10 sweep: SPLIT=1 wins for K>=3072 (RPB 2 up to M=5, else 4);
+// K 1536..3071 wants SPLIT=2; smaller K uses SPLIT=1, RPB=2.
+template <bool RELU2>
+void launch_q8g32_packed4_dispatch(
+    const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp, __nv_bfloat16* op,
+    int M, int N, int K, int out_stride, cudaStream_t st, float clamp_scale, float inv_clamp) {
+#define G4(MM, SP, RR) q8g32_packedB_gemv_kernel<4, MM, SP, RR, 1, RELU2><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride, clamp_scale, inv_clamp)
+  if (K >= 3072) {
+    switch (M) {
+      case 1: G4(1,1,2); break; case 2: G4(2,1,2); break; case 3: G4(3,1,2); break; case 4: G4(4,1,2); break;
+      case 5: G4(5,1,2); break; case 6: G4(6,1,4); break; case 7: G4(7,1,4); break; case 8: G4(8,1,4); break;
+    }
+  } else if (K >= 1536) {
+    switch (M) {
+      case 1: G4(1,2,2); break; case 2: G4(2,2,2); break; case 3: G4(3,2,4); break; case 4: G4(4,2,4); break;
+      case 5: G4(5,2,4); break; case 6: G4(6,2,4); break; case 7: G4(7,2,4); break; case 8: G4(8,2,4); break;
+    }
+  } else {
+    switch (M) {
+      case 1: G4(1,1,2); break; case 2: G4(2,1,2); break; case 3: G4(3,1,2); break; case 4: G4(4,1,2); break;
+      case 5: G4(5,1,2); break; case 6: G4(6,1,2); break; case 7: G4(7,1,2); break; case 8: G4(8,1,2); break;
+    }
+  }
+#undef G4
+}
+
+// Packed-4 (BITS=4) GEMV for M=1..8: p4 is [N, K/2] bytes, sz is [N, K/32, 2] half2 (scale, min).
+torch::Tensor q8g32_packed4_gemv(torch::Tensor x, torch::Tensor p4, torch::Tensor sz) {
+  const int M = x.size(0), K = x.size(1), N = p4.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "packed4 gemv supports M<=8");
+  TORCH_CHECK(p4.size(1) * 2 == K, "packed4 byte width mismatch");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packed4_dispatch<false>(xp, p4.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N, st, 0.f, 0.f);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor q8g32_packed4_gemv_with_bf16_tail(
+    torch::Tensor x, torch::Tensor p4, torch::Tensor sz, torch::Tensor w_tail) {
+  const int M = x.size(0), K = x.size(1), N = p4.size(0), N_tail = w_tail.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "packed4 gemv supports M<=8");
+  TORCH_CHECK(p4.size(1) * 2 == K, "packed4 byte width mismatch");
+  const int N_tot = N + N_tail;
+  auto out = torch::empty({M, N_tot}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packed4_dispatch<false>(xp, p4.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st, 0.f, 0.f);
+  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+// Packed-4 GEMV with clamped relu2 applied to the output (no tail), same clamp formula as mxfp8_gemv_relu2.
+torch::Tensor q8g32_packed4_gemv_relu2(torch::Tensor x, torch::Tensor p4, torch::Tensor sz, double clamp_scale) {
+  const int M = x.size(0), K = x.size(1), N = p4.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "packed4 gemv supports M<=8");
+  TORCH_CHECK(p4.size(1) * 2 == K, "packed4 byte width mismatch");
+  auto out = torch::empty({M, N}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packed4_dispatch<true>(xp, p4.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N, st,
+                                static_cast<float>(clamp_scale), static_cast<float>(1.0 / clamp_scale));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor q8g32_asym_gemv(torch::Tensor x, torch::Tensor q, torch::Tensor sz) {
   const int M = x.size(0), K = x.size(1), N = q.size(0);
   auto out = torch::empty({M, N}, x.options());
@@ -868,4 +972,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("q8g32_asym_gemv_with_bf16_tail", &q8g32_asym_gemv_with_bf16_tail);
   m.def("q8g32_packed7_gemv", &q8g32_packed7_gemv);
   m.def("q8g32_packed7_gemv_with_bf16_tail", &q8g32_packed7_gemv_with_bf16_tail);
+  m.def("q8g32_packed4_gemv", &q8g32_packed4_gemv);
+  m.def("q8g32_packed4_gemv_with_bf16_tail", &q8g32_packed4_gemv_with_bf16_tail);
+  m.def("q8g32_packed4_gemv_relu2", &q8g32_packed4_gemv_relu2);
 }
