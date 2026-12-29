@@ -14,6 +14,7 @@ import bisect
 import contextlib
 import dataclasses
 import json
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -34,6 +35,7 @@ from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
 from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
+from hibana.engine import config as engine_config
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
 from hibana.engine.grammar import Grammars
 from hibana.engine.sampler import InvalidRequest
@@ -43,6 +45,7 @@ from hibana.tokenizer import SnapshotTokenizer
 
 
 MAX_CHOICES = 16  # n per chat request: the scheduler queues what exceeds four running
+log = logging.getLogger(__name__)
 
 
 def _memory_gib() -> dict:
@@ -94,12 +97,16 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     def _guard(messages: list[dict], body: dict) -> tuple[list[dict], refusal_guard.Refusals | None]:
         """The messages to render (with a reminder after repeated refusals) and, when the server ends the turn
         itself, the refusals that made it (api/refusal_guard.py)."""
+        if not engine_config.current().refusal_guard:
+            return messages, None
         action, found = refusal_guard.decide(messages, body)
         if action == "nudge":
             guard_stats["refusal_reminders"] += 1
+            log.warning("refusal_guard nudge: tool=%s count=%d text=%r", found.tool, found.count, found.text[:160])
             return [*messages, refusal_guard.reminder(found)], None
         if action == "stop":
             guard_stats["refusal_stops"] += 1
+            log.warning("refusal_guard stop: tool=%s count=%d text=%r", found.tool, found.count, found.text[:160])
             return messages, found
         return messages, None
     grammar_builder = [grammars]  # made from the tokenizer on the first constrained request

@@ -81,13 +81,14 @@ the model sometimes retries it with small variations for minutes instead of repo
 The server guards against it without keeping state, since the conversation comes back on
 every turn ([hibana/api/refusal_guard.py](../hibana/api/refusal_guard.py)):
 
-- A refusal is a tool result marked as an error (Anthropic `is_error`), or reading like a permission refusal, that
-  repeats word for word for the same tool since the user's last message.
-- From 3 such refusals a reminder follows them in the prompt: the call was refused N times, retrying will be refused
-  again, finish without it and tell the user what is needed.
+- A refusal is a short tool result whose text matches a harness permission denial (not a normal command `Exit code N`
+  or `is_error` alone) and repeats word for word for the same tool since the user's last message.
+- From 3 such refusals a server-attributed reminder follows them in the prompt: the call was refused N times, retrying
+  will be refused again, finish without it and tell the user what is needed.
 - From 8 the server ends the turn itself with a short message (`end_turn` / `finish_reason: stop`) instead of
   generating.
-- `/get_server_info` counts both (`refusal_guard`); a request can send `refusal_guard: false` to turn it off.
+- `/get_server_info` counts both (`refusal_guard`), and each firing is logged with the tool name and refusal snippet.
+  Send `refusal_guard: false` per request or set `HIBANA_REFUSAL_GUARD=0` server-wide to turn it off.
 
 ## Constrained output
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass, replace
 
@@ -26,6 +27,9 @@ import torch
 import xgrammar as xgr
 
 ROLLBACK = 64  # drafted tokens a walk may take back (a verify block is at most 16)
+# xgrammar prints U+0080-U+00FF as `\xHH` in EBNF, whose parser greedily consumes following hex digits
+# (e.g. `\xfdda` -> U+FDDA). Fixed-width `\u00HH` avoids merging with trailing `[0-9a-fA-F]`.
+_HEX_ESCAPE = re.compile(r"(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})")
 log = logging.getLogger(__name__)
 
 
@@ -183,7 +187,7 @@ class Grammars:
             return self._compiler
 
     def _compile(self, grammar, kind: str, armed: bool) -> Constraint:
-        ebnf = str(xgr.Grammar.concat(xgr.Grammar.from_ebnf(self.WS), grammar))
+        ebnf = _HEX_ESCAPE.sub(r"\1\\u00\2", str(xgr.Grammar.concat(xgr.Grammar.from_ebnf(self.WS), grammar)))
         return Constraint(self.compiler.compile_grammar(ebnf), kind, armed, self.think_end, ebnf)
 
     def recompile(self, constraint: Constraint) -> Constraint:

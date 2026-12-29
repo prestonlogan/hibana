@@ -128,6 +128,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_MODEL_ALIAS` | unset | The served model name, as vLLM's `--served-model-name`: `GET /v1/models` lists it as the one entry's `id` (`root` keeps the checkpoint id), and responses report it as `model` |
 | `HIBANA_REASONING_EFFORT` | unset | The effort for chat and Messages requests that set neither thinking nor an effort ([API](api.md#chat-controls)): `none` turns thinking off, `minimal` to `max` turn it on at that level; unset, thinking is on at the template's default |
 | `HIBANA_MAX_QUEUED` | `0` | Requests queued before HTTP 429; it only raises the profile's limit (16, at least two batches), `0` keeps it |
+| `HIBANA_REFUSAL_GUARD` | on (`1`) | Set `0` to disable the server-side repeated tool-refusal guard ([API](api.md#refused-tool-calls)) |
 
 ### Adaptive verification (DFlash2)
 
