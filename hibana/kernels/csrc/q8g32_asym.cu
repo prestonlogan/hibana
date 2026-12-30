@@ -571,6 +571,183 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_gemv_kernel(
   }
 }
 
+// Single-launch packed-B GEMV + exact BF16 tail rows: eliminates separate bf16_tail launch.
+template <int BITS, int M, int SPLIT, int RPB>
+__global__ __launch_bounds__(SPLIT * RPB * 32) void q8g32_packedB_tail_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ q7,
+    const __half2* __restrict__ sz,
+    const __nv_bfloat16* __restrict__ w_tail,
+    __nv_bfloat16* __restrict__ out,
+    int N, int N_tail, int K, int out_stride, int main_blocks) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int lrow = warp / SPLIT;
+  const int sp = warp % SPLIT;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  int out_col = -1;
+  if (blockIdx.x < main_blocks) {
+    const int row = blockIdx.x * RPB + lrow;
+    if (row < N) {
+      out_col = row;
+      const int n_grp = K >> 5;
+      const uint8_t* q_row = q7 + static_cast<int64_t>(row) * (n_grp * (BITS * 4));
+      const __half2* sz_row = sz + static_cast<int64_t>(row) * n_grp;
+
+      auto proc = [&](int g, const uint32_t (&qw)[BITS], __half2 szv) {
+        const float2 szf = __half22float2(szv);
+        const float s = szf.x;
+        const float z = szf.y;
+        float wf[32];
+        if constexpr (BITS == 4) exB4(qw, wf);
+        else exB<BITS, 0>(qw, wf);
+        float dot[M];
+        float sumx[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) { dot[m] = 0.f; sumx[m] = 0.f; }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float* w8 = &wf[k * 8];
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K) + (g << 2) + k);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 f0 = __bfloat1622float2(x2[0]);
+            const float2 f1 = __bfloat1622float2(x2[1]);
+            const float2 f2 = __bfloat1622float2(x2[2]);
+            const float2 f3 = __bfloat1622float2(x2[3]);
+            sumx[m] += ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y));
+            dot[m] = fmaf(f0.x, w8[0], fmaf(f0.y, w8[1], fmaf(f1.x, w8[2], fmaf(f1.y, w8[3],
+                     fmaf(f2.x, w8[4], fmaf(f2.y, w8[5], fmaf(f3.x, w8[6], fmaf(f3.y, w8[7], dot[m]))))))));
+          }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc[m] = fmaf(dot[m], s, fmaf(sumx[m], z, acc[m]));
+      };
+
+      const int step = 32 * SPLIT;
+      int g = sp * 32 + lane;
+      for (; g + step < n_grp; g += 2 * step) {
+        uint32_t qw0[BITS], qw1[BITS];
+        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * (BITS * 4));
+        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q_row + (g + step) * (BITS * 4));
+#pragma unroll
+        for (int j = 0; j < BITS; ++j) { qw0[j] = __ldcs(p0 + j); qw1[j] = __ldcs(p1 + j); }
+        proc(g, qw0, __ldg(sz_row + g));
+        proc(g + step, qw1, __ldg(sz_row + g + step));
+      }
+      for (; g < n_grp; g += step) {
+        uint32_t qw0[BITS];
+        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q_row + g * (BITS * 4));
+#pragma unroll
+        for (int j = 0; j < BITS; ++j) qw0[j] = __ldcs(p0 + j);
+        proc(g, qw0, __ldg(sz_row + g));
+      }
+    }
+  } else {
+    const int trow = (blockIdx.x - main_blocks) * RPB + lrow;
+    if (trow < N_tail) {
+      out_col = N + trow;
+      const uint4* w_row = reinterpret_cast<const uint4*>(w_tail + static_cast<int64_t>(trow) * K);
+      const int n_vec = K >> 3;
+      for (int v = sp * 32 + lane; v < n_vec; v += SPLIT * 32) {
+        const uint4 wv = __ldcs(w_row + v);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const float2 wf0 = __bfloat1622float2(w2[0]);
+        const float2 wf1 = __bfloat1622float2(w2[1]);
+        const float2 wf2 = __bfloat1622float2(w2[2]);
+        const float2 wf3 = __bfloat1622float2(w2[3]);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K) + v);
+          const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+          const float2 xf0 = __bfloat1622float2(x2[0]);
+          const float2 xf1 = __bfloat1622float2(x2[1]);
+          const float2 xf2 = __bfloat1622float2(x2[2]);
+          const float2 xf3 = __bfloat1622float2(x2[3]);
+          acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y,
+                   fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[m]))))))));
+        }
+      }
+    }
+  }
+
+  if constexpr (SPLIT == 1) {
+    if (out_col >= 0) {
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float val = acc[m];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+        if (lane == 0) out[static_cast<int64_t>(m) * out_stride + out_col] = __float2bfloat16(val);
+      }
+    }
+  } else {
+    __shared__ float partial[RPB][SPLIT][M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      float val = acc[m];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+      if (lane == 0) partial[lrow][sp][m] = val;
+    }
+    __syncthreads();
+    if (sp == 0 && lane < M && out_col >= 0) {
+      float sum = 0.f;
+#pragma unroll
+      for (int p = 0; p < SPLIT; ++p) sum += partial[lrow][p][lane];
+      out[static_cast<int64_t>(lane) * out_stride + out_col] = __float2bfloat16(sum);
+    }
+  }
+}
+
+template <int BITS>
+void launch_q8g32_packedB_tail_dispatch(
+    const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp,
+    const __nv_bfloat16* wt, __nv_bfloat16* op,
+    int M, int N, int N_tail, int K, int out_stride, cudaStream_t st) {
+#define GTB(MM, SP, RR) do { \
+    const int mb = (N + (RR) - 1) / (RR); \
+    const int tb = (N_tail + (RR) - 1) / (RR); \
+    q8g32_packedB_tail_gemv_kernel<BITS, MM, SP, RR><<<dim3(mb + tb), (SP) * (RR) * 32, 0, st>>>( \
+        xp, qp, szp, wt, op, N, N_tail, K, out_stride, mb); \
+  } while (0)
+  if constexpr (BITS == 4) {
+    if (K >= 3072) {
+      switch (M) {
+        case 1: GTB(1,3,2); break; case 2: GTB(2,3,2); break; case 3: GTB(3,3,2); break; case 4: GTB(4,3,2); break;
+        case 5: GTB(5,3,2); break; case 6: GTB(6,1,4); break; case 7: GTB(7,1,4); break; case 8: GTB(8,1,4); break;
+      }
+    } else if (K >= 1536) {
+      switch (M) {
+        case 1: GTB(1,2,2); break; case 2: GTB(2,2,2); break; case 3: GTB(3,2,4); break; case 4: GTB(4,2,4); break;
+        case 5: GTB(5,2,4); break; case 6: GTB(6,2,4); break; case 7: GTB(7,2,4); break; case 8: GTB(8,2,4); break;
+      }
+    } else {
+      switch (M) {
+        case 1: GTB(1,1,2); break; case 2: GTB(2,1,2); break; case 3: GTB(3,1,2); break; case 4: GTB(4,1,2); break;
+        case 5: GTB(5,1,2); break; case 6: GTB(6,1,2); break; case 7: GTB(7,1,2); break; case 8: GTB(8,1,2); break;
+      }
+    }
+  } else {
+    const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
+    constexpr int RPB = 2;
+    constexpr int RPB1 = 4;
+    if (split == 3) {
+      switch (M) { case 1: GTB(1,3,RPB); break; case 2: GTB(2,3,RPB); break; case 3: GTB(3,3,RPB); break; case 4: GTB(4,3,RPB); break; case 5: GTB(5,3,RPB); break; case 6: GTB(6,1,RPB); break; case 7: GTB(7,3,RPB); break; case 8: GTB(8,1,RPB); break; }
+    } else if (split == 2) {
+      switch (M) { case 1: GTB(1,2,RPB); break; case 2: GTB(2,2,RPB); break; case 3: GTB(3,2,RPB); break; case 4: GTB(4,2,RPB); break; case 5: GTB(5,2,RPB); break; case 6: GTB(6,2,RPB); break; case 7: GTB(7,2,RPB); break; case 8: GTB(8,2,RPB); break; }
+    } else {
+      switch (M) { case 1: GTB(1,1,RPB1); break; case 2: GTB(2,1,RPB1); break; case 3: GTB(3,1,RPB1); break; case 4: GTB(4,1,RPB1); break; case 5: GTB(5,1,RPB1); break; case 6: GTB(6,1,RPB1); break; case 7: GTB(7,1,RPB1); break; case 8: GTB(8,1,RPB1); break; }
+    }
+  }
+#undef GTB
+}
+
 template <int BITS, bool RELU2 = false>
 void launch_q8g32_packedB_dispatch(
     const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp, __nv_bfloat16* op,
@@ -820,9 +997,10 @@ torch::Tensor q8g32_packed5_gemv_with_bf16_tail(
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  launch_q8g32_packedB_dispatch<5>(xp, q5.data_ptr<uint8_t>(),
-                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st);
-  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
+  launch_q8g32_packedB_tail_dispatch<5>(xp, q5.data_ptr<uint8_t>(),
+                                     reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()),
+                                     reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()),
+                                     op, M, N, N_tail, K, N_tot, st);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -836,9 +1014,10 @@ torch::Tensor q8g32_packed6_gemv_with_bf16_tail(
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  launch_q8g32_packedB_dispatch<6>(xp, q6.data_ptr<uint8_t>(),
-                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st);
-  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
+  launch_q8g32_packedB_tail_dispatch<6>(xp, q6.data_ptr<uint8_t>(),
+                                     reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()),
+                                     reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()),
+                                     op, M, N, N_tail, K, N_tot, st);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -910,9 +1089,10 @@ torch::Tensor q8g32_packed4_gemv_with_bf16_tail(
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  launch_q8g32_packed4_dispatch<false>(xp, p4.data_ptr<uint8_t>(),
-                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st, 0.f, 0.f);
-  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
+  launch_q8g32_packedB_tail_dispatch<4>(xp, p4.data_ptr<uint8_t>(),
+                                     reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()),
+                                     reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()),
+                                     op, M, N, N_tail, K, N_tot, st);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

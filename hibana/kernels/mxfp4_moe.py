@@ -57,3 +57,7 @@ def run_small_sparse(
         x.contiguous(), topk_ids.to(torch.int32).contiguous(), topk_weights.float().contiguous(),
         w1, s1, w2_col, s2_col, float(clamp_scale),
     )
+
+
+def topk_512(biased: torch.Tensor, raw_sig: torch.Tensor, topk: int, scale: float):
+    return module().topk_512(biased, raw_sig, int(topk), float(scale))

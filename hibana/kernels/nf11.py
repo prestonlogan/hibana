@@ -54,3 +54,7 @@ def pack(weight: torch.Tensor) -> Nf11:
 
 def gemv(x: torch.Tensor, nf11: Nf11) -> torch.Tensor:
     return module().nf11_gemv(x.contiguous(), nf11.packed, nf11.esc, nf11.seg_esc, nf11.in_features, nf11.e_base)
+
+
+def route_down(x: torch.Tensor, nf_fused: Nf11, bias: torch.Tensor, n_route: int = 512):
+    return module().nf11_route512_down(x.contiguous(), nf_fused.packed, nf_fused.esc, nf_fused.seg_esc, bias.contiguous(), int(n_route), nf_fused.in_features, nf_fused.e_base)

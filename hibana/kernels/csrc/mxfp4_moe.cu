@@ -372,6 +372,113 @@ __global__ __launch_bounds__(256) void mxfp4_up_kernel(
 
 // Down projection: K=4096 (128 uint4 blocks/row), N=768.
 // 32 lanes/row, 8 warps/block = 8 rows/block (256 threads), ZERO local-memory arrays!
+// Bit-exact smem_x + 64 rows/CTA (2 rows/thread, 6x-MLP prefetch) up projection for mxfp4_moe_small_sparse.
+__global__ __launch_bounds__(256) void mxfp4_up_v1_64r_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ uniq_experts,
+    const int32_t* __restrict__ uniq_counts,
+    const int32_t* __restrict__ uniq_pairs,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ s1,
+    __nv_bfloat16* __restrict__ inter,
+    int N, int topk, float clamp_scale, float inv_clamp) {
+  const int u = blockIdx.y;
+  const int e = uniq_experts[u];
+  if (e < 0) return;
+  const int cnt = uniq_counts[u];
+  if (cnt <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int sub_row = tid >> 3;
+  const int sub_lane = tid & 7;
+  const int row0 = blockIdx.x * 64 + sub_row;
+  const int row1 = row0 + 32;
+  if (row0 >= N) return;
+  const bool has_r1 = (row1 < N);
+  const int32_t* up_base = uniq_pairs + u * MAX_PAIRS_PER_EXPERT;
+
+  __shared__ uint4 sx[2][96];
+  if (cnt <= 2) {
+    const uint4* gx0 = reinterpret_cast<const uint4*>(x + (int64_t)(up_base[0] / topk) * 768);
+    if (tid < 96) sx[0][tid] = __ldg(gx0 + tid);
+    if (cnt == 2) {
+      const uint4* gx1 = reinterpret_cast<const uint4*>(x + (int64_t)(up_base[1] / topk) * 768);
+      if (tid >= 96 && tid < 192) sx[1][tid - 96] = __ldg(gx1 + (tid - 96));
+    }
+    __syncthreads();
+  }
+
+  const uint4* wr0 = reinterpret_cast<const uint4*>(w1 + ((int64_t)e * N + row0) * 384);
+  const uint4* wr1 = reinterpret_cast<const uint4*>(w1 + ((int64_t)e * N + (has_r1 ? row1 : row0)) * 384);
+  const uint8_t* sr0 = s1 + ((int64_t)e * N + row0) * 24;
+  const uint8_t* sr1 = s1 + ((int64_t)e * N + (has_r1 ? row1 : row0)) * 24;
+
+  const uint4 a0 = __ldcs(wr0 + sub_lane);
+  const uint4 a1 = __ldcs(wr0 + sub_lane + 8);
+  const uint4 a2 = __ldcs(wr0 + sub_lane + 16);
+  const uint4 b0 = has_r1 ? __ldcs(wr1 + sub_lane) : make_uint4(0,0,0,0);
+  const uint4 b1 = has_r1 ? __ldcs(wr1 + sub_lane + 8) : make_uint4(0,0,0,0);
+  const uint4 b2 = has_r1 ? __ldcs(wr1 + sub_lane + 16) : make_uint4(0,0,0,0);
+  const float sa0 = __int_as_float(static_cast<int32_t>(__ldg(sr0 + sub_lane)) << 23);
+  const float sa1 = __int_as_float(static_cast<int32_t>(__ldg(sr0 + sub_lane + 8)) << 23);
+  const float sa2 = __int_as_float(static_cast<int32_t>(__ldg(sr0 + sub_lane + 16)) << 23);
+  const float sb0 = has_r1 ? __int_as_float(static_cast<int32_t>(__ldg(sr1 + sub_lane)) << 23) : 0.f;
+  const float sb1 = has_r1 ? __int_as_float(static_cast<int32_t>(__ldg(sr1 + sub_lane + 8)) << 23) : 0.f;
+  const float sb2 = has_r1 ? __int_as_float(static_cast<int32_t>(__ldg(sr1 + sub_lane + 16)) << 23) : 0.f;
+
+  auto red_store = [&](int p, int r, float acc) {
+    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8);
+    if (sub_lane == 0) inter[(int64_t)p * N + r] = apply_clamped_relu2(acc, clamp_scale, inv_clamp);
+  };
+
+  if (cnt == 1) {
+    const int p0 = up_base[0];
+    float aa = dot32_dense1(a0, sa0, sx[0] + sub_lane * 4)
+             + dot32_dense1(a1, sa1, sx[0] + (sub_lane + 8) * 4)
+             + dot32_dense1(a2, sa2, sx[0] + (sub_lane + 16) * 4);
+    red_store(p0, row0, aa);
+    if (has_r1) {
+      float bb = dot32_dense1(b0, sb0, sx[0] + sub_lane * 4)
+               + dot32_dense1(b1, sb1, sx[0] + (sub_lane + 8) * 4)
+               + dot32_dense1(b2, sb2, sx[0] + (sub_lane + 16) * 4);
+      red_store(p0, row1, bb);
+    }
+    return;
+  }
+  if (cnt == 2) {
+    const int p0 = up_base[0], p1 = up_base[1];
+    float aa0 = 0.f, aa1 = 0.f;
+    dot32_dense2(a0, sa0, sx[0] + sub_lane * 4, sx[1] + sub_lane * 4, aa0, aa1);
+    dot32_dense2(a1, sa1, sx[0] + (sub_lane + 8) * 4, sx[1] + (sub_lane + 8) * 4, aa0, aa1);
+    dot32_dense2(a2, sa2, sx[0] + (sub_lane + 16) * 4, sx[1] + (sub_lane + 16) * 4, aa0, aa1);
+    red_store(p0, row0, aa0); red_store(p1, row0, aa1);
+    if (has_r1) {
+      float bb0 = 0.f, bb1 = 0.f;
+      dot32_dense2(b0, sb0, sx[0] + sub_lane * 4, sx[1] + sub_lane * 4, bb0, bb1);
+      dot32_dense2(b1, sb1, sx[0] + (sub_lane + 8) * 4, sx[1] + (sub_lane + 8) * 4, bb0, bb1);
+      dot32_dense2(b2, sb2, sx[0] + (sub_lane + 16) * 4, sx[1] + (sub_lane + 16) * 4, bb0, bb1);
+      red_store(p0, row1, bb0); red_store(p1, row1, bb1);
+    }
+    return;
+  }
+  for (int c = 0; c < cnt; ++c) {
+    const int p0 = up_base[c];
+    const uint4* x0 = reinterpret_cast<const uint4*>(x + (int64_t)(p0 / topk) * 768);
+    float aa = dot32_dense1(a0, sa0, x0 + sub_lane * 4)
+             + dot32_dense1(a1, sa1, x0 + (sub_lane + 8) * 4)
+             + dot32_dense1(a2, sa2, x0 + (sub_lane + 16) * 4);
+    red_store(p0, row0, aa);
+    if (has_r1) {
+      float bb = dot32_dense1(b0, sb0, x0 + sub_lane * 4)
+               + dot32_dense1(b1, sb1, x0 + (sub_lane + 8) * 4)
+               + dot32_dense1(b2, sb2, x0 + (sub_lane + 16) * 4);
+      red_store(p0, row1, bb);
+    }
+  }
+}
+
 __global__ __launch_bounds__(256) void mxfp4_down_kernel(
     const __nv_bfloat16* __restrict__ inter,      // [pairs, 4096]
     const float* __restrict__ flat_w,             // [pairs]
@@ -830,6 +937,7 @@ std::tuple<torch::Tensor, torch::Tensor> router_topk512(
 
 
 
+
 __global__ void transpose_w2_col_kernel(
     const uint8_t* __restrict__ w2, uint8_t* __restrict__ w2_col, int E, int N, int K) {
   const int e = blockIdx.z;
@@ -1004,9 +1112,9 @@ torch::Tensor mxfp4_moe_small_sparse(
       uniq_pairs.data_ptr<int32_t>(),
       pairs);
 
-  // Untouched L2-hot mxfp4_up_kernel from KEEP #5 (1d0172d)!
-  dim3 grid1((I + 31) / 32, pairs);
-  mxfp4_up_kernel<<<grid1, 256, 0, stream>>>(
+  // Bit-exact smem_x + 64 rows/CTA (6x-MLP prefetch) up kernel (Trial 7).
+  dim3 grid1((I + 63) / 64, pairs);
+  mxfp4_up_v1_64r_kernel<<<grid1, 256, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
       uniq_experts.data_ptr<int32_t>(),
       uniq_counts.data_ptr<int32_t>(),
@@ -1039,11 +1147,28 @@ torch::Tensor mxfp4_moe_small_sparse(
   return out;
 }
 
+
+std::tuple<torch::Tensor, torch::Tensor> topk_512(
+    torch::Tensor biased, torch::Tensor raw_sig, int64_t topk, double scale) {
+  const int M = biased.size(0);
+  auto ids = torch::empty({M, topk}, biased.options().dtype(torch::kInt32));
+  auto wts = torch::empty({M, topk}, biased.options().dtype(torch::kFloat32));
+  if (M == 0) return {wts, ids};
+  auto stream = at::cuda::getCurrentCUDAStream();
+  router_topk512_kernel<<<M, 256, 0, stream>>>(
+      biased.data_ptr<float>(), raw_sig.data_ptr<float>(),
+      ids.data_ptr<int32_t>(), wts.data_ptr<float>(),
+      static_cast<int>(topk), static_cast<float>(scale));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {wts, ids};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp4_moe_small", &mxfp4_moe_small, "Native SM121 MXFP4 distinct-expert MoE for small M <= 32");
   m.def("router_topk512", &router_topk512, "Fused 512-expert BF16->FP32 sigmoid+bias+topk+scale router");
+  m.def("topk_512", &topk_512, "Top-K 512 from precomputed FP32 biased/raw_sig");
   m.def("transpose_w2_col", &transpose_w2_col, "Transpose w2/s2 to column-major");
   m.def("mxfp4_moe_small_sparse", &mxfp4_moe_small_sparse, "Inline-ballot sparse column-major MXFP4 MoE");
 }

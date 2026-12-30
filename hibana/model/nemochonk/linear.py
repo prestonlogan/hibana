@@ -230,10 +230,23 @@ class MxFp8Linear:
                     "ffn" if ".ffn.ffn." in _p0 else
                     "attn" if (".attention." in _p0 or ".indexer." in _p0) else "")
             if _fam in _p6_fams:
-                _codes, _psb = _sim6_codes(obj.qweight, obj.scale)
-                obj.p6 = _pack6_dense_bytes(_codes)
-                obj.p6_exp = _psb
-                obj._p6_family = _fam
+                _use_m6g = os.environ.get("HIBANA_NEMOCHONK_MXFP6_GPTQ", "1") == "1"
+                _m6g_hit = False
+                if _use_m6g:
+                    _m6g_path = os.environ.get("HIBANA_NEMOCHONK_MXFP6_GPTQ_PATH") or os.path.expanduser("~/experiments/nemochonk-prose-goal/caches/shared_ffn_all_mxfp6_gptq_16k.pt")
+                    if not hasattr(MxFp8Linear, "_m6g_cache"):
+                        MxFp8Linear._m6g_cache = torch.load(_m6g_path, map_location="cpu", weights_only=False)
+                    if _p0 in MxFp8Linear._m6g_cache:
+                        _e = MxFp8Linear._m6g_cache[_p0]
+                        obj.p6 = _e["p6"].to(device=device, non_blocking=True).contiguous()
+                        obj.p6_exp = _e["p6_exp"].to(device=device, non_blocking=True).contiguous()
+                        obj._p6_family = _fam
+                        _m6g_hit = True
+                if not _m6g_hit:
+                    _codes, _psb = _sim6_codes(obj.qweight, obj.scale)
+                    obj.p6 = _pack6_dense_bytes(_codes)
+                    obj.p6_exp = _psb
+                    obj._p6_family = _fam
         return obj
 
     @property
@@ -248,8 +261,10 @@ class MxFp8Linear:
     def bytes(self) -> int:
         if self.w_col is not None:
             b = self.w_col.numel() + self.s_col.numel()
-        else:
+        elif self.qweight is not None:
             b = self.qweight.numel() + self.scale.numel()
+        else:
+            b = 0
         if self.p6 is not None:
             b += self.p6.numel() + self.p6_exp.numel()
         if self.p6s is not None:

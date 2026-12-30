@@ -533,9 +533,142 @@ torch::Tensor nf11_gemv(
   return out;
 }
 
+
+// Lossless single-launch NF11 router (512 rows, FP32 sigmoid + bias) + down_proj (768 rows, BF16).
+template <int M, int SPLIT, int RPB>
+__global__ __launch_bounds__(SPLIT * RPB * 32) void nf11_route512_down_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ esc,
+    const uint32_t* __restrict__ seg_esc,
+    const float* __restrict__ bias,
+    float* __restrict__ biased_out,
+    float* __restrict__ raw_sig_out,
+    uint16_t* __restrict__ latent_out,
+    int N_route, int N_tot, int K, int n_segs, uint32_t e_base) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int local_row = warp / SPLIT;
+  const int part = warp % SPLIT;
+  const int row = blockIdx.x * RPB + local_row;
+  const int safe_row = row < N_tot ? row : (N_tot - 1);
+  const uint32_t lane_mask = (1u << lane) - 1u;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  for (int seg = part; seg < n_segs; seg += SPLIT) {
+    const uint8_t* sp = packed + (static_cast<int64_t>(safe_row) * n_segs + seg) * SEG_BYTES;
+    const uint8_t* esc_p = esc + seg_esc[static_cast<int64_t>(safe_row) * n_segs + seg];
+
+    const uint4 sm0 = __ldcs(reinterpret_cast<const uint4*>(sp) + lane);
+    const uint4 sm1 = __ldcs(reinterpret_cast<const uint4*>(sp + 512) + lane);
+    const uint32_t e0 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1024) + lane);
+    const uint32_t e1 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1152) + lane);
+    const uint32_t e2 = __ldcs(reinterpret_cast<const uint32_t*>(sp + 1280) + lane);
+
+    const uint32_t e24[4] = {
+      e0 & 0xFFFFFFu,
+      (e0 >> 24) | ((e1 & 0xFFFFu) << 8),
+      (e1 >> 16) | ((e2 & 0xFFu) << 16),
+      e2 >> 8,
+    };
+    const uint32_t sm_w[8] = {sm0.x, sm0.y, sm0.z, sm0.w, sm1.x, sm1.y, sm1.z, sm1.w};
+
+#pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      const int col_base = seg * SEG_VALS + (ch << 8) + (lane << 3);
+      if (col_base >= K) break;
+      const uint32_t ec = e24[ch];
+      uint4 xv[M];
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        xv[m] = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K + col_base));
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t c = (ec >> (3 * j)) & 7u;
+        const uint32_t mask = __ballot_sync(0xffffffffu, c == 7u);
+        uint32_t exp8 = e_base + c;
+        if (mask) {
+          if (c == 7u) exp8 = __ldg(esc_p + __popc(mask & lane_mask));
+          esc_p += __popc(mask);
+        }
+        const uint32_t sw = sm_w[ch * 2 + (j >> 2)];
+        const uint32_t sm_j = (sw >> (8 * (j & 3))) & 0xFFu;
+        const float wj = bf16_bits_to_float(((sm_j & 0x80u) << 8) | (exp8 << 7) | (sm_j & 0x7Fu));
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv[m]);
+          acc[m] = fmaf(wj, bf16_bits_to_float(xh[j]), acc[m]);
+        }
+      }
+    }
+  }
+
+  __shared__ float partial[RPB][SPLIT][M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    float v = acc[m];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) partial[local_row][part][m] = v;
+  }
+  __syncthreads();
+  if (part == 0 && lane < M && row < N_tot) {
+    float v = 0.f;
+#pragma unroll
+    for (int p = 0; p < SPLIT; ++p) v += partial[local_row][p][lane];
+    if (row < N_route) {
+      const float sig = 1.0f / (1.0f + expf(-v));
+      raw_sig_out[static_cast<int64_t>(lane) * N_route + row] = sig;
+      biased_out[static_cast<int64_t>(lane) * N_route + row] = sig + bias[row];
+    } else {
+      const int dn_row = row - N_route;
+      const int N_dn = N_tot - N_route;
+      latent_out[static_cast<int64_t>(lane) * N_dn + dn_row] = __bfloat16_as_ushort(__float2bfloat16(v));
+    }
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> nf11_route512_down(
+    torch::Tensor x, torch::Tensor packed, torch::Tensor esc, torch::Tensor seg_esc,
+    torch::Tensor bias, int64_t n_route, int64_t in_features, int64_t e_base) {
+  const int M = x.size(0);
+  const int K = static_cast<int>(in_features);
+  const int N_tot = packed.size(0);
+  const int N_r = static_cast<int>(n_route);
+  const int N_dn = N_tot - N_r;
+  const int n_segs = (K + SEG_VALS - 1) / SEG_VALS;
+  TORCH_CHECK(M >= 1 && M <= 4, "nf11_route512_down supports M <= 4");
+  auto biased = torch::empty({M, N_r}, x.options().dtype(torch::kFloat32));
+  auto raw_sig = torch::empty({M, N_r}, x.options().dtype(torch::kFloat32));
+  auto latent = torch::empty({M, N_dn}, x.options());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr<at::BFloat16>());
+  auto* lp = reinterpret_cast<uint16_t*>(latent.data_ptr<at::BFloat16>());
+  const uint32_t eb = static_cast<uint32_t>(e_base);
+  dim3 grid((N_tot + 1) / 2);
+#define LR(MM) nf11_route512_down_kernel<MM, 3, 2><<<grid, 3 * 2 * 32, 0, stream>>>( \
+    xp, packed.data_ptr<uint8_t>(), esc.data_ptr<uint8_t>(), \
+    reinterpret_cast<const uint32_t*>(seg_esc.data_ptr<int32_t>()), bias.data_ptr<float>(), \
+    biased.data_ptr<float>(), raw_sig.data_ptr<float>(), lp, N_r, N_tot, K, n_segs, eb)
+  switch (M) {
+    case 1: LR(1); break;
+    case 2: LR(2); break;
+    case 3: LR(3); break;
+    case 4: LR(4); break;
+  }
+#undef LR
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {biased, raw_sig, latent};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nf11_pack", &nf11_pack, "Pack BF16 matrix into bit-exact lossless NF11 v4");
   m.def("nf11_gemv", &nf11_gemv, "Bit-exact lossless NF11 v4 GEMV / SM121 TC GEMM");
+  m.def("nf11_route512_down", &nf11_route512_down, "Lossless fused NF11 router512 + down_proj");
 }

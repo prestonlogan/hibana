@@ -63,7 +63,8 @@ class NemochonkMtpHead(MtpLayer):
         self.enorm = RMSNorm(w.get("mtp_norm_e.weight").to(device), eps)
         self.hnorm = RMSNorm(w.get("mtp_norm_h.weight").to(device), eps)
         _mtp_w4 = os.environ.get("HIBANA_NEMOCHONK_MTP_W4", "1") == "1" and os.environ.get("HIBANA_NEMOCHONK_MTP_W3", "0") != "1"
-        self.eh = MxFp8Linear.load(w, ["mtp_linear"], device, fourbit=_mtp_w4)
+        _mtp_eh_w4 = _mtp_w4 and os.environ.get("HIBANA_NEMOCHONK_MTP_EH_W4", "0") == "1"
+        self.eh = MxFp8Linear.load(w, ["mtp_linear"], device, fourbit=_mtp_eh_w4)
 
         p = "mtp_layers.0"
         self.attn_norm = RMSNorm(w.get(f"{p}.attention_norm.weight").to(device), eps)

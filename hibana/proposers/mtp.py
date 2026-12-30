@@ -108,8 +108,12 @@ class MtpProposer:
         # Each drafted column's host copy, behind its step (DraftColumns): Flash-Next reads a draft
         # token's PLE rows while the next step runs.
         self._host_drafts = torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
-        self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
         target = getattr(head, 'target', DEFAULT_TARGET)
+        self._draft_events = (
+            [torch.cuda.Event() for _ in range(k)]
+            if (context.device.type == "cuda" and getattr(target, "family", "") != "nemochonk")
+            else None
+        )
         self.target = target
         self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
         self.cache_hits = self.cache_fallbacks = 0

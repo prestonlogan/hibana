@@ -54,7 +54,13 @@ class ClampedReLU2MLP:
         self.w1 = MxFp8Linear.load(w, [f"{prefix}.w1"], device, fourbit=fourbit_enabled(prefix, fam))
         self.w2 = MxFp8Linear.load(w, [f"{prefix}.w2"], device, fourbit=fam == "ffn" and fourbit_enabled(prefix, "ffn"))
         if self.w2.in_features == 4096 and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1":
-            self.w2.enable_sparse_col()
+            if (fam == "shared"
+                    and os.environ.get("HIBANA_NEMOCHONK_SHARED_W2_DENSE6", "1") == "1"
+                    and self.w2.p6 is not None):
+                self.w2.qweight = None
+                self.w2.scale = None
+            else:
+                self.w2.enable_sparse_col()
 
     @property
     def bytes(self) -> int:
@@ -883,13 +889,23 @@ class NemochonkMoe:
             w.get(f"{prefix}.shortcut_moe_reader.read_logit").to(device=device, dtype=torch.float32).contiguous()
             if has_wide_reader else None
         )
+        self._nf11_route_down = None
+        if (os.environ.get("HIBANA_NEMOCHONK_FUSE_ROUTE_DOWN", "1") == "1"
+                and getattr(self.down_proj, "nf11", None) is not None
+                and self.num_experts == 512
+                and self.gate_weight.shape[0] == 512
+                and self.down_proj.weight.shape[0] == 768):
+            from hibana.kernels import nf11 as _nf11
+            self._nf11_route_down = _nf11.pack(torch.cat([self.gate_weight, self.down_proj.weight], dim=0).contiguous())
+            self.down_proj.nf11 = None
         self.experts = load_mxfp4_experts(
             w, prefix, target.num_experts, target.moe_intermediate_size, target.moe_latent_size, device, clamp_scale=16.0,
         )
 
     @property
     def bytes(self) -> int:
-        return (self.gate_weight.numel() * 2 + self.router_biases.numel() * 4 + self.down_proj.bytes
+        _frd = self._nf11_route_down.bytes if self._nf11_route_down is not None else 0
+        return (self.gate_weight.numel() * 2 + self.router_biases.numel() * 4 + self.down_proj.bytes + _frd
                 + self.up_proj.bytes + self.shared.bytes + self.experts.bytes)
 
     def linears(self, prefix: str):
@@ -904,6 +920,13 @@ class NemochonkMoe:
 
     def routed(self, shortcut_in: torch.Tensor) -> torch.Tensor:
         """The routed experts alone: they read the pre-attention shortcut, so they do not depend on the mixer."""
+        if (self._nf11_route_down is not None and shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
+                and 0 < shortcut_in.shape[0] <= 4 and self.topk <= 16):
+            from hibana.kernels import mxfp4_moe, nf11 as _nf11
+            biased, raw_sig, latent = _nf11.route_down(shortcut_in, self._nf11_route_down, self.router_biases, 512)
+            topk_weights, topk_ids = mxfp4_moe.topk_512(biased, raw_sig, self.topk, self.routed_scale)
+            routed_latent = self.experts(latent, topk_ids, topk_weights)
+            return self.up_proj(self.routed_norm(routed_latent))
         if (shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
                 and 0 < shortcut_in.shape[0] <= 8 and self.num_experts == 512 and self.topk <= 16):
             from hibana.kernels import mxfp4_moe
