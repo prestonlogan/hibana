@@ -414,6 +414,35 @@ torch::Tensor grouped_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weig
   return out;
 }
 
+
+torch::Tensor down_and_combine(torch::Tensor hq, torch::Tensor hs, torch::Tensor ids, torch::Tensor weights,
+                               torch::Tensor dst, torch::Tensor tile_e, torch::Tensor tile_pos, torch::Tensor tile_len,
+                               torch::Tensor w2, torch::Tensor s2) {
+  const int64_t M = ids.size(0), topk = ids.size(1), P = hq.size(0), N = hq.size(1), K = w2.size(2) * 2;
+  const int64_t tiles = tile_e.size(0), E = w2.size(0);
+  TORCH_CHECK(hq.is_contiguous() && hs.is_contiguous() && ids.is_contiguous() && weights.is_contiguous() &&
+              w2.is_contiguous() && s2.is_contiguous(), "down_and_combine needs contiguous inputs");
+  TORCH_CHECK(K % 256 == 0 && N % 256 == 0 && w2.size(1) == N && s2.size(1) == N / 32 && s2.size(2) == K,
+              "down_and_combine shapes");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto y = torch::empty({M * topk, K}, weights.options().dtype(at::kBFloat16));
+  auto out = torch::empty({M, K}, weights.options().dtype(at::kBFloat16));
+  auto bf = [](torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr<at::BFloat16>()); };
+  static const bool ready = [] {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(DownShared)));
+    return true;
+  }();
+  (void)ready;
+  const auto te = tile_e.data_ptr<int32_t>(), tp = tile_pos.data_ptr<int32_t>(), tl = tile_len.data_ptr<int32_t>();
+  const CUtensorMap map_w2 = tma_2d(w2.data_ptr(), K / 2, E * N, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
+  const CUtensorMap map_h = tma_2d(hq.data_ptr(), N, P, 128, BM, CU_TENSOR_MAP_SWIZZLE_128B);
+  down_kernel<<<dim3(K / BN, tiles), THREADS, sizeof(DownShared), stream>>>(map_w2, map_h, hs.data_ptr<uint8_t>(), s2.data_ptr<uint8_t>(),
+      dst.data_ptr<int32_t>(), te, tp, tl, bf(y), N, K);
+  combine_kernel<<<M, 96, 0, stream>>>(bf(y), weights.data_ptr<float>(), ids.data_ptr<int32_t>(), bf(out), topk, K);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 }  // namespace
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("grouped_moe", &grouped_moe); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("grouped_moe", &grouped_moe); m.def("down_and_combine", &down_and_combine); }

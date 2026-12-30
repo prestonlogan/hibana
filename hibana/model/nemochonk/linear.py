@@ -344,6 +344,8 @@ class Bf16Linear:
         self.q8asym = None
         self.mxfp8_twin = None  # Trial 192: optional prefill-only MXFP8 twin (GDP only, env-gated)
         self.head_stage1 = None  # Trial 226: optional partial-K NF11 pack for two-stage head scan (lm_head only)
+        self.head_stage1_w2 = None  # Full-K 2-bit shortlist stage-1 (lm_head only)
+        self.head_stage1_r = 512
         if use_q8asym and self.weight.is_cuda and self.weight.shape[1] % 32 == 0:
             from hibana.kernels import q8g32_asym as q8asym_mod
             if q8asym_bits == 7:  # Trial 258: per-linear packed-7 override (latent down asym-7bit)
@@ -390,7 +392,7 @@ class Bf16Linear:
     def bytes(self) -> int:
         return (self.weight.numel() * 2 + (self.q8asym.bytes if self.q8asym is not None else 0)
                 + (self.nf11.bytes if self.nf11 is not None else 0) + (self.nf12.bytes if self.nf12 is not None else 0)
-                + (self.head_stage1.bytes if self.head_stage1 is not None else 0))
+                + (self.head_stage1.bytes if self.head_stage1 is not None else 0) + (self.head_stage1_w2.bytes if self.head_stage1_w2 is not None else 0))
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float()
@@ -401,6 +403,14 @@ class Bf16Linear:
         if self.q8asym is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import q8g32_asym as q8asym_mod
             return q8asym_mod.gemv(flat, self.q8asym).reshape(*x.shape[:-1], self.out_features)
+        if self.head_stage1_w2 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
+            from hibana.kernels import w3 as _w3_mod, nemochonk_ops
+            part = _w3_mod.w3_linear(flat.contiguous(), self.head_stage1_w2)
+            cand = part.topk(self.head_stage1_r, dim=-1).indices
+            exact = nemochonk_ops.bf16_gather_dot(flat, self.weight, cand)
+            out = torch.full((rows, self.out_features), float("-inf"), dtype=x.dtype, device=x.device)
+            out.scatter_(1, cand, exact.to(x.dtype))
+            return out.reshape(*x.shape[:-1], self.out_features)
         if self.nf11 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import nf11 as nf11_mod
             if self.head_stage1 is not None:

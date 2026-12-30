@@ -723,6 +723,39 @@ class MxFp4Experts:
         tok_idx = (order // topk).to(torch.int32).contiguous()
         pairs_total = m * topk
         if tensor_core:
+            if os.environ.get("HIBANA_NEMOCHONK_W4A8_UP_BF16", "1") == "1":
+                bm_u = 32
+                nt_u = ((counts + bm_u - 1) // bm_u).to(torch.int64)
+                tt_u = int(nt_u.sum().item())
+                te_u = torch.repeat_interleave(
+                    torch.arange(self.num_experts, dtype=torch.int32, device=device), nt_u, output_size=tt_u
+                )
+                to_u = torch.zeros(self.num_experts, dtype=torch.int32, device=device)
+                if self.num_experts > 1:
+                    to_u[1:] = nt_u[:-1].cumsum(0, dtype=torch.int32)
+                lt_u = torch.arange(tt_u, dtype=torch.int32, device=device) - to_u[te_u]
+                ts_u = (starts[te_u] + lt_u * bm_u).to(torch.int32)
+                tl_u = (starts[te_u + 1] - ts_u).clamp(max=bm_u).to(torch.int32)
+                x_even = x[:, 0::2].contiguous()
+                x_odd = x[:, 1::2].contiguous()
+                hq = torch.empty((total_pairs, self.inter), dtype=torch.float8_e4m3fn, device=device)
+                hs = torch.empty((total_pairs, self.inter // 32), dtype=torch.uint8, device=device)
+                _mxfp4_grouped_up_mxfp8_kernel[(tt_u, triton.cdiv(self.inter, 256))](
+                    x_even, x_odd, tok_idx,
+                    te_u, ts_u, tl_u,
+                    self.w1, self.s1, hq, hs,
+                    x_even.stride(0), self.w1.stride(0), self.w1.stride(1), self.s1.stride(0), self.s1.stride(1),
+                    hq.stride(0), hs.stride(0),
+                    K_HALF=self.latent // 2, N=self.inter,
+                    BLOCK_M=bm_u, BLOCK_N=256, BLOCK_KH=64,
+                    CLAMP_SCALE=self.clamp_scale,
+                    num_warps=4, num_stages=3,
+                )
+                return mxfp4_moe.prefill_module().down_and_combine(
+                    hq, hs, topk_ids.to(torch.int32).contiguous(), topk_weights.float().contiguous(), pair_idx,
+                    tile_expert, tile_start.to(torch.int32), tile_len.to(torch.int32),
+                    self.w2_col, self.s2_col,
+                )
             return mxfp4_moe.prefill_module().grouped_moe(
                 x, topk_ids.to(torch.int32).contiguous(), topk_weights.float().contiguous(), tok_idx, pair_idx,
                 tile_expert, tile_start.to(torch.int32), tile_len.to(torch.int32),

@@ -167,9 +167,17 @@ class Nemochonk:
         if lmhead_mxfp8:
             self.lm_head = MxFp8Linear.from_bf16(w.get("output.weight").to(self.device))
         else:
-            self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=use_nf12)
             _stage1_k = int(os.environ.get("HIBANA_HEAD_STAGE1_K", "0") or 0)
-            if _stage1_k and self.lm_head.nf11 is not None and _stage1_k % 1024 == 0 and _stage1_k < self.lm_head.in_features:
+            _use_w2_s1 = _stage1_k > 0 and os.environ.get("HIBANA_HEAD_STAGE1_W2", "1") == "1"
+            self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=(use_nf12 and not _use_w2_s1))
+            if _use_w2_s1:
+                from hibana.proposers.draft_head import pack_rows as _pack_rows
+                self.lm_head.head_stage1_w2 = _pack_rows(
+                    lambda r0, r1: self.lm_head.weight[r0:r1].float(),
+                    self.lm_head.out_features, self.lm_head.in_features, "w2",
+                )
+                self.lm_head.head_stage1_r = int(os.environ.get("HIBANA_HEAD_STAGE1_R", "512") or 512)
+            elif _stage1_k and self.lm_head.nf11 is not None and _stage1_k % 1024 == 0 and _stage1_k < self.lm_head.in_features:
                 from hibana.kernels import nf11 as _nf11_mod
                 self.lm_head.head_stage1 = _nf11_mod.pack(self.lm_head.weight[:, :_stage1_k].contiguous())
         self.final_readout = WideResidualReadout(w.get("wide_residual_readout.read_logit").to(self.device))
