@@ -11,6 +11,7 @@ import os
 import torch
 
 _GDP_SEL_MASKS = [None]  # Trial 236: lazily loaded sensitivity masks (results/gdp_sel_masks.npz)
+_GDP_GPTQ_CACHE: dict[str, tuple[dict, list[int]]] = {}
 import triton
 import triton.language as tl
 
@@ -95,6 +96,7 @@ class NemochonkGDP:
                 w, [f"{prefix}.wq.weight", f"{prefix}.wk.weight", f"{prefix}.wv.weight", f"{prefix}.wo_gate.weight", f"{prefix}.w_decay.weight", f"{prefix}.w_beta.weight"],
                 device, use_nf12=use_nf12, use_q8asym=gdp_q8asym or q4_gdp,
                 q8asym_tail=self.num_v_heads * (1 + self.num_h), q8asym_4bit=q4_gdp,
+                q8asym_had_block=(int(os.environ.get("HIBANA_NEMOCHONK_GDP_HAD_BLOCK", "0") or 0) if q4_gdp else 0),
             )
         self.conv_weight = torch.cat([
             w.get(f"{prefix}.q_conv1d.weight"),
@@ -137,6 +139,35 @@ class NemochonkGDP:
             _cg, _szg = _qa2.module().pack_q8g32_asym6_g64(_Wm2.contiguous())
             _lin2.q8asym.p6g64 = _qa2._packB_bytes(_cg, 6)
             _lin2.q8asym.sz6g64 = _szg
+        _gptq_spec = os.environ.get("HIBANA_NEMOCHONK_GDP_GPTQ", "5").strip()
+        if not gdp_mxfp8 and not q4_gdp and _gptq_spec and _gptq_spec not in ("0", "off") and self.wqkv_gate.q8asym is not None:
+            import json as _json
+            _base = os.environ.get("HIBANA_NEMOCHONK_GDP_GPTQ_DIR", "/home/plogan/experiments/nemochonk-prose-goal")
+            _parts = _gptq_spec.split(":")
+            _bits = int(_parts[0])
+            _keep_k = int(_parts[1][1:]) if (len(_parts) > 1 and _parts[1].startswith("k")) else 0
+            _ckey = f"{_base}:{_bits}"
+            if _ckey not in _GDP_GPTQ_CACHE:
+                _pt = torch.load(f"{_base}/caches/gdp_gptq{_bits}.pt", weights_only=False)
+                _st = _json.load(open(f"{_base}/results/t4_gptq_stats.json"))
+                _rk = [r["layer_id"] for r in sorted(_st["layers"], key=lambda r: r[f"gptq{_bits}_rel_H"], reverse=True)]
+                _GDP_GPTQ_CACHE[_ckey] = (_pt, _rk)
+            _pt, _rk = _GDP_GPTQ_CACHE[_ckey]
+            _skip = set(_rk[:_keep_k]) if _keep_k > 0 else set()
+            if self.layer_id in _pt and self.layer_id not in _skip:
+                _e = _pt[self.layer_id]
+                _qa = self.wqkv_gate.q8asym
+                if _bits == 4:
+                    _qa.p4 = _e["p4"].to(device=device, non_blocking=True).contiguous()
+                    _qa.sz4 = _e["sz4"].to(device=device, non_blocking=True).contiguous()
+                    _qa.had_b = 0
+                    _qa.p6 = None
+                    _qa.sz6 = None
+                elif _bits == 5:
+                    _qa.p5 = _e["p5"].to(device=device, non_blocking=True).contiguous()
+                    _qa.sz5 = _e["sz5"].to(device=device, non_blocking=True).contiguous()
+                    _qa.p6 = None
+                    _qa.sz6 = None
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 

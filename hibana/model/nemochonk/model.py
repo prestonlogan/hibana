@@ -172,11 +172,12 @@ class Nemochonk:
             self.lm_head = Bf16Linear.load(w, ["output.weight"], self.device, use_nf12=(use_nf12 and not _use_w2_s1))
             if _use_w2_s1:
                 from hibana.proposers.draft_head import pack_rows as _pack_rows
+                _w2_k = min(int(os.environ.get("HIBANA_HEAD_STAGE1_W2_K", "2048") or 2048), self.lm_head.in_features)
                 self.lm_head.head_stage1_w2 = _pack_rows(
-                    lambda r0, r1: self.lm_head.weight[r0:r1].float(),
-                    self.lm_head.out_features, self.lm_head.in_features, "w2",
+                    lambda r0, r1: self.lm_head.weight[r0:r1, :_w2_k].float(),
+                    self.lm_head.out_features, _w2_k, "w2",
                 )
-                self.lm_head.head_stage1_r = int(os.environ.get("HIBANA_HEAD_STAGE1_R", "512") or 512)
+                self.lm_head.head_stage1_r = int(os.environ.get("HIBANA_HEAD_STAGE1_R", "256") or 256)
             elif _stage1_k and self.lm_head.nf11 is not None and _stage1_k % 1024 == 0 and _stage1_k < self.lm_head.in_features:
                 from hibana.kernels import nf11 as _nf11_mod
                 self.lm_head.head_stage1 = _nf11_mod.pack(self.lm_head.weight[:, :_stage1_k].contiguous())

@@ -336,7 +336,7 @@ class Bf16Linear:
 
     def __init__(self, weight: torch.Tensor, *, parts: tuple[int, ...] | None = None, use_nf12: bool = False,
                  use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, q8asym_4bit: bool = False,
-                 shard: Shard = REPLICATED):
+                 q8asym_had_block: int = 0, shard: Shard = REPLICATED):
         self.weight = weight.contiguous()
         self.scale = None
         self.shard = shard
@@ -356,7 +356,7 @@ class Bf16Linear:
                 _obj.sz7 = _sz7
                 self.q8asym = _obj
             else:
-                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail, bits4=q8asym_4bit)
+                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail, bits4=q8asym_4bit, had_block=q8asym_had_block)
             self.nf11 = None
             self.nf12 = None
         else:
@@ -373,12 +373,12 @@ class Bf16Linear:
     @classmethod
     def load(cls, w, names: list[str], device: torch.device, *, use_nf12: bool = False,
              use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, q8asym_4bit: bool = False,
-             shard: Shard = REPLICATED) -> "Bf16Linear":
+             q8asym_had_block: int = 0, shard: Shard = REPLICATED) -> "Bf16Linear":
         tensors = [w.get(n).to(device) for n in names]
         parts = tuple(t.shape[0] for t in tensors) if len(tensors) > 1 and len(tensors) <= 3 else None
         weight = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
         return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, q8asym_bits=q8asym_bits,
-                   q8asym_4bit=q8asym_4bit, shard=shard)
+                   q8asym_4bit=q8asym_4bit, q8asym_had_block=q8asym_had_block, shard=shard)
 
     @property
     def out_features(self) -> int:
@@ -405,7 +405,9 @@ class Bf16Linear:
             return q8asym_mod.gemv(flat, self.q8asym).reshape(*x.shape[:-1], self.out_features)
         if self.head_stage1_w2 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import w3 as _w3_mod, nemochonk_ops
-            part = _w3_mod.w3_linear(flat.contiguous(), self.head_stage1_w2)
+            _d = self.head_stage1_w2.in_features
+            _flat_s1 = flat[:, :_d].contiguous() if _d < self.in_features else flat.contiguous()
+            part = _w3_mod.w3_linear(_flat_s1, self.head_stage1_w2)
             cand = part.topk(self.head_stage1_r, dim=-1).indices
             exact = nemochonk_ops.bf16_gather_dot(flat, self.weight, cand)
             out = torch.full((rows, self.out_features), float("-inf"), dtype=x.dtype, device=x.device)

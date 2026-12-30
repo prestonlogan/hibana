@@ -62,7 +62,8 @@ class NemochonkMtpHead(MtpLayer):
 
         self.enorm = RMSNorm(w.get("mtp_norm_e.weight").to(device), eps)
         self.hnorm = RMSNorm(w.get("mtp_norm_h.weight").to(device), eps)
-        self.eh = MxFp8Linear.load(w, ["mtp_linear"], device)
+        _mtp_w4 = os.environ.get("HIBANA_NEMOCHONK_MTP_W4", "1") == "1" and os.environ.get("HIBANA_NEMOCHONK_MTP_W3", "0") != "1"
+        self.eh = MxFp8Linear.load(w, ["mtp_linear"], device, fourbit=_mtp_w4)
 
         p = "mtp_layers.0"
         self.attn_norm = RMSNorm(w.get(f"{p}.attention_norm.weight").to(device), eps)
@@ -74,13 +75,20 @@ class NemochonkMtpHead(MtpLayer):
         self.head_dim = t.head_dim  # 256
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
-        self.qkv = MxFp8Linear.load(w, [f"{p}.attention.wq", f"{p}.attention.wk", f"{p}.attention.wv"], device)
-        self.o = MxFp8Linear.load(w, [f"{p}.attention.wo"], device)
+        self.qkv = MxFp8Linear.load(w, [f"{p}.attention.wq", f"{p}.attention.wk", f"{p}.attention.wv"], device, fourbit=_mtp_w4)
+        self.o = MxFp8Linear.load(w, [f"{p}.attention.wo"], device, fourbit=_mtp_w4)
         use_nf12 = os.environ.get("HIBANA_NEMOCHONK_NF12", "0") == "1"
         self.moe = NemochonkMoe(w, p, device, t, has_wide_reader=False, use_nf12=use_nf12)
         _mtp_topk = os.environ.get("HIBANA_NEMOCHONK_MTP_TOPK", "")
         if _mtp_topk:
             self.moe.topk = int(_mtp_topk)  # Trial 212: draft-only expert-count knob (env-gated)
+        if _mtp_w4 and self.moe.shared.w1.p4 is None and self.moe.shared.w1.qweight is not None:
+            from hibana.kernels import q8g32_asym as _q8asym_mod
+            self.moe.shared.w1.p4, self.moe.shared.w1.sz4 = _q8asym_mod.pack4(
+                self.moe.shared.w1.dequantize().to(torch.bfloat16)
+            )
+            self.moe.shared.w1.p6 = None
+            self.moe.shared.w1.p6_exp = None
         self.shortcut_norm = RMSNorm(self.moe.shortcut_norm, eps)
         if os.environ.get("HIBANA_NEMOCHONK_MTP_W3", "0") == "1":
             self.eh = _W3DraftLinear(self.eh)

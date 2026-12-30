@@ -811,6 +811,22 @@ torch::Tensor q8g32_packed6_gemv(torch::Tensor x, torch::Tensor q6, torch::Tenso
   return out;
 }
 
+torch::Tensor q8g32_packed5_gemv_with_bf16_tail(
+    torch::Tensor x, torch::Tensor q5, torch::Tensor sz, torch::Tensor w_tail) {
+  const int M = x.size(0), K = x.size(1), N = q5.size(0), N_tail = w_tail.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "packed5 gemv supports M<=8");
+  const int N_tot = N + N_tail;
+  auto out = torch::empty({M, N_tot}, x.options());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+  launch_q8g32_packedB_dispatch<5>(xp, q5.data_ptr<uint8_t>(),
+                                reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()), op, M, N, K, N_tot, st);
+  launch_bf16_tail(xp, reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()), op, M, N_tail, K, N_tot, N, st);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor q8g32_packed6_gemv_with_bf16_tail(
     torch::Tensor x, torch::Tensor q6, torch::Tensor sz, torch::Tensor w_tail) {
   const int M = x.size(0), K = x.size(1), N = q6.size(0), N_tail = w_tail.size(0);
@@ -852,8 +868,8 @@ void launch_q8g32_packed4_dispatch(
 #define G4(MM, SP, RR) q8g32_packedB_gemv_kernel<4, MM, SP, RR, 1, RELU2><<<dim3((N + RR - 1) / RR), SP * RR * 32, 0, st>>>(xp, qp, szp, op, N, K, out_stride, clamp_scale, inv_clamp)
   if (K >= 3072) {
     switch (M) {
-      case 1: G4(1,1,2); break; case 2: G4(2,1,2); break; case 3: G4(3,1,2); break; case 4: G4(4,1,2); break;
-      case 5: G4(5,1,2); break; case 6: G4(6,1,4); break; case 7: G4(7,1,4); break; case 8: G4(8,1,4); break;
+      case 1: G4(1,3,2); break; case 2: G4(2,3,2); break; case 3: G4(3,3,2); break; case 4: G4(4,3,2); break;
+      case 5: G4(5,3,2); break; case 6: G4(6,1,4); break; case 7: G4(7,1,4); break; case 8: G4(8,1,4); break;
     }
   } else if (K >= 1536) {
     switch (M) {
@@ -955,6 +971,7 @@ torch::Tensor q8g32_asym_gemv_with_bf16_tail(
   return out;
 }
 
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -963,6 +980,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_q8g32_asym6", &pack_q8g32_asym6);
   m.def("pack_q8g32_asym5", &pack_q8g32_asym5);
   m.def("q8g32_packed5_gemv", &q8g32_packed5_gemv);
+  m.def("q8g32_packed5_gemv_with_bf16_tail", &q8g32_packed5_gemv_with_bf16_tail);
   m.def("q8g32_mixed_gemv", &q8g32_mixed_gemv);
   m.def("q8g32_packed6_gemv", &q8g32_packed6_gemv);
   m.def("pack_q8g32_asym6_g64", &pack_q8g32_asym6_g64);
