@@ -97,6 +97,8 @@ class MtpProposer:
         cfg = current()
         self.sample = cfg.mtp_sample  # read once here: the draft graphs capture the candidates' outputs
         self.sample_width = CANDIDATES
+        self.early_stop_tau = 0.0
+        self.early_stop_depths: frozenset[int] = frozenset()
         self._rows = None  # a sampled round's `draft_rows`
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
         self._host_tokens = torch.empty(context.max_batch * (k + 1), dtype=torch.int64,
@@ -205,8 +207,13 @@ class MtpProposer:
         if sampled and self.context.device.type == "cuda":
             self._rows = draft_rows(requests, depth, self.sample_width, self.context.device)
         hidden, token = torch.cat(hids), inputs.tokens
+        early_stop = (
+            len(requests) == 1 and sampled and depth > 1
+            and self.early_stop_tau > 0.0 and self.context.device.type == "cuda"
+        )
         if (graphs and self.graphs is not None and depth > 1 and self.sample
                 and not self.with_confidence and self._draft_events is None
+                and not early_stop
                 and self.context.device.type == "cuda"):
             params, rng = self._rows if sampled else draft_rows(requests, depth, self.sample_width, self.context.device)
             base_lens = [r.context_len - 1 for r in requests]
@@ -217,6 +224,7 @@ class MtpProposer:
                     return Proposal(d_out.clone(), l_out.clone(), s_out.clone(), confidence=None, columns=None)
                 return Proposal(d_out.clone(), confidence=None, columns=None)
         drafts, confs = [], []
+        cum_q = 1.0
         for j in range(1, depth + 1):
             kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
@@ -225,7 +233,13 @@ class MtpProposer:
             drafts.append(token)
             confs.append(conf)
             self._column(j - 1, token)
-        columns = DraftColumns(self._host_drafts, self._draft_events, len(requests)) if self._draft_events is not None else None
+            if early_stop and j < depth and j in self.early_stop_depths:
+                law_j = laws[-1][0]
+                supp_j = supports[-1][0]
+                cum_q *= float(law_j[supp_j == token[0]].sum().item())
+                if cum_q < self.early_stop_tau:
+                    break
+        columns = DraftColumns(self._host_drafts, self._draft_events[:len(drafts)], len(requests)) if self._draft_events is not None else None
         confidence = torch.stack(confs, dim=1) if self.with_confidence else None
         if sampled:
             return Proposal(torch.stack(drafts, dim=1), torch.stack(laws, dim=1), torch.stack(supports, dim=1), confidence=confidence, columns=columns)

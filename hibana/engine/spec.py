@@ -6,6 +6,7 @@ this driver owns target verify buffers, graph replay and acceptance metrics.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 
@@ -117,6 +118,17 @@ class SpecDecoder:
             proposer.score_drafts = True
             self.short_drafts = False  # else the proposer's capability (`drafts_short`)
             self.verify_depths = self.depth_policy.verify_depths
+        early_stop_tau = (float(os.environ.get("HIBANA_NEMOCHONK_MTP_EARLY_STOP", "0.85"))
+                          if executor.target.family == "nemochonk" else 0.0)
+        if (early_stop_tau > 0.0 and proposer.requirements.capabilities.short_drafts
+                and not isinstance(self.depth_policy, RowBudget)):
+            from hibana.engine.depth import EarlyStopDepth
+            self.depth_policy = EarlyStopDepth(self.depth_policy)
+            self.verify_depths = self.depth_policy.verify_depths
+            base_prop = getattr(proposer, "base", proposer)
+            if hasattr(base_prop, "early_stop_tau"):
+                base_prop.early_stop_tau = early_stop_tau
+                base_prop.early_stop_depths = frozenset(self.verify_depths)
         if current().copy_depth and getattr(proposer, "copy", None) is not None:
             # A deeper round only when the copy proposer has a long match to fill it (proposers/copy.CopyDepth);
             # the deep verify graph is captured for the single-request bucket alone.
@@ -389,6 +401,8 @@ class SpecDecoder:
         if proposal.columns is not None:
             proposal.columns.on_wait = self.waiting
         y = proposal.tokens
+        if short and 1 <= y.shape[1] < k and y.shape[1] in getattr(self, 'verify_depths', (self.k,)):
+            k = y.shape[1]
         s_len = k + 1
         sampled = any(not r.params.greedy for r in reqs)
         if (y.shape != (b_sz, k if short else self.k) or y.dtype != torch.int64 or y.device.type != self.device.type

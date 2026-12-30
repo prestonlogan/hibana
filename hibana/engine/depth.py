@@ -152,6 +152,42 @@ class AcceptanceDepth:
         return tuple(sorted(set(range(1, small + 1)) | {d for d in caps.values() if d}))
 
 
+class EarlyStopDepth:
+    """Capture single-request verify graphs for every depth 1..cap(1) so a proposer can early-stop mid-round."""
+
+    def __init__(self, base):
+        self.base = base
+        if getattr(base, "observe", None) is not None:
+            self.observe = base.observe
+
+    @property
+    def depth(self) -> int:
+        return self.base.depth
+
+    @property
+    def depths(self):
+        return getattr(self.base, "depths", None)
+
+    def _cap1(self) -> int:
+        caps = getattr(self.base, "depths", None)
+        return caps.get(1, 0) if caps is not None else self.base.depth
+
+    def choose(self, requests) -> int:
+        return self.base.choose(requests)
+
+    def sizes_for(self, depth: int, sizes: tuple[int, ...]) -> tuple[int, ...]:
+        out = set(self.base.sizes_for(depth, sizes))
+        if 1 in sizes and 1 <= depth <= self._cap1():
+            out.add(1)
+        return tuple(sorted(out))
+
+    @property
+    def verify_depths(self) -> tuple[int, ...]:
+        base = getattr(self.base, "verify_depths", None) or (self.base.depth,)
+        cap1 = self._cap1()
+        return tuple(sorted(set(base) | (set(range(1, cap1 + 1)) if cap1 >= 1 else set())))
+
+
 def ragged_budgets(sizes, steps: int) -> dict[int, tuple[int, ...]]:
     """The row totals packed verify graphs are captured for, per batch bucket: multiples of the bucket from one row a
     sequence (plain decode) to `steps`, and the 3-bit copies' row limit (w3.MAX_ROWS) where it falls between."""
