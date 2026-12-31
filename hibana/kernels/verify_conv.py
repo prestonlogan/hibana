@@ -49,7 +49,7 @@ def _convolve(X, State, Weight, Slots, Windows, Out, RowSeq, RowPos,
     tl.store(Out + i, acc, valid)
 
 
-def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True, rows_seq=None, rows_pos=None):
+def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True, rows_seq=None, rows_pos=None, use_cuda=False):
     """Return convolution/SiLU and write each candidate's three-token state.
 
     The committed state is read-only. Window strides may retain a larger
@@ -70,6 +70,12 @@ def verify_convolve(x, state, weight, slots, windows, steps, *, activation=True,
             or windows.shape[0] < slots.shape[0] or windows.shape[1] < steps or windows.shape[2:] != (dim, 3)
             or any(t.dtype != x.dtype for t in (state, weight, windows))):
         raise ValueError('invalid verification convolution or state geometry')
+    if (use_cuda and not ragged and x.is_cuda and 1 <= steps <= 4 and dim % 8 == 0
+            and slots.dtype == torch.int32 and state.stride()[1:] == (3, 1)
+            and windows.stride()[2:] == (3, 1) and weight.is_contiguous()
+            and weight.data_ptr() % 4 == 0):
+        from hibana.kernels.nemochonk_ops import module
+        return module().verify_convolve(x, state, weight, slots, windows, steps, activation)
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     _convolve[(triton.cdiv(x.numel(), 512),)](
         x, state, weight, slots, windows, out, rows_seq if ragged else slots, rows_pos if ragged else slots,

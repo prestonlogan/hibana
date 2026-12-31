@@ -129,6 +129,7 @@ class EngineConfig:
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
     w3_warning: str | None = None             # HIBANA_W3_WARNING: why the launcher serves without the profile's calibrated copies
+    nemochonk_cuda_verify_conv: bool = False   # HIBANA_NEMOCHONK_CUDA_VERIFY_CONV: native CUDA convolution for uniform GDP verification
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
     gdn_prefill: str = "auto"                 # HIBANA_GDN_PREFILL: auto (CuTe on SM12x), cute, triton
     ssm_state: str = "fp32"                   # HIBANA_SSM_STATE: fp32 | int8, int4 (per-window, lossy) | fp16_sr (Mamba-2); cache/ssm_format.py
@@ -244,6 +245,7 @@ class EngineConfig:
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
             w3_warning=_str(e, "HIBANA_W3_WARNING"),
+            nemochonk_cuda_verify_conv=_flag(e, "HIBANA_NEMOCHONK_CUDA_VERIFY_CONV"),
             stable_numerics=_flag(e, "HIBANA_STABLE_NUMERICS"),
             gdn_prefill=_str(e, "HIBANA_GDN_PREFILL", "auto"),
             ssm_state=_str(e, "HIBANA_SSM_STATE", "fp32"),

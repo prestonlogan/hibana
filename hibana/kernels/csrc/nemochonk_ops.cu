@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -494,8 +495,6 @@ __global__ __launch_bounds__(128) void minp_reject_kernel(
 
   const float inv_t = 1.0f / temps[b];
   __shared__ float sm_red[4];
-  __shared__ float sm_py;
-  __shared__ float sm_qy;
   __shared__ int sm_acc;
 
   auto block_max = [&](float v) -> float {
@@ -950,6 +949,80 @@ void gdp_commit_states(torch::Tensor ssm_dst, torch::Tensor ssm_src,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__device__ __forceinline__ float verify_conv_silu(float x) {
+  // Match Triton's tl.exp and FP32 division before the BF16 store.
+  const float exponent = __fmul_rn(x, -0x1.715476p+0f);
+  float exp_neg, result;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(exp_neg) : "f"(exponent));
+  asm("div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(__fadd_rn(1.f, exp_neg)));
+  return result;
+}
+
+template<int STEPS, bool SILU>
+__global__ void verify_convolve_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ state,
+    const __nv_bfloat162* __restrict__ weight, const int32_t* __restrict__ slots,
+    __nv_bfloat16* __restrict__ windows, __nv_bfloat16* __restrict__ out,
+    int dim, int64_t xs, int64_t cs, int64_t wb, int64_t wt) {
+  const int batch = blockIdx.y;
+  const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ch >= dim) return;
+  const auto* history = state + slots[batch] * cs + ch * 3;
+  __nv_bfloat16 h0 = history[0], h1 = history[1], h2 = history[2];
+  const auto w01 = weight[2 * ch], w23 = weight[2 * ch + 1];
+#pragma unroll
+  for (int step = 0; step < STEPS; ++step) {
+    const int row = batch * STEPS + step;
+    const auto cur = x[row * xs + ch];
+    const auto p01 = __hmul2(__halves2bfloat162(h0, h1), w01);
+    const auto p23 = __hmul2(__halves2bfloat162(h2, cur), w23);
+    float acc = __fadd_rn(__low2float(p01), __high2float(p01));
+    acc = __fadd_rn(acc, __low2float(p23));
+    acc = __fadd_rn(acc, __high2float(p23));
+    out[static_cast<int64_t>(row) * dim + ch] = __float2bfloat16(SILU ? verify_conv_silu(acc) : acc);
+    auto* win = windows + batch * wb + step * wt + ch * 3;
+    win[0] = h1;
+    win[1] = h2;
+    win[2] = cur;
+    h0 = h1;
+    h1 = h2;
+    h2 = cur;
+  }
+}
+
+torch::Tensor verify_convolve_cuda(
+    torch::Tensor x, torch::Tensor state, torch::Tensor weight, torch::Tensor slots,
+    torch::Tensor windows, int steps, bool activation) {
+  const int dim = x.size(1), batch = slots.size(0);
+  auto out = torch::empty(x.sizes(), x.options());
+  if (!out.numel()) return out;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid((dim + 127) / 128, batch);
+  auto launch = [&](auto step_tag, auto silu_tag) {
+    verify_convolve_kernel<decltype(step_tag)::value, decltype(silu_tag)::value><<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(state.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat162*>(weight.data_ptr<at::BFloat16>()),
+        slots.data_ptr<int32_t>(),
+        reinterpret_cast<__nv_bfloat16*>(windows.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+        dim, x.stride(0), state.stride(0), windows.stride(0), windows.stride(1));
+  };
+  auto dispatch_steps = [&](auto silu_tag) {
+    switch (steps) {
+      case 1: launch(std::integral_constant<int, 1>{}, silu_tag); break;
+      case 2: launch(std::integral_constant<int, 2>{}, silu_tag); break;
+      case 3: launch(std::integral_constant<int, 3>{}, silu_tag); break;
+      case 4: launch(std::integral_constant<int, 4>{}, silu_tag); break;
+      default: TORCH_CHECK(false, "unsupported verification convolution depth");
+    }
+  };
+  if (activation) dispatch_steps(std::true_type{});
+  else dispatch_steps(std::false_type{});
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -959,6 +1032,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("minp_verify_compact", &minp_verify_compact);
   m.def("mqa_decode_sk8", &mqa_decode_sk8);
   m.def("gdp_commit_states", &gdp_commit_states);
+  m.def("verify_convolve", &verify_convolve_cuda);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
   m.def("gated_rms_norm_64", &gated_rms_norm_64_cuda);
   m.def("clamped_relu2", &clamped_relu2_cuda);

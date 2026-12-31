@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from hibana.cache.state_pool import CONV_STATE_LEN
+from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import gdp_verify
 from hibana.kernels.conv1d import causal_conv1d_fn, causal_conv1d_update
@@ -69,6 +70,7 @@ class NemochonkGDP:
     """One GDP linear-attention mixer (all projections BF16 in the published checkpoint, optional NF12 decode)."""
 
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, target, *, use_nf12: bool = False):
+        self.cuda_verify_conv = current().nemochonk_cuda_verify_conv
         self.layer_id = layer_id
         self.device = device
         self.eps = target.rms_norm_eps
@@ -290,6 +292,7 @@ class NemochonkGDP:
         mixed_qkv = verify_convolve(
             mixed_qkv, conv_states, self.conv_weight, ctx.seq_slots, windows,
             ctx.verify_steps, rows_seq=ctx.verify_rows_seq, rows_pos=ctx.verify_rows_pos,
+            use_cuda=self.cuda_verify_conv,
         )
         q, k, v = self._split_qkv(mixed_qkv)
         core = gdp_verify.recurrent(

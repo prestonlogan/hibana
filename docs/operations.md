@@ -378,3 +378,7 @@ rows, the gated norm's rows-per-block choice), with FlashInfer's prefill schedul
 across prefill lengths, for under 1% prefill cost); chunked and cached-prefix prefills still take different
 attention paths. This is why changes are judged on paired quality and speed, not on identical outputs
 ([evaluation](evaluation.md)).
+
+### NemoChonk verification convolution
+
+`HIBANA_NEMOCHONK_CUDA_VERIFY_CONV=1` uses CUDA for uniform GDP verification windows up to four steps. Default 0.
