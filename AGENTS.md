@@ -48,6 +48,8 @@ A version change touches both `constraints/` and `pyproject.toml`'s `constraint-
   shape is built. Never read a `HIBANA_*` variable from `os.environ` elsewhere; a unit test fails on it.
 - **Docs follow behavior.** A changed default or a new setting updates [operations](docs/operations.md) in the same
   change; a change in behavior updates the page that describes it.
+- **Models:** adding, removing or repinning a model, or changing what it supports, updates its entry in
+  `docs/models.json` in the same change ([fields](docs/README.md)); a unit test fails when a model is missing.
 - **Arithmetic changes** (kernels, dispatch thresholds, draft precision, verify shapes, proposers) pass the GPU suite
   and are measured against main, paired item by item ([evaluation](docs/evaluation.md#judge-a-change-to-arithmetic)).
 - **Lossy options** enter `fast` only through `tools/lossy_gate.py`, never `exact`
@@ -74,7 +76,7 @@ to a line or two; use ASCII (`-`, `->`).
 ## Commits
 
 [Conventional Commits](CONTRIBUTING.md#commit-messages), one line, imperative, lowercase, no trailing period:
-`perf(bolt): fuse the mamba prefill scan and grouped normalization`. Pull requests are squash-merged, so the title
+`perf(nemotron): fuse the mamba prefill scan and grouped normalization`. Pull requests are squash-merged, so the title
 follows the same form. Commit only when the human asks; for attribution use `Assisted-by: <agent>`, not
 `Co-authored-by`.
 

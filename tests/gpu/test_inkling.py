@@ -483,10 +483,10 @@ def test_nf12_projections_are_the_bf16_ones(index, sets):
     for rows in range(1, kernels.GEMV_ROWS + 1):
         x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
         one = x if sets == 3 else x[0]
-        assert torch.equal(kernels.gemv(one, packed.qkv12).view(torch.int16), kernels.gemv(one, plain.qkv, nq, nq + nk).view(torch.int16))
+        assert torch.equal(nf12.gemv(one, packed.qkv12).view(torch.int16), kernels.gemv(one, plain.qkv, nq, nq + nk).view(torch.int16))
         a = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
         assert torch.equal(project(packed.wo, a).view(torch.int16), project(plain.wo, a).view(torch.int16))
-        assert torch.equal(kernels.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
+        assert torch.equal(nf12.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
     for rows in (kernels.GEMV_ROWS + 1, 16, kernels.QKV_ROWS, kernels.QKV_ROWS + 1):  # the last: cuBLAS on the BF16 matrix
         wide = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
         assert torch.equal(project(packed.wo, wide).view(torch.int16), project(plain.wo, wide).view(torch.int16))
@@ -821,6 +821,61 @@ def test_qkv_matches_the_projections_in_fp64(rows, sets):
     assert cosine(got, want) > 0.99999
 
 
+@pytest.mark.parametrize("n, k, act, fp8", [(256, 8192, 0, True), (1024, 2048, 0, True), (2048, 4096, 0, True), (320, 10240, 0, True),
+                                         (8192, 256, 1, True), (2048, 512, 2, True), (256, 2048, 0, False), (64, 2048, 0, False),
+                                         (4, 8192, 0, False)])
+def test_qkv_splits_k_and_applies_the_activation(n, k, act, fp8):
+    """`kernels.qkv` on one matrix with few output rows, K split over blocks (`qkv_splits`), or with F.silu or `silu_mul`
+    applied to its input inside (Flash-Next's trunk): against FP64 from the same weights on the activated input; each
+    row's bits whatever the call's other rows (5 to 24); the same bits on every call and from a graph replayed on new
+    inputs (the split's counters reset); the activation's bits those of the unfused input."""
+    from hibana.kernels import flashnext_fused as fk
+    gen = torch.Generator().manual_seed(n + k + act)
+    w = torch.randn((n, k), generator=gen) * 0.02
+    scale = w.abs().max() / 448 if fp8 else torch.tensor(1.0)
+    w = (w / scale).to(torch.float8_e4m3fn if fp8 else torch.bfloat16).to(DEVICE)
+    scales = scale.reshape(1).to(DEVICE) if fp8 else None
+    splits = kernels.qkv_splits(n, k)
+    project = lambda x: kernels.qkv(x, w, scales=scales, splits=splits, act=act)  # noqa: E731
+    activate = lambda x: torch.nn.functional.silu(x) if act == 1 else fk.silu_mul(x) if act == 2 else x  # noqa: E731
+    x = torch.randn((kernels.QKV_ROWS, 2 * k if act == 2 else k), generator=gen).to(torch.bfloat16).to(DEVICE)
+    got = project(x)
+    want = activate(x).double() @ (w.double() * float(scale)).T
+    assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
+    assert cosine(got, want) > 0.99999
+    if act:
+        assert torch.equal(got.view(torch.int16), kernels.qkv(activate(x), w, scales=scales, splits=splits).view(torch.int16))
+    for rows in (5, 8, 10, 16, 17):
+        assert torch.equal(project(x[:rows]).view(torch.int16), got[:rows].view(torch.int16))
+    other = x.clone()
+    other[5:] = torch.randn(other[5:].shape, generator=gen).to(torch.bfloat16).to(DEVICE)
+    assert torch.equal(project(other)[:5].view(torch.int16), got[:5].view(torch.int16))
+    assert all(torch.equal(project(x).view(torch.int16), got.view(torch.int16)) for _ in range(3))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = project(other)
+    for _ in range(3):
+        other.copy_(torch.randn(other.shape, generator=gen).to(torch.bfloat16))
+        graph.replay()
+        assert torch.equal(out.view(torch.int16), project(other).view(torch.int16))
+
+
+@pytest.mark.parametrize("act", [1, 2])
+def test_qkv_activation_has_the_unfused_bits(act):
+    """F.silu inside `qkv` (act 1) on every finite BF16 value, and `silu_mul` (act 2) of those as gates, give the unfused
+    input's bits: through an identity matrix the output is the staged input itself."""
+    from hibana.kernels import flashnext_fused as fk
+    values = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    x = torch.where(values.isfinite(), values, 0).reshape(16, 4096)
+    if act == 2:  # up halves in [-1, 1]: no product past BF16's range
+        x = torch.cat([x, (torch.rand((16, 4096), generator=torch.Generator().manual_seed(1)) * 2 - 1).to(torch.bfloat16)], 1)
+    x = x.to(DEVICE)
+    eye = torch.eye(4096, device=DEVICE).to(torch.float8_e4m3fn)
+    one = torch.ones(1, device=DEVICE)
+    unfused = torch.nn.functional.silu(x) if act == 1 else fk.silu_mul(x)
+    assert torch.equal(kernels.qkv(x, eye, scales=one, act=act).view(torch.int16), kernels.qkv(unfused, eye, scales=one).view(torch.int16))
+
+
 @pytest.mark.parametrize("rows, sets", [(5, 1), (8, 3), (16, 1), (17, 3), (24, 3)])
 def test_qkv_reads_a_bf16_trunk(rows, sets):
     """`kernels.qkv` on BF16 matrices (`exact`'s trunk): the stacked query, key and value, each segment reading its own
@@ -842,9 +897,9 @@ def test_qkv_reads_a_bf16_trunk(rows, sets):
     want = torch.cat([x[min(i, sets - 1)].double() @ part.T for i, part in enumerate(w.double().split(sizes))], dim=1)
     assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
     assert cosine(got, want) > 0.99999
-    assert torch.equal(kernels.qkv(x if sets == 3 else x[0], nf12.checked(w, sizes)).view(torch.int16), got.view(torch.int16))
+    assert torch.equal(nf12.qkv(x if sets == 3 else x[0], nf12.checked(w, sizes)).view(torch.int16), got.view(torch.int16))
     single = w[:2320].contiguous()  # 72 tiles and a half
     got, want = kernels.qkv(x[0], single), x[0].double() @ single.double().T
     assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01
     assert cosine(got, want) > 0.99999
-    assert torch.equal(kernels.qkv(x[0], nf12.checked(single)).view(torch.int16), got.view(torch.int16))
+    assert torch.equal(nf12.qkv(x[0], nf12.checked(single)).view(torch.int16), got.view(torch.int16))

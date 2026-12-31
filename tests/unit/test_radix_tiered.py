@@ -6,7 +6,7 @@ refs to the side that holds their last token, and SSD-only leaves leave the
 tree only through the SSD tier's eviction or a flush."""
 import torch
 
-from hibana.cache.radix import RadixCache, SsdRef
+from hibana.cache.radix import RadixCache, SsdRef, _common_prefix
 from tests.unit.test_radix import FakePool, snaps
 
 B = 4  # tokens per block in these tests
@@ -100,6 +100,27 @@ def test_splitting_an_ssd_only_node_moves_block_refs_by_their_last_token():
     (rest,) = [c for c in head.children.values() if not c.in_l1]
     assert rest.key == a[6:] and set(rest.blocks) == {8} and rest.tail is not None
     assert cache.ssd_match(a + [99], 6, B).length == 10  # L1 covers 6, the SSD the rest
+
+
+def test_a_stored_path_matches_a_node_a_step_at_a_time_as_token_by_token():
+    """insert_ssd_path's comparison (`_common_prefix`, slices of `step` tokens, then token by token) counts what the
+    token-by-token loop counts wherever the first difference falls (inside, at and next to a step's edges, nowhere)
+    and wherever the ids end."""
+    def by_token(key, ids, pos):
+        n = 0
+        while n < len(key) and pos + n < len(ids) and key[n] == ids[pos + n]:
+            n += 1
+        return n
+
+    key = list(range(100, 131))  # 3 steps of 8 and 7 tokens: ids can end with the key one short of a step's edge
+    for pos in (0, 5):
+        for cut in range(len(key) + 1):
+            whole = [-2] * pos + key[:cut] + ([-1] + key[cut + 1:] if cut < len(key) else []) + [7, 7]
+            for length in range(pos + 1, len(whole) + 1):
+                ids = whole[:length]
+                assert _common_prefix(key, ids, pos, step=8) == by_token(key, ids, pos), (pos, cut, length)
+    for pos in range(1, 9):  # ids that repeat key from 0 but not from pos
+        assert _common_prefix(key, key + [7], pos, step=8) == by_token(key, key + [7], pos) == 0
 
 
 def test_only_l1_leaves_are_demoted_and_ssd_leaves_are_evicted_separately():

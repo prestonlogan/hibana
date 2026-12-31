@@ -21,6 +21,8 @@ from hibana.kernels import ops
 
 class MtpLayer:
     DRAFT_HEADS = False  # whether set_draft_head is supported (a shortlist head reads FP8 lm_head rows)
+    USES_SPARSE_MQA = False  # the head attends with its own sparse kernels (NemoChonk): its draft graphs plan no FlashInfer wrapper
+    BATCH_WRITE_KV = False  # accepted rows of every request are written in one write_kv call (NemoChonk)
 
     def _attention_setup(self, w, prefix: str, device: torch.device, target, rope, precision: str, num_pages: int,
                          padding_rows: int) -> None:

@@ -10,7 +10,7 @@ from hibana.engine import graph_set
 from hibana.engine.context import ForwardContext
 import dataclasses
 
-from hibana.engine.graphs import capture_sizes, check_context_capacity, graph_variants
+from hibana.engine.graphs import PinnedIndptrRing, capture_sizes, check_context_capacity, graph_variants
 
 if TYPE_CHECKING:
     import flashinfer
@@ -41,23 +41,37 @@ def _verify_attention(ex, st: dict, b: int, rows: int):
 
 
 class VerifyGraphs:
-    def __init__(self, spec, depth=None, sizes=None):
+    def __init__(self, spec, depth=None, sizes=None, *, pool=None, shared_kv_indices=None, kv_capacity: int | None = None):
         self.spec = spec
         self.ex = spec.ex
         self.device = spec.device
         depth = spec.k if depth is None else depth
         self.s_len = depth + 1
         self.max_context = spec.ex.max_context + depth
+        self.kv_capacity = max(self.max_context, kv_capacity or self.max_context)
         self.sizes = capture_sizes(spec.ex.max_batch) if sizes is None else tuple(sizes)  # a depth per batch bucket captures its buckets only
-        self._pool = torch.cuda.graph_pool_handle()
+        self._pool = pool if pool is not None else torch.cuda.graph_pool_handle()
+        self._shared_kv_indices = shared_kv_indices
         # FlashInfer's split-KV scratch grows with the verified rows: 388 MB at 128 requests x 5 rows
-        self._ws = torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
+        self._ws = (torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
+                    if spec.ex.attention.geometry.use_flashinfer else None)
+        self._indptr_ring = (
+            PinnedIndptrRing(max(self.sizes) + 1)
+            if (not spec.ex.attention.geometry.use_flashinfer and self.device.type == "cuda" and self.sizes)
+            else None
+        )
         self.variants = graph_variants(spec.ex)
         self._st: dict[int, dict] = {}
         self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
 
     def _static(self, b: int) -> dict:
         d, s = self.device, self.s_len
+        if self._shared_kv_indices is not None:
+            if b not in self._shared_kv_indices:
+                self._shared_kv_indices[b] = torch.zeros(b * self.kv_capacity, dtype=torch.int32, device=d)
+            kv_indices = self._shared_kv_indices[b]
+        else:
+            kv_indices = torch.zeros(b * self.max_context, dtype=torch.int32, device=d)
         st = {
             "tokens": torch.zeros(b * s, dtype=torch.int64, device=d),
             "positions": torch.zeros(b * s, dtype=torch.int64, device=d),
@@ -66,11 +80,11 @@ class VerifyGraphs:
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "qo_indptr": torch.arange(0, b * s + 1, s, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "kv_indices": torch.zeros(b * self.max_context, dtype=torch.int32, device=d),
+            "kv_indices": kv_indices,
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "side": self.ex.extras.buffers(b * s) if self.ex.extras is not None else None,  # the model's static side inputs
         }
-        st["wrapper"] = _prefill_wrapper(self._ws, st)
+        st["wrapper"] = _prefill_wrapper(self._ws, st) if self._ws is not None else None
         st["ctx"] = ForwardContext(
             feature_request=self.spec.proposer.requirements.features,
             mode="verify", kv_pool=self.ex.kv_pool, state_pool=self.ex.state_pool, positions=st["positions"],
@@ -87,18 +101,32 @@ class VerifyGraphs:
             st["row_seq"] = torch.arange(b * s, device=d) // s
             st["ctx_sparse"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.selecting(
                 st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context))
+        if not self.ex.attention.geometry.use_flashinfer:
+            st["ctx"] = dataclasses.replace(st["ctx"], extras=self.ex.extras.dense(
+                st["side"], st["kv_indices"], st["kv_indptr"], st["row_seq"], self.max_context))
         return st
 
     def _plan(self, st: dict, kv_all: list[torch.Tensor]) -> None:
-        check_context_capacity([p.shape[0] for p in kv_all], self.max_context)
+        counts = [p.shape[0] for p in kv_all]
+        check_context_capacity(counts, self.max_context)
         b, s = len(kv_all), self.s_len
+        if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
+            indices = kv_all[0] if b == 1 else torch.cat(kv_all)
+            ring = getattr(self, "_indptr_ring", None)
+            if ring is not None:
+                ring.copy_counts(st["kv_indptr"], counts)
+            else:
+                indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
+                st["kv_indptr"].copy_(indptr, non_blocking=True)
+            st["kv_indices"][:indices.shape[0]].copy_(indices)
+            return
         # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
-        indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
+        indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
         self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, torch.cat(kv_all),
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 
     def capture(self, log=None) -> None:
-        for b in self.sizes:
+        for b in reversed(self.sizes):  # largest first: smaller graphs reuse memory in shared self._pool
             st = self._static(b)
             self._st[b] = st
             # dummy plan: each row attends to page 0 plus its own rows (pages 0)
@@ -128,9 +156,13 @@ class VerifyGraphs:
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
-        logits = self.ex.model.logits(out["norm"])
-        st["logits"].copy_(logits)
-        st["argmax"].copy_(logits.argmax(-1))
+        if (into := getattr(self.ex.model, "logits_into", None)) is not None:
+            into(out["norm"], st["logits"])
+            st["argmax"].copy_(st["logits"].argmax(-1))
+        else:
+            logits = self.ex.model.logits(out["norm"])
+            st["logits"].copy_(logits)
+            st["argmax"].copy_(logits.argmax(-1))
 
     def pick(self, b: int) -> int:
         return graph_set.pick(self.sizes, b)
@@ -172,6 +204,40 @@ class VerifyGraphs:
             layers["queries"] = st["selecting_queries"][:n]
         return st["norm"][:n], st["logits" if sampled else "argmax"][:n], st["ctx"], layers, st["logits"][:n]
 
+    @torch.inference_mode()
+    def time_replay(self, b: int, context: int, rounds: int = 7) -> float:
+        """Median ms of the (b, variant) verify graph, each sequence attending `context` cached tokens."""
+        st = self._st[b]
+        s = self.s_len
+        n = b * s
+        kv_len = min(self.max_context, context + s)
+        vocab = self.ex.target.vocab_size
+        low = min(1000, vocab // 4)
+        gen = torch.Generator(device=self.device).manual_seed(b * 100 + s)
+        st["tokens"].copy_(torch.randint(low, vocab, (n,), device=self.device, generator=gen))
+        st["positions"].copy_(torch.arange(kv_len - s, kv_len, dtype=torch.int64, device=self.device).repeat(b))
+        if st["rope_positions"] is not None:
+            st["rope_positions"].copy_(st["positions"])
+        st["pages"].copy_(self.ex.kv_pool.pad_pages(n))
+        # Distinct live slots & read-only KV pages give realistic MoE diversity and DRAM traffic (verify never mutates state_pool).
+        if self.ex.state_pool is not None and self.ex.state_pool.num_slots > 1:
+            st["slots"].copy_((torch.arange(b, dtype=torch.int32, device=self.device) % (self.ex.state_pool.num_slots - 1)) + 1)
+        else:
+            st["slots"].zero_()
+        num_pages = self.ex.kv_pool.num_pages
+        if num_pages > 1:
+            avail = num_pages - 1
+            kv_all = [((i * kv_len + torch.arange(kv_len, dtype=torch.int32, device=self.device)) % avail) + 1 for i in range(b)]
+        else:
+            kv_all = [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(b)]
+        v = self.ex.variant([(kv_len - s, s, kv_all[0])])
+        variant = v if v in self.variants else "dense"
+        self._plan(st, kv_all)
+        try:
+            return graph_set.time_replay(self._graphs[b, variant], rounds)
+        finally:
+            st["slots"].zero_()
+
 
 class RaggedVerifyGraphs:
     """Verification of sequences of their own lengths, packed: one graph per (batch bucket, rows), for the depth policy
@@ -186,6 +252,8 @@ class RaggedVerifyGraphs:
     draft's row in place, and sampled or constrained rounds unpack the rows they read."""
 
     def __init__(self, spec, budgets: dict[int, tuple[int, ...]]):
+        if not spec.ex.attention.geometry.use_flashinfer:
+            raise ValueError(f"HIBANA_SPEC_POLICY=budget is not supported on {spec.ex.target.name}: use fixed")
         self.spec, self.ex, self.device = spec, spec.ex, spec.device
         self.steps = spec.steps  # the widest sequence: the proposer's k + 1
         self.max_context = spec.ex.max_context + spec.k
@@ -214,6 +282,8 @@ class RaggedVerifyGraphs:
 
     def _static(self, b: int, rows: int) -> dict:
         d, s = self.device, self.steps
+        if b not in self._kv_indices:
+            self._kv_indices[b] = torch.zeros(b * self.max_context, dtype=torch.int32, device=d)
         st = {
             "tokens": torch.zeros(rows, dtype=torch.int64, device=d),
             "positions": torch.zeros(rows, dtype=torch.int64, device=d),
@@ -222,7 +292,7 @@ class RaggedVerifyGraphs:
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "qo_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "kv_indices": self._kv_indices.setdefault(b, torch.zeros(b * self.max_context, dtype=torch.int32, device=d)),
+            "kv_indices": self._kv_indices[b],
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "rows_seq": torch.zeros(rows, dtype=torch.int32, device=d),
             "rows_pos": torch.zeros(rows, dtype=torch.int32, device=d),

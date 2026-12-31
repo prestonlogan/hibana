@@ -57,6 +57,13 @@ def verify_bytes(batch, steps, strategy, target=None):
         return ssm * steps + conv
     if t.recurrence == 'mamba2':  # kernels/mamba2.AcceptedState: x | B | C, dt and exp(dt A), the verified positions
         return layers * batch * steps * (t.conv_dim * 2 + t.linear_num_value_heads * 2 * 4) + batch * steps * 4 + conv
+    if t.recurrence == 'gdp':  # kernels/gdp.AcceptedState: U Householder raw K/V + gates + betas
+        u = t.linear_num_householder
+        compact = layers * batch * steps * (
+            u * (t.linear_num_key_heads * t.linear_key_head_dim + t.linear_num_value_heads * t.linear_value_head_dim) * 2
+            + t.linear_num_value_heads * (1 + u) * 4
+        )
+        return compact + conv
     compact = layers * batch * steps * ((t.linear_num_key_heads * t.linear_key_head_dim + t.linear_num_value_heads * t.linear_value_head_dim) * 2
                                         + t.linear_num_value_heads * 2 * 4)
     return compact + conv
@@ -77,18 +84,12 @@ def budget(spec, batch, *, cache_slots=96, target=None):
             # The expert tensors (most of the bytes) are stored FP8 and loaded one expert at a time.
             weights, largest = weights // 2, 4 * 2**20
         fixed += weights + 2 * largest + 128 * 2**20
-        page_bytes = 2 * t.num_kv_heads * t.head_dim * 2
+        page_bytes = 2 * t.num_kv_heads * t.head_dim * 2 + t.index_row_bytes
     elif spec.name == 'dflash2':
         from hibana.proposers.factory import draft_snapshot
         snapshot = draft_snapshot(spec.name, spec.draft_dir, t)  # the checkpoint served: pinned, or --draft DIR
         weights, largest = tensor_bytes(snapshot)
         cfg = json.loads((snapshot / 'config.json').read_text())
-        if cfg.get('architectures') == ['LiLiCorrDraftModel']:
-            from hibana.model.lilicorr_config import validate_config
-            if spec.depth > validate_config(cfg, t):
-                raise ValueError('draft depth exceeds the checkpoint trained block size')
-            if spec.draft_precision != 'bf16':
-                raise ValueError('LiLiCorr uses its published W4A16/BF16 draft weights')
         window = cfg['sliding_window']
         # Active rings (+dummy), one feature window per usable recurrent slot,
         # and two temporaries while gathering and replacing a retained window.
@@ -96,16 +97,16 @@ def budget(spec, batch, *, cache_slots=96, target=None):
         # pools pass their actual count before allocation. This is a prospective cap.
         fixed += (batch + cache_slots + 2) * window * cfg['hidden_size'] * 2
         from hibana.engine.config import current
-        from hibana.proposers.parallel import far_pages
+        from hibana.proposers.parallel import hidraft_on
         pages = current()
         row = cfg['num_hidden_layers'] * 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2  # a token's draft K/V
         import torch
-        if far_pages(pages, cfg, t, torch.cuda.is_available()):  # far pages: the page pool instead of the rings, and the slots' target queries
-            from hibana.proposers.draft_pages import PAGE, PagedKV, pool_pages
-            picked = -(-((pages.draft_budget or window - 1) - pages.draft_recent) // PAGE)
-            fixed += int(pages.draft_pool_gib * 2**30) or pool_pages(batch, window // PAGE + 2, picked) * PAGE * row
+        if hidraft_on(pages, cfg, t, torch.cuda.is_available()):  # HiDraft: the page pool instead of the rings, and the slots' target queries
+            from hibana.proposers.hidraft import PAGE, PagedKV, pool_pages
+            picked = -(-((pages.hidraft_budget or window - 1) - pages.hidraft_recent) // PAGE)
+            fixed += int(pages.hidraft_pool_gib * 2**30) or pool_pages(batch, window // PAGE + 2, picked) * PAGE * row
             fixed += (PagedKV.head_rows(batch, spec.depth) + PAGE) * row  # the drafted blocks' rows and the unread ones
-            fixed += (batch + 1) * pages.draft_queries * t.num_attention_heads * t.head_dim * 2
+            fixed += (batch + 1) * pages.hidraft_queries * t.num_attention_heads * t.head_dim * 2
         else:
             fixed += (batch + 1) * (window + spec.depth + 1) * row
         fixed += weights + 2 * largest + 128 * 2**20 * max(1, -(-batch // 32))  # the draft attention's workspace

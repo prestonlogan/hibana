@@ -47,14 +47,19 @@ REPLICATED = Shard()
 @dataclass(frozen=True)
 class ColumnParallel(Shard):
     parts: tuple[int, ...]  # this rank's rows of each fused block
+    repeat: tuple[int, ...] | None = None  # ranks sharing each block's slice (None: 1, split across all ranks)
 
     def rows(self, t: torch.Tensor, unit: int = 1) -> torch.Tensor:
         tp = get_tp_info()
         if tp.size == 1:
             return t
         local = [div_even(p, unit) for p in self.parts]
-        blocks = t.split([p * tp.size for p in local])
-        return torch.cat([b[tp.rank * p:(tp.rank + 1) * p] for b, p in zip(blocks, local)])
+        repeats = self.repeat or (1,) * len(local)
+        if len(repeats) != len(local):
+            raise ValueError(f"repeat length {len(repeats)} does not match parts length {len(local)}")
+        shards = [div_even(tp.size, r) for r in repeats]
+        blocks = t.split([p * s for p, s in zip(local, shards)])
+        return torch.cat([b[(tp.rank // r) * p:(tp.rank // r + 1) * p] for b, p, r in zip(blocks, local, repeats)])
 
 
 @dataclass(frozen=True)
@@ -86,3 +91,37 @@ class ExpertParallel(Shard):
         lo, hi = expert_range(self.experts)
         per = div_even(self.rows_per_expert, unit)
         return t[lo * per:hi * per]
+
+
+def chunk_range(total: int, chunk: int) -> tuple[int, int]:
+    """This rank's [lo, hi) of `total` in whole `chunk`s: the chunks split as evenly as they go, the first ranks one
+    more when they do not divide (Nemotron's shared expert: 42 chunks of 128 over four ranks are 11, 11, 10, 10)."""
+    tp = get_tp_info()
+    chunks, extra = divmod(div_even(total, chunk), tp.size)
+    lo = tp.rank * chunks + min(tp.rank, extra)
+    return lo * chunk, (lo + chunks + (tp.rank < extra)) * chunk
+
+
+@dataclass(frozen=True)
+class ChunkColumnParallel(Shard):
+    """Output rows split in whole `chunk`-row chunks (`chunk_range`), for a width that does not split evenly into the
+    chunks a kernel tiles by."""
+    total: int
+    chunk: int
+
+    def rows(self, t: torch.Tensor, unit: int = 1) -> torch.Tensor:
+        lo, hi = chunk_range(self.total, self.chunk)
+        return t[lo // unit:hi // unit]
+
+
+@dataclass(frozen=True)
+class ChunkRowParallel(Shard):
+    """Input columns split as `ChunkColumnParallel` splits rows (the matching down projection): a packed tensor's
+    columns scale with the width (NVFP4 bytes K/2, block scales K/16)."""
+    total: int
+    chunk: int
+
+    def cols(self, t: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        lo, hi = chunk_range(self.total, self.chunk)
+        n = t.shape[dim]
+        return t.narrow(dim, div_even(lo * n, self.total), div_even((hi - lo) * n, self.total))

@@ -45,7 +45,9 @@ def test_what_is_allocated_after_the_pools_comes_off_the_plan(monkeypatch):
     after = Ledger(start_available=90 * GIB).plan(max_running=4, context_len=32768, future_bytes=6 * GIB)
     pages_and_slots = lambda p: p.kv_tokens * DEFAULT_TARGET.kv_bytes_per_token + p.state_slots * DEFAULT_TARGET.state_bytes_per_slot  # noqa: E731
     assert after.after_pools_bytes == 6 * GIB
-    assert 5.9 * GIB / ledger_mod.POOL_COST < pages_and_slots(bare) - pages_and_slots(after) <= 6 * GIB / ledger_mod.POOL_COST
+    # what the slots leave goes to whole KV tokens, so the two plans' leftovers differ by up to one token's bytes
+    slack = DEFAULT_TARGET.kv_bytes_per_token
+    assert 5.9 * GIB / ledger_mod.POOL_COST < pages_and_slots(bare) - pages_and_slots(after) <= 6 * GIB / ledger_mod.POOL_COST + slack
     with pytest.raises(MemoryError, match="HIBANA_HOST_FLOOR_GIB"):
         Ledger(start_available=90 * GIB).plan(max_running=4, context_len=32768, future_bytes=90 * GIB)
 
@@ -129,3 +131,26 @@ def test_the_guaranteed_slots_cover_each_request_and_its_prompt_end_snapshot(mon
     assert plan(monkeypatch, 32768, available_gib=(LEFT + must * cost + 64) / GIB).state_slots == 9
     with pytest.raises(MemoryError):
         plan(monkeypatch, 32768, available_gib=(LEFT + (must - 2 * state) * cost) / GIB)
+
+
+def test_the_watermark_boost_does_not_move_available_memory():
+    """MemAvailable subtracts min(page cache / 2, the zones' low watermark), and a fragmenting allocation boosts that
+    watermark for a second or so: the reading the plan and the checks share must not move with the boost."""
+    page = 4096
+    free, cache, low = 30 * GIB // page, 20 * GIB // page, 1 * GIB // page  # pages
+
+    def proc(boost):  # /proc/meminfo and /proc/zoneinfo as the kernel prints them (si_mem_available), two zones
+        kib = (free + cache - min(cache // 2, low + boost)) * page // 1024
+        meminfo = (f"MemTotal:       130000000 kB\nMemFree:        {free * page // 1024} kB\nMemAvailable:   {kib} kB\n"
+                   f"Active(file):   {cache // 4 * page // 1024} kB\nInactive(file): {cache * 3 // 4 * page // 1024} kB\n")
+        zones = "".join(f"Node 0, zone   {name}\n  pages free     {free // 2}\n        boost    {b}\n        min      {low // 4}\n"
+                        f"        low      {low // 2 + b}\n        high     {low}\n        promo    {low}\n        spanned  9\n"
+                        for name, b in (("DMA", boost // 3), ("Normal", boost - boost // 3)))
+        return meminfo, zones, kib * 1024
+
+    meminfo, zoneinfo, raw = proc(0)
+    assert ledger_mod.available_unboosted(meminfo, zoneinfo, page) == raw
+    for boost in (low // 2, 6 * low, cache):  # small, large, past what the page-cache term can take
+        meminfo, zoneinfo, boosted = proc(boost)
+        assert boosted < raw and ledger_mod.available_unboosted(meminfo, zoneinfo, page) == raw
+        assert ledger_mod.available_unboosted(meminfo, "Node 0, zone Normal\n        boost    x\n", page) == boosted

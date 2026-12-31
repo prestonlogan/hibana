@@ -86,7 +86,7 @@ def test_profile_knobs():
     ("fast", "qwen38", None, "0"), ("throughput", "qwen38", None, "0"), ("fast", "flashnext", None, "0.5"),
     ("fast", "flashnext", "dflash2", "0.5"), ("throughput", "flashnext", None, "0.5"), ("exact", "qwen38", None, "0"),
     ("exact", "flashnext", None, "0"), ("fast", "nemotron", None, "0.5"), ("throughput", "nemotron", None, "0.5"),
-    ("exact", "nemotron", None, "0"), ("fast", "bolt", "dflash2", "0")])
+    ("exact", "nemotron", None, "0")])
 def test_sampled_requests_get_one_bounded_rule(profile, target, proposer, soft):
     p = launch.profile_defaults(profile, target, proposer=proposer)
     assert p["HIBANA_ACCEPT_SOFT"] == soft and not any("SAMPLED" in k for k in p)
@@ -99,16 +99,17 @@ def test_inkling_drafts_with_dflash2_unless_told_dspark(env):
     assert s.engine_args()[s.engine_args().index("--accept-soft-gate") + 1] == "3:2.0"
     e = resolve(env, "inkling", "exact")
     assert "HIBANA_ACCEPT_SOFT_GATE" not in e.values and e.get("HIBANA_ACCEPT_DEFAULT") == "off"
-    assert s.get("HIBANA_SPEC") == "7" and s.get("HIBANA_SPEC_DEPTHS") == "1:7,2:7,4:7"
+    assert (s.get("HIBANA_MAX_BATCH"), e.get("HIBANA_MAX_BATCH"), e.get("HIBANA_SPEC_DEPTHS")) == ("32", "32", "1:7,2:7,4:7,8:7,16:7,32:7")
+    assert s.get("HIBANA_SPEC") == "7" and s.get("HIBANA_SPEC_DEPTHS") == "1:7,2:7,4:7,8:7,16:7,32:7"
     d = resolve({**env, "HIBANA_PROPOSER": "dspark"}, "inkling")
-    assert d.proposer == "dspark" and d.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3" and "--draft" not in d.engine_args()
+    assert d.proposer == "dspark" and d.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3,8:3,16:3,32:3" and "--draft" not in d.engine_args()
     for p in ("dflash2", "dspark"):
         for profile in ("fast", "throughput"):
             r = resolve({**env, "HIBANA_PROPOSER": p}, "inkling", profile)
             assert (r.get("HIBANA_MOE_KEEP"), r.get("HIBANA_MOE_BUDGET")) == ("4", "12:48")
             assert r.engine_args()[r.engine_args().index("--accept-default") + 1] == "2:0.5"
     t = resolve({**env, "HIBANA_PROPOSER": "dspark"}, "inkling", "throughput")
-    assert t.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3,8:3,16:3"
+    assert t.get("HIBANA_SPEC_DEPTHS") == "1:3,2:3,4:3,8:3,16:3,32:3,64:3" and t.get("HIBANA_MAX_BATCH") == "64"
 
 
 @pytest.mark.parametrize("value", ["inf", "nan", "-0.5", "x"])
@@ -368,6 +369,27 @@ def test_profile_depths_stay_within_a_lower_batch_limit(env):
 
 
 
+@pytest.mark.parametrize("gpu, ok", [("NVIDIA GB10, 12.1", True), ("NVIDIA Thor, 11.0", True),
+                                     ("NVIDIA GB10, 12.0", False), ("NVIDIA RTX PRO 6000, 12.0", False),
+                                     ("NVIDIA B200, 10.0", False), ("NVIDIA Thor, [N/A]", False)])
+def test_preflight_accepts_a_gb10_or_a_thor_alone(monkeypatch, gpu, ok):
+    import platform
+    import shutil
+    import subprocess
+    from types import SimpleNamespace as NS
+    from hibana.launch import preflight
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: NS(stdout=f"{gpu}, 580.95\n"))
+    monkeypatch.setattr(preflight, "meminfo", lambda: {"MemTotal": 128_000_000, "MemAvailable": 120_000_000})
+    monkeypatch.setattr(preflight.Path, "is_file", lambda self: True)
+    if ok:
+        assert preflight.check_host(floor_kib=0)["gpu"].startswith(gpu.split(",")[0])
+    else:
+        with pytest.raises(preflight.PreflightError, match="GPU must be NVIDIA GB10 .* or NVIDIA Thor"):
+            preflight.check_host(floor_kib=0)
+
+
 def test_preflight_fetches_the_targets_own_drafter(env):
     from hibana.launch.preflight import pinned_snapshots
     from hibana.model import qwen38_config
@@ -409,7 +431,7 @@ def test_host_floor_setting(env, tmp_path):
 
 def test_adaptive_verification_for_dflash2_in_throughput(env):
     # the 27B's DFlash2 verifies what its drafts' scores pay for in `throughput`, on one Spark or two; `fast` and
-    # `exact` keep the fixed depth; Flash-Next keeps its depth tables and refuses the policy; MTP keeps its own
+    # `exact` keep the fixed depth; Muse's takes it on request only; Flash-Next keeps its depth tables and refuses the policy; MTP keeps its own
     for tp in (1, 2):
         assert launch.profile_defaults("throughput", "qwen38", tp=tp)["HIBANA_SPEC_POLICY"] == "budget"
         for profile in ("fast", "throughput"):
@@ -419,7 +441,9 @@ def test_adaptive_verification_for_dflash2_in_throughput(env):
         for profile in ("exact", "fast"):
             assert "HIBANA_SPEC_POLICY" not in launch.profile_defaults(profile, "qwen38", tp=tp)
     assert resolve(env, "27b", "throughput", overrides={"HIBANA_SPEC_POLICY": "fixed"}).get("HIBANA_SPEC_POLICY") == "fixed"
-    assert resolve(env, "27b", "fast", overrides={"HIBANA_SPEC_POLICY": "budget"}).get("HIBANA_SPEC_POLICY") == "budget"
+    assert "HIBANA_SPEC_POLICY" not in launch.profile_defaults("throughput", "muse")
+    for target in ("27b", "muse"):
+        assert resolve(env, target, "fast", overrides={"HIBANA_SPEC_POLICY": "budget"}).get("HIBANA_SPEC_POLICY") == "budget"
     with pytest.raises(ValueError, match="HIBANA_SPEC_POLICY=budget"):
         resolve(env, "flashnext", "fast", overrides={"HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC_POLICY": "budget"})
     with pytest.raises(ValueError, match="HIBANA_SPEC_POLICY"):
@@ -464,10 +488,113 @@ def test_flashnext_3bit_profiles_refuse_to_start_without_the_copies(env, profile
     assert preflight.ensure_w3(s, fetch=False) == current.resolve() and not s.warnings
 
 
-def test_the_draft_pages_get_a_directory_with_the_ssd_tier_off(env):
-    """DFlash2 far pages are on unless HIBANA_DRAFT_PAGES=0, so a DFlash2 server gets this target's SSD directory for
-    their file with the SSD tier off too; an MTP server or HIBANA_DRAFT_PAGES=0 gets none."""
+@pytest.mark.parametrize("profile", ["fast", "throughput"])
+def test_nemochonk_3bit_profiles_refuse_to_start_without_the_copies(env, profile):
+    """No calibrated 3-bit checkpoint: NemoChonk's 3-bit profiles stop at preflight and name the download & fallback."""
+    from hibana.launch import preflight
+    s = resolve(env, "nemochonk", profile)
+    with pytest.raises(preflight.PreflightError) as exc:
+        preflight.ensure_w3(s, fetch=False)
+    assert "hibana fetch nemochonk --w3-only" in str(exc.value) and "HIBANA_W3_DECODE=0" in str(exc.value)
+    s = resolve({**env, "HIBANA_W3_DECODE": "0"}, "nemochonk", profile)
+    assert preflight.ensure_w3(s, fetch=False) is None and s.engine_env(None)["HIBANA_W3_DECODE"] == "0"
+    current = s.w3_root / "nemochonk-current"
+    current.mkdir(parents=True)
+    (current / "manifest.json").write_text("{}")
+    s = resolve(env, "nemochonk", profile)
+    assert preflight.ensure_w3(s, fetch=False) == current.resolve() and not s.warnings
+
+
+def test_hidraft_gets_a_directory_with_the_ssd_tier_off(env):
+    """HiDraft is on unless HIBANA_HIDRAFT=0, so a DFlash2 server gets this target's SSD directory for
+    its page file with the SSD tier off too; an MTP server or HIBANA_HIDRAFT=0 gets none."""
     s = resolve(env, "27b", overrides={"HIBANA_SSD": "0"})
     assert s.ssd is None and s.engine_env(None)["HIBANA_SSD_DIR"] == str(s.results / "ssd" / "qwen38")
-    assert "HIBANA_SSD_DIR" not in resolve(env, "27b", overrides={"HIBANA_SSD": "0", "HIBANA_DRAFT_PAGES": "0"}).engine_env(None)
+    assert "HIBANA_SSD_DIR" not in resolve(env, "27b", overrides={"HIBANA_SSD": "0", "HIBANA_HIDRAFT": "0"}).engine_env(None)
     assert "HIBANA_SSD_DIR" not in resolve(env, "flashnext", overrides={"HIBANA_SSD": "0", "HIBANA_PROPOSER": "mtp"}).engine_env(None)
+
+
+def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
+    s = resolve(env, "qwen4")
+    assert (s.target, s.port, s.service) == ("qwen4", 30008, "hibana-qwen4")
+    assert resolve(env, "35b").target == resolve(env, "qwen4-35b").target == "qwen4"
+    assert s.model_cache == s.hf_cache  # Flash-Next's own cache setting is Flash-Next's
+    for profile in ("exact", "fast", "throughput"):
+        p = resolve(env, "qwen4", profile)
+        assert p.get("HIBANA_W3_DECODE") == "0"  # no 3-bit copies
+        # greedy relaxed acceptance only where the lossy gate passed it: DFlash2 fast
+        assert p.get("HIBANA_ACCEPT_DEFAULT") == ("2:0.5" if profile == "fast" else "off")
+        assert p.get("HIBANA_FLASHNEXT_TRUNK") == ("bf16" if profile == "exact" else "fp8")
+        assert p.get("HIBANA_KV_FORMAT") == "nvfp4"  # the model's own K/V rounding
+    # each profile's drafter: DFlash2 in exact and fast, MTP in throughput; HIBANA_PROPOSER still decides
+    assert [resolve(env, "qwen4", p).proposer for p in ("exact", "fast", "throughput")] == ["dflash2", "dflash2", "mtp"]
+    assert resolve({**env, "HIBANA_PROPOSER": "mtp"}, "qwen4").proposer == "mtp"
+    assert (s.get("HIBANA_ACCEPT_SOFT"), s.get("HIBANA_MOE_KEEP"), s.get("HIBANA_MOE_BUDGET")) == ("0.5", "4", "24:64")
+    m = resolve({**env, "HIBANA_PROPOSER": "mtp"}, "qwen4")
+    assert (m.get("HIBANA_MOE_KEEP"), m.get("HIBANA_MOE_BUDGET")) == ("4", "12:64")
+    assert (s.get("HIBANA_MAX_BATCH"), s.get("HIBANA_SPEC_DEPTHS")) == ("8", "2:7,4:7,8:4")  # DFlash2: up to 8
+    assert (m.get("HIBANA_MAX_BATCH"), resolve(env, "qwen4", "exact").get("HIBANA_MAX_BATCH")) == ("4", "4")
+    t = resolve(env, "qwen4", "throughput")
+    assert (t.get("HIBANA_MAX_BATCH"), t.get("HIBANA_SPEC_DEPTHS")) == ("128", "16:2,32:2,64:2,128:2")
+    with pytest.raises(ValueError, match="PLE_RESIDENT"):  # Flash-Next's whole table does not fit on one Spark
+        resolve({**env, "HIBANA_PLE_RESIDENT": "1"}, "flashnext")
+    for size in (2, 4):  # tensor parallel keeps the model's own FP4 K/V and its DFlash2 drafter
+        t = resolve(env, "qwen4", tp=size)
+        assert t.proposer == "dflash2" and t.get("HIBANA_KV_FORMAT") == "nvfp4"
+
+
+def test_nemochonk_profiles_and_lm_head_resolution(env):
+    from hibana.engine.config import EngineConfig
+
+    ex = resolve(env, "nemochonk", "exact")
+    assert (ex.target, ex.port, ex.proposer) == ("nemochonk", 30009, "mtp")
+    assert ex.get("HIBANA_NEMOCHONK_LM_HEAD") == "bf16"
+    assert ex.get("HIBANA_NEMOCHONK_TRUNK") == "nf12"
+    assert ex.get("HIBANA_ACCEPT_DEFAULT") == "off" and ex.get("HIBANA_ACCEPT_SOFT") == "0"
+    assert (ex.get("HIBANA_DEVICE_ACCEPT"), ex.get("HIBANA_MOE_KEEP"), ex.get("HIBANA_MOE_BUDGET")) == ("0", "0", "0")
+    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD"), ex.get("HIBANA_MTP_SAMPLE")) == ("3", "4", "w2", "1")
+    assert ex.spec == 3
+
+    fast = resolve(env, "nemochonk")
+    assert fast.profile == "fast" and fast.spec == 6
+    assert fast.get("HIBANA_W3_DECODE") == "1"
+    assert fast.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
+    assert fast.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
+    assert (fast.get("HIBANA_DRAFT_HEAD"), fast.get("HIBANA_DRAFT_HEAD_RESCORE")) == ("w2", "16")
+    assert (fast.get("HIBANA_DEVICE_ACCEPT"), fast.get("HIBANA_MTP_SAMPLE")) == ("1", "1")
+    assert (fast.get("HIBANA_ACCEPT_DEFAULT"), fast.get("HIBANA_ACCEPT_SOFT"), fast.get("HIBANA_ACCEPT_SOFT_GATE")) == ("2:0.5", "0.25", "3:2.0")
+    assert (fast.get("HIBANA_MOE_KEEP"), fast.get("HIBANA_MOE_BUDGET")) == ("6", "24:128")
+    assert (fast.get("HIBANA_SPEC"), fast.get("HIBANA_SPEC_DEPTHS"), fast.get("HIBANA_SPEC_STEP_COST"), fast.get("HIBANA_SPEC_ADAPTIVE_BATCH")) == ("6", "2:5,4:4", "0.10", "8")
+    fast_cfg = EngineConfig.from_env(fast.engine_env(None))
+    assert fast_cfg.spec_adaptive_batch == 8
+    assert fast_cfg.nemochonk_lm_head == "w3" and fast_cfg.nemochonk_trunk == "fp8" and fast_cfg.draft_head == "w2" and fast_cfg.draft_head_rescore == 16
+    assert fast_cfg.w3_decode is False  # calibrated-only fallback when no W3 checkpoint is passed
+
+    tp_prof = resolve(env, "nemochonk", "throughput")
+    assert tp_prof.spec == 6 and tp_prof.get("HIBANA_MAX_BATCH") == "16"
+    assert tp_prof.get("HIBANA_W3_DECODE") == "1"
+    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:4,16:3"
+    assert tp_prof.get("HIBANA_SPEC_STEP_COST") == "0.10"
+    assert tp_prof.get("HIBANA_SPEC_ADAPTIVE_BATCH") == "16"
+    assert tp_prof.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
+    assert tp_prof.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
+    assert (ex.get("HIBANA_STABLE_NUMERICS"), fast.get("HIBANA_STABLE_NUMERICS"), tp_prof.get("HIBANA_STABLE_NUMERICS")) == ("1", "0", "0")
+    assert EngineConfig.from_env(ex.engine_env(None)).stable_numerics and not fast_cfg.stable_numerics
+
+    # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
+    capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})
+    assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:4"
+
+
+def test_muse_serves_its_dflash2_draft_exactly(env):
+    for profile in ("exact", "fast", "throughput"):
+        s = resolve(env, "muse", profile)
+        assert (s.target, s.port, s.proposer, s.get("HIBANA_SPEC")) == ("muse", 30012, "dflash2", "15")
+        assert s.get("HIBANA_KV_FORMAT") == ("sim-bf16" if profile == "exact" else "nvfp4")  # `exact` never rounds K/V
+        assert (s.get("HIBANA_VERIFY_STATE"), s.get("HIBANA_W3_DECODE")) == ("snapshots", "0")
+        assert s.get("HIBANA_ACCEPT_DEFAULT") == "off" and float(s.get("HIBANA_ACCEPT_SOFT")) == 0  # no lossy option
+    for wrong in ({"HIBANA_PROPOSER": "mtp"}, {"HIBANA_W3_DECODE": "1"}, {"HIBANA_DRAFT_PRECISION": "fp8"}, {"HIBANA_VERIFY_STATE": "reconstruct"}):
+        with pytest.raises(ValueError, match="Muse"):
+            resolve({**env, **wrong}, "muse")
+    with pytest.raises(ValueError, match="Spark"):
+        resolve(env, "muse", tp=2)

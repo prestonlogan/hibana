@@ -33,11 +33,25 @@ def accept_block(y: torch.Tensor, z: torch.Tensor, logits: torch.Tensor | None, 
     s = k + 1
     exact = y == z[:, :k]
     if logits is not None:
-        ly = logits.gather(-1, y.unsqueeze(-1)).squeeze(-1).float()
-        lmax = logits.max(-1).values.float()
-        rank = (logits > ly.unsqueeze(-1)).sum(-1).float()
-        relaxed = (rank < relax[0].unsqueeze(1)) & ((lmax - ly) <= relax[1].unsqueeze(1))
-        match = exact | relaxed
+        if (
+            y.is_cuda
+            and z.is_cuda
+            and logits.is_cuda
+            and relax.is_cuda
+            and logits.stride(-1) == 1
+            and logits.dtype in (torch.bfloat16, torch.float32)
+            and y.dtype == torch.int64
+            and z.dtype == torch.int64
+            and relax.dtype == torch.float32
+        ):
+            from hibana.kernels.accept_match import relaxed_accept_match
+            match = relaxed_accept_match(y, z, logits, relax)
+        else:
+            ly = logits.gather(-1, y.unsqueeze(-1)).squeeze(-1).float()
+            lmax = logits.max(-1).values.float()
+            rank = (logits > ly.unsqueeze(-1)).sum(-1).float()
+            relaxed = (rank < relax[0].unsqueeze(1)) & ((lmax - ly) <= relax[1].unsqueeze(1))
+            match = exact | relaxed
     else:
         match = exact
     prefix = torch.cumprod(match.to(torch.int64), dim=1)

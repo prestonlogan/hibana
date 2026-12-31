@@ -121,3 +121,21 @@ def test_compiled_gdn_norm_scalar_precision_and_graph(tokens):
         want = exact()
         graph.replay()
         assert_rounds_from(out, want, 128)
+
+
+@pytest.mark.parametrize('tokens,hv', [(1, 12), (16, 12), (64, 48)])
+@torch.inference_mode()
+def test_strided_gdn_norm_matches_contiguous_bitwise(tokens, hv):
+    from hibana.kernels.verify_norm import verify_gated_norm
+    torch.manual_seed(33)
+    head_dim = 128
+    value_dim = hv * head_dim
+    conv_dim = 2560
+    core = torch.randn(1, tokens, hv, head_dim, device='cuda', dtype=torch.bfloat16)
+    fused = torch.randn(tokens, conv_dim + value_dim, device='cuda', dtype=torch.bfloat16)
+    z_strided = fused[:, conv_dim:]
+    z_contig = z_strided.contiguous()
+    weight = torch.randn(head_dim, device='cuda', dtype=torch.bfloat16)
+    ref = verify_gated_norm(core, z_contig, weight, 1e-6, head_dim)
+    got = verify_gated_norm(core, z_strided, weight, 1e-6, head_dim)
+    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))

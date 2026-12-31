@@ -209,11 +209,9 @@ def generate(args) -> None:
 
 def build(args) -> None:
     from hibana import target as targets
-    from hibana.api.chat_template import ChatTemplate
-    from hibana.tokenizer import SnapshotTokenizer
     t = targets.get(args.target)
     snap = t.snapshot_dir()
-    tmpl, tok = ChatTemplate(snap, t.template_defaults), SnapshotTokenizer(snap)
+    tmpl, tok = t.chat_template(snap), t.tokenizer(snap)
     answers = [it for it in json.loads(args.answers.read_text())["items"] if (it["answer"] + it["reasoning"]).strip()]
     samples, pack, sources = [], [], []
 
@@ -233,7 +231,7 @@ def build(args) -> None:
         sources.append(_group(it["source"]))
     flush()
     out = {"version": VERSION, "target": t.name, "target_revision": t.model_revision,
-           "tokenizer_sha256": _sha256(snap / "tokenizer.json"), "answers_sha256": _sha256(args.answers),
+           "tokenizer_sha256": _sha256(snap / t.tokenizer_dir / "tokenizer.json"), "answers_sha256": _sha256(args.answers),
            "max_tokens": args.max_tokens, "samples": samples}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(out))
@@ -245,7 +243,7 @@ def load_samples(path: Path, target, limit: int = 0, max_tokens: int = 0) -> lis
     data = json.loads(Path(path).read_text())
     if data.get("version") != VERSION or data.get("target") != target.name:
         raise SystemExit(f"{path} is not a {VERSION} samples file for {target.name} (calibration_inputs build --target {target.name})")
-    if data["tokenizer_sha256"] != _sha256(target.snapshot_dir() / "tokenizer.json"):
+    if data["tokenizer_sha256"] != _sha256(target.snapshot_dir() / target.tokenizer_dir / "tokenizer.json"):
         raise SystemExit(f"{path} was tokenized with another {target.name} tokenizer")
     samples = [s["input_ids"] for s in data["samples"]][:limit or None]
     if not samples or any(not ids for ids in samples) or (max_tokens and any(len(ids) > max_tokens for ids in samples)):
@@ -272,7 +270,7 @@ def main():
     g.add_argument("--temperature", type=float, default=0.7)
     g.add_argument("--concurrency", type=int, default=16)
     b = sub.add_parser("build", help="render and tokenize the answers with the target's template")
-    b.add_argument("--target", required=True, help="qwen38, flashnext, nemotron or bolt")
+    b.add_argument("--target", required=True, help="qwen38, flashnext or nemotron")
     b.add_argument("--answers", type=Path, required=True)
     b.add_argument("--output", type=Path, required=True)
     b.add_argument("--max-tokens", type=int, default=4096, help="2048 for the 27B (its capture's limit)")

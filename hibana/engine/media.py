@@ -1,5 +1,5 @@
 """Images in a prompt, for targets with a vision encoder (`model.vision`: engine/contracts.VisionEncoder; Nemotron
-Super and Bolt: model/nemotron/vision.py).
+Super: model/nemotron/vision.py).
 
 The API expands each image into the encoder's placeholder tokens and gives them ids the vocabulary does not have:
 negative int32s drawn from the image's content (`placeholder_ids`). The prompt the engine stores, caches and
@@ -49,10 +49,16 @@ class Image:
     embeds: torch.Tensor | None = None  # [len(ids), hidden], from its encode until its span is prefilled
     encoded: torch.cuda.Event | None = None  # recorded on the side stream after the encode, until a prefill waits on it
     grid: tuple[int, int] | None = None  # (rows, cols) of its embeddings
+    image_break: int | None = None  # optional row-separator token id inserted between grid rows (Pixtral)
+
+    @property
+    def _has_breaks(self) -> bool:
+        return self.image_break is not None and self.grid is not None and self.grid[0] > 1 and self.grid[1] > 0
 
     @property
     def end(self) -> int:
-        return self.start + len(self.ids)
+        breaks = self.grid[0] - 1 if self._has_breaks else 0
+        return self.start + len(self.ids) + breaks
 
 
 def _open(raw: bytes):
@@ -125,14 +131,28 @@ def text_ids(ids: list[int], image_token: int) -> list[int]:
 
 
 def check(prompt_ids: list[int], media: tuple[Image, ...]) -> list[int]:
-    """`prompt_ids` with each image's span checked against its placeholder ids and zeroed (what remains must be
-    vocabulary ids); raises ValueError on a span that does not match or overlaps another."""
+    """`prompt_ids` with each image's span checked against its placeholder ids (and optional row breaks) and zeroed
+    (what remains must be vocabulary ids); raises ValueError on a span that does not match or overlaps another."""
     out = list(prompt_ids)
     covered = 0
     for image in sorted(media, key=lambda m: m.start):
-        if image.start < covered or out[image.start:image.end] != list(image.ids) or not image.ids:
+        if image.start < covered or not image.ids or image.end > len(out):
             raise ValueError("image placeholders do not match the prompt")
-        out[image.start:image.end] = [0] * len(image.ids)
+        if not image._has_breaks:
+            if out[image.start:image.end] != list(image.ids):
+                raise ValueError("image placeholders do not match the prompt")
+            out[image.start:image.end] = [0] * len(image.ids)
+        else:
+            rows, cols = image.grid
+            if rows * cols != len(image.ids):
+                raise ValueError("image placeholders do not match the prompt")
+            for r in range(rows):
+                row_start = image.start + r * (cols + 1)
+                if out[row_start:row_start + cols] != list(image.ids[r * cols:(r + 1) * cols]):
+                    raise ValueError("image placeholders do not match the prompt")
+                out[row_start:row_start + cols] = [0] * cols
+                if r < rows - 1 and out[row_start + cols] != image.image_break:
+                    raise ValueError("image placeholders do not match the prompt")
         covered = image.end
     return out
 
@@ -188,8 +208,18 @@ class Encoder:
                 torch.cuda.current_stream().wait_event(image.encoded)
                 image.embeds.record_stream(torch.cuda.current_stream())
                 image.encoded = None
-            out_rows += range(offset + a - start, offset + b - start)
-            pieces.append(image.embeds[a - image.start:b - image.start])
+            if not image._has_breaks:
+                out_rows += range(offset + a - start, offset + b - start)
+                pieces.append(image.embeds[a - image.start:b - image.start])
+            else:
+                rows, cols = image.grid
+                for r in range(rows):
+                    p0 = image.start + r * (cols + 1)
+                    p1 = p0 + cols
+                    ra, rb = max(p0, a), min(p1, b)
+                    if ra < rb:
+                        out_rows += range(offset + ra - start, offset + rb - start)
+                        pieces.append(image.embeds[r * cols + (ra - p0):r * cols + (rb - p0)])
             if b == image.end:
                 image.embeds = None
         return out_rows, pieces
