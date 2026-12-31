@@ -416,3 +416,10 @@ def test_w3_read_ahead_reads_only_files_inside_the_checkpoint(tmp_path):
     with pytest.raises(ValueError, match="directly inside the checkpoint"):
         copies.read_ahead(["layers.0.mixer.qkvz"], 1 << 30)
     assert copies.window is None and files._pending == {}
+
+
+def test_nemochonk_allocates_parameters_directly_on_its_device():
+    """Parameters and buffers are allocated on `device` directly rather than on CPU then moved."""
+    m = NemoChonk(target=NEMOCHONK, device="meta")
+    assert all(p.device.type == "meta" for p in m.parameters())
+    assert all(b.device.type == "meta" for b in m.buffers())
