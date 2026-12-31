@@ -307,6 +307,29 @@ def _digest(ids: list[int]) -> int:
     return int.from_bytes(hashlib.sha256(array("q", ids).tobytes()).digest()[:16], "little")
 
 
+def _prefix_ids(chain, tail: Header) -> list[int]:
+    """A stored prefix's token ids: its blocks' (`chain`, (header, size) from the root) then its tail's."""
+    ids = []
+    for header, _ in chain:
+        ids += header.tokens
+    ids += tail.tokens
+    return ids
+
+
+def _prefix_digest(chain, tail: Header, hashed: dict) -> int:
+    """`_digest(_prefix_ids(chain, tail))` without the list. `hashed` keeps the hash after each block by its key (a key
+    names its whole chain), so shared blocks hash once (1,590 stored prefixes, 439.8M tokens: 16-18 s -> 0.2 s)."""
+    i = len(chain)
+    while i and chain[i - 1][0].key not in hashed:
+        i -= 1
+    h = hashed[chain[i - 1][0].key].copy() if i else hashlib.sha256()
+    for header, _ in chain[i:]:
+        h.update(array("q", header.tokens))
+        hashed[header.key] = h.copy()
+    h.update(array("q", tail.tokens))
+    return int.from_bytes(h.digest()[:16], "little")
+
+
 def _path(anchor: Node):
     """(node, start, end) for each node from anchor up to the root's child; one depth walk gives every end."""
     n, e = anchor, anchor.depth
@@ -897,9 +920,10 @@ class SsdTier:
 
     def _window_keys(self, leaf: Node, ends: list[int]) -> list[tuple[int, int, bytes, list[int], bytes]]:
         """(end, start, parent hash, tokens, key) of the window objects ending at `ends` on leaf's path (in L1): keyed
-        like a tail, by the last whole block's hash and the tokens since it."""
+        like a tail, by the last whole block's hash and the tokens since it. A lone object ending on a block boundary
+        has none past its block: no span to read (`_span` of an empty range finds no node where one starts there)."""
         lo = ends[0] // self.block * self.block
-        tokens = self._span(leaf, lo, ends[-1])[0]
+        tokens = self._span(leaf, lo, ends[-1])[0] if ends[-1] > lo else []
         out = []
         for e in ends:
             whole = e // self.block * self.block
@@ -1646,7 +1670,8 @@ class SsdTier:
         """What a block stores a row of per token: the KV pool's layers (the sliding pool's are a tail's alone), its
         page aux rows, and the extra per-page tensors."""
         kvp = self.kv_pool
-        out = [(f"kv.{j}.{t}", pool) for j, lid in enumerate(kvp.layer_ids) for t, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid]))]
+        out = [(f"kv.{j}.{t}", pool) for j, lid in enumerate(kvp.layer_ids)
+               for t, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid])) if pool is not None]
         return out + [(f"paux.{name}", pool) for name, pool in kvp.page_aux.items()] + self.extra_pages
 
     def _window_targets(self):
@@ -1747,7 +1772,8 @@ class SsdTier:
         pool, and every window object of its window), and delete the blocks and
         window objects no tail reaches. Tensor parallel: list only the prefixes every
         rank stored, in the same order on every rank. Returns the number of
-        tails listed."""
+        tails listed. It builds one prefix's token ids at a time, for its insert: all at once would take 8 B a token
+        (3.28 GiB for 1,590 stored prefixes, 439.8M tokens), freed into a heap glibc cannot shrink below the tree."""
         blocks, wins, tails = {}, {}, []
         for header, size in self.store.scan():
             if not self._valid_layout(header):
@@ -1758,10 +1784,11 @@ class SsdTier:
                 wins[header.key] = (header, size)
             else:
                 tails.append((header, size))
-        candidates = []
+        root, hashed = self.store.root.hex(), {}
+        candidates = []  # (digest, chain, tail, size, windows): the headers, which hold the ids, not a list of them
         for tail, size in tails:
             chain, parent = [], tail.parent
-            while parent != self.store.root.hex():
+            while parent != root:
                 got = blocks.get(parent)
                 if got is None:
                     break
@@ -1769,25 +1796,25 @@ class SsdTier:
                 parent = got[0].parent
             else:
                 chain.reverse()
-                ids = [t for h, _ in chain for t in h.tokens] + tail.tokens
-                windows = self._stored_windows(ids, chain, wins)
-                if (windows is not None and [h.start for h, _ in chain] == list(range(0, len(chain) * self.block, self.block))
-                        and tail.start == len(chain) * self.block):
-                    candidates.append((_digest(ids), ids, chain, tail, size, windows))
+                if ([h.start for h, _ in chain] == list(range(0, len(chain) * self.block, self.block))
+                        and tail.start == len(chain) * self.block
+                        and (windows := self._stored_windows(chain, tail, wins)) is not None):
+                    candidates.append((_prefix_digest(chain, tail, hashed), chain, tail, size, windows))
                     continue
             self.store.delete("tail", tail.key)  # no restore can use an incomplete or misaligned chain, or a lost window
+        hashed.clear()  # free SHA-256 contexts before building the radix tree
         everywhere = set(self._held_by_all([c[0] for c in candidates]))
         for c in (c for c in candidates if c[0] not in everywhere):
-            self.store.delete("tail", c[3].key)  # another rank lacks it: no rank could restore it
+            self.store.delete("tail", c[2].key)  # another rank lacks it: no rank could restore it
         listing = sorted((c for c in candidates if c[0] in everywhere), key=lambda c: c[0])
-        sizes = iter(self._largest([s for _, _, chain, _, size, windows in listing
+        sizes = iter(self._largest([s for _, chain, _, size, windows in listing
                                     for s in [*(s for _, s in chain), size, *(s for _, _, s in windows)]]))
         kept, kept_windows = {}, {}  # key -> size
-        for _, ids, chain, tail, _, windows in listing:
+        for _, chain, tail, _, windows in listing:
             refs = {h.end: SsdRef(h.key, True, kept.setdefault(h.key, next(sizes))) for h, _ in chain}
             size = next(sizes)
             wrefs = {e: SsdRef(h.key, True, kept_windows.setdefault(h.key, next(sizes))) for e, h, _ in windows}
-            cache.insert_ssd_path(ids, refs, SsdRef(tail.key, True, size), wrefs)
+            cache.insert_ssd_path(_prefix_ids(chain, tail), refs, SsdRef(tail.key, True, size), wrefs)
             self.used += size
         self.used += sum(kept.values()) + sum(kept_windows.values())
         for key in blocks.keys() - kept.keys():
@@ -1797,16 +1824,18 @@ class SsdTier:
         self.prefixes = cache.ssd_prefixes()
         return len(listing)
 
-    def _stored_windows(self, ids: list[int], chain, wins: dict) -> list[tuple[int, Header, int]] | None:
-        """(end, header, size) of the stored window objects a tail at len(ids) reads, its blocks' headers `chain`;
+    def _stored_windows(self, chain, tail: Header, wins: dict) -> list[tuple[int, Header, int]] | None:
+        """(end, header, size) of the stored window objects a tail reads, its aligned blocks' headers `chain`;
         None when one is missing. Without a sliding pool, none."""
         if not self._window:
             return []
         out = []
-        for e in self._tail_window(len(ids))[1]:
+        for e in self._tail_window(tail.end)[1]:
             whole = e // self.block * self.block
-            parent = bytes.fromhex(chain[whole // self.block - 1][0].key) if whole else self.store.root
-            got = wins.get(window_hash(parent, ids[whole:e]).hex())
+            idx = whole // self.block
+            parent = bytes.fromhex(chain[idx - 1][0].key) if whole else self.store.root
+            src = chain[idx][0].tokens if idx < len(chain) else tail.tokens
+            got = wins.get(window_hash(parent, src[:e - whole]).hex())
             if got is None:
                 return None
             out.append((e, *got))

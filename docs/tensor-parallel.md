@@ -1,4 +1,4 @@
-# Tensor parallel: the 27B, Flash-Next, Qwen4, Nemotron and Bolt on 2 or 4 Sparks
+# Tensor parallel: the 27B, Flash-Next, Qwen4 and Nemotron on 2 or 4 Sparks
 
 ```bash
 uv run hibana serve 27b --tp 2         # rank 0 here (http://127.0.0.1:30001), rank 1 on the peer; --exact, --throughput
@@ -7,7 +7,7 @@ uv run hibana serve flashnext --tp 4   # four Sparks (HIBANA_TP_PEERS="host1,hos
 uv run hibana serve 27b --tp 4         # 27B on four Sparks the same way
 uv run hibana serve qwen4 --tp 4       # Qwen4 the same way (its DFlash2 drafter in exact and fast, MTP in throughput)
 uv run hibana serve nemotron --tp 4    # Nemotron Super in fast or throughput (its 3-bit experts split by expert)
-uv run hibana serve bolt --tp 4        # Bolt in every profile
+uv run hibana serve glm54 --tp 4       # GLM-5.4-NVFP4 on four Sparks (http://127.0.0.1:30010; add --https for TLS)
 uv run hibana status                   # chat, launch and verify work as on one Spark; --detach and stop too
 uv run hibana dev tp-comm --tp 4       # the RDMA all-reduce/all-gather against NCCL across 2 or 4 Sparks (--tp 2 default)
 uv run hibana dev tp-draft-head --tp 4 # the vocabulary-parallel draft head against the whole-vocabulary one
@@ -173,24 +173,23 @@ against 101 tok/s for one request, 324 against 167 for four; 90.9% against 88.8%
 
 `exact` serves on one Spark: its NVFP4 experts (the small-call kernel and b12x) are not split.
 
-## Bolt
+## GLM-5.4
 
-Bolt shares Nemotron's Mamba and attention blocks and splits them the same way; its packed projections
-(`model/bolt/linear.py`) shard by rows and by whole 32- or 256-value blocks along K (Q8_0, IQ2_XXS), NVFP4 as
-ModelOpt's. Each Puzzle MoE block keeps its own experts' range on each rank (every block's count, 240 to 496, divides
-by four); a routed pair naming another rank's expert goes to this rank's first expert at weight 0, so its IQ2 expert
-kernels (b12x, fp8) run unchanged on the local experts. The shared expert splits in whole 256-column IQ2 blocks
-(1536, 1280, 1280, 1280 of 5376 at TP=4). The router and latent projections stay whole; one all-reduce per block.
-The lm_head is vocabulary-parallel, and the LiLiCorr drafter's low-bit head copy holds a rank's rows, all-gathered.
+GLM-5.4-NVFP4 (`hibana/v1/models/glm54/`) serves on four DGX Sparks (`--tp 4` required, port
+`30010`) using the same TP=4 launcher (`HIBANA_TP_PEERS`), RoCE v1 ring, and Rank 0 HTTP/HTTPS server (`--https`,
+`--ssl-certfile`/`--ssl-keyfile`). Set `GLM54_ROOT` to the local per-Spark weights directory (each Spark holds its own
+~120 GiB slice and scatters shards over RoCE at startup, skipping the 474 GiB rsync). GLM-5.4 defaults
+`HIBANA_HOST_FLOOR_GIB=2` (memory guard at 1 GiB) to match its ~110 GiB resident footprint on 128 GB Sparks.
 
-Four Sparks against one (`fast`, greedy, 512 tokens; 4-task quick suite, 80 items each, paired): 154 against 95
-tok/s for one request, 261 against 171 for four; 90.0% against 88.1% (p 0.29). A seeded sampled request does not
-always repeat itself, on one Spark as on four (b12x's MoE is nondeterministic).
+`hibana serve glm54 --tp 4` selects the only serving profile, `exact`. It uses paired sparse MLA
+(`GLM54_PREFILL=paired`), packed shared experts (`GLM54_PREFILL_SHARED=1`), and adaptive DFlash2 verification
+with exact token acceptance. `GLM54_RDMA=fast` selects the ring reduction used by the two-stripe BF16 prefill
+path (`GLM54_PREFILL_FABRIC=both`, `GLM54_PREFILL_BF16=2`). Rounding can differ from the ordered reduction.
 
 ## Limits
 
 - The 27B with DFlash2, not MTP; Flash-Next with MTP (its DFlash2 serves on one Spark); Qwen4 with either;
-  Nemotron in `fast` and `throughput` (its `exact` serves on one Spark); Bolt in every profile; Inkling on one
+  Nemotron in `fast` and `throughput` (its `exact` serves on one Spark); Inkling on one
   Spark. A reduced
   draft vocabulary (`HIBANA_DRAFT_VOCAB`) is not served tensor-parallel.
 - A `--draft DIR` checkpoint is copied to the peer at the same path before the pair starts.

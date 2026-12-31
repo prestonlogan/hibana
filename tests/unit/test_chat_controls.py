@@ -176,7 +176,7 @@ def test_an_image_a_tool_returned_becomes_a_text_note():
                                  {'type': 'text', 'text': '[image omitted: this model reads text only and cannot see it]'}]
 
 
-@pytest.mark.parametrize('target,vocab', [('nemotron', 131072), ('bolt', 131072), ('qwen38', 248320)])
+@pytest.mark.parametrize('target,vocab', [('nemotron', 131072), ('qwen38', 248320)])
 def test_constraints_are_built_for_the_served_targets_vocabulary(monkeypatch, target, vocab):
     """The grammar's masks cover the served target's logits: a Nemotron mask sized for the 27B's 248,320 tokens failed
     every fill and left each constrained request unconstrained for its first token, then finished it."""

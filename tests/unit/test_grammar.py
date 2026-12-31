@@ -1,5 +1,6 @@
 """Constrained output: grammar masks for sampling and for a verify block of drafted tokens, and acceptance on
 masked logits. A small plain-text vocabulary stands in for Qwen's."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -55,6 +56,20 @@ def test_thinking_is_free_until_think_end(grammars):
     assert state.accept(ID['hmm']) and state.accept(ID['</think>'])
     state.fill(mask, 0)
     assert ID['hmm'] not in allowed(mask) and ID['{"'] in allowed(mask)
+
+
+@pytest.mark.parametrize('first', ['<think>', ' '])
+def test_an_open_start_may_open_a_thinking_block_first(grammars, first):
+    """A model that opens its thinking block itself (Mistral's [THINK]): the first token opens it or starts the grammar."""
+    state = GrammarState(replace(grammars.json_object(armed=False), think_start=ID['<think>']))
+    mask, walk = host_bitmask(1, V), host_bitmask(5, V)
+    state.fill_draft(ids('<think>', 'hmm', '</think>', '{"'), walk, 0)
+    assert allowed(walk, 1) == allowed(walk, 2) == set(range(V)) and ID['{"'] in allowed(walk, 3) and ID['hmm'] not in allowed(walk, 3)
+    state.fill(mask, 0)
+    assert allowed(mask) == allowed(walk, 0) and {ID['<think>'], ID['{"']} <= allowed(mask) and ID['hmm'] not in allowed(mask)
+    assert state.accept(ID[first]) and (first != '<think>' or state.accept(ID['hmm']) and state.accept(ID['</think>']))
+    state.fill(mask, 0)
+    assert ID['<think>'] not in allowed(mask) and ID['hmm'] not in allowed(mask)
 
 
 def test_draft_walk_masks_each_row_by_the_drafted_prefix_and_restores_the_state(grammars):
@@ -164,3 +179,56 @@ def test_whitespace_is_bounded_before_and_inside_the_json(grammars):
 def test_json_object_takes_any_object(grammars):
     state = GrammarState(grammars.json_object(armed=True))
     assert all(state.accept(t) for t in ids('{"', 'a', '":', ' ', '1', ',', ' ', '"', 'b', '":', ' ', '2', '}', '<|im_end|>'))
+
+
+def test_latin1_characters_followed_by_hex_digits_are_not_merged():
+    """Latin-1 chars (U+0080-U+00FF) before [0-9a-fA-F] must stay intact through EBNF compile and TP recompile."""
+    import json
+    import pickle
+
+    byte_vocab = [bytes([b]) for b in range(256)]
+    gm = Grammars(byte_vocab, 256, [0], None, byte_level=False)
+    values = [
+        "výdavkové",
+        "príjmové",
+        "über",
+        "café0",
+        "20 °C",
+        "\\xfda",
+        "\\\\xfda",
+        "\\výdavkové",
+        *(f"{chr(cp)}a" for cp in range(0x80, 0x100)),
+    ]
+    schema = {
+        "type": "object",
+        "properties": {"výdavkové": {"type": "string", "enum": values}},
+        "required": ["výdavkové"],
+        "additionalProperties": False,
+    }
+    constraint = gm.json_schema(schema, armed=True)
+    recompiled = gm.recompile(pickle.loads(pickle.dumps(constraint)))
+
+    for c in (constraint, recompiled):
+        for val in ("výdavkové", "über", "café0", "20 °C", "\\xfda", "\\\\xfda", "\\výdavkové", "\u0080a", "ÿa"):
+            state = GrammarState(c)
+            payload = json.dumps({"výdavkové": val}, ensure_ascii=False).encode("utf-8")
+            assert all(state.accept(b) for b in payload) and state.accept(0) and state.matcher.is_terminated()
+        # Garbled U+FDDA merge must be rejected.
+        bad_state = GrammarState(c)
+        bad_payload = '{"výdavkové": "v\ufddavkové"}'.encode("utf-8")
+        assert not all(bad_state.accept(b) for b in bad_payload)
+
+    # All 128 Latin-1 code points U+0080-U+00FF followed by a hex digit.
+    for cp in range(0x80, 0x100):
+        state = GrammarState(constraint)
+        payload = json.dumps({"výdavkové": f"{chr(cp)}a"}, ensure_ascii=False).encode("utf-8")
+        assert all(state.accept(b) for b in payload) and state.accept(0) and state.matcher.is_terminated()
+
+    # Qwen XML tool_call with Latin-1 + hex function and parameter names.
+    q_tools = [{"type": "function", "function": {
+        "name": "výdavkové",
+        "parameters": {"type": "object", "properties": {"café0": {"type": "string"}}},
+    }}]
+    tool_state = GrammarState(gm.tool_call(q_tools, "výdavkové", armed=True))
+    tool_payload = b"<tool_call>\n<function=v\xc3\xbddavkov\xc3\xa9>\n<parameter=caf\xc3\xa90>\nhi\n</parameter>\n</function>\n</tool_call>"
+    assert all(tool_state.accept(b) for b in tool_payload) and tool_state.accept(0) and tool_state.matcher.is_terminated()

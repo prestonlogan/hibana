@@ -21,8 +21,8 @@ DEV = torch.device("cuda")
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4"])
-def test_the_scan_matches_the_targets_softmax_per_page(fmt):
+@pytest.mark.parametrize("fmt, scale", [("bf16", 1.0), ("fp8", 1.0), ("nvfp4", 1.0), ("nvfp4", 3.87)])
+def test_the_scan_matches_the_targets_softmax_per_page(fmt, scale):
     """Each kept query attends the cached keys at or before its position; a page's mass is that softmax summed over its
     keys, heads and queries, the page the recent tokens start in counted up to them."""
     from hibana.kernels.hidraft_scan import page_mass
@@ -45,14 +45,14 @@ def test_the_scan_matches_the_targets_softmax_per_page(fmt):
         scales = scales[0].view(torch.uint8).view(stored.shape[0], kv, -1)
     blocks = max(-(-n // PAGE) for n in ends)
     mass = page_mass(queries, meta, torch.tensor(qpos, device=DEV), torch.cat(pages), stored if fmt != "fp8" else stored.view(torch.uint8),
-                     scales, fmt, blocks)
+                     scales, fmt, blocks, score_scale=scale)
     for i, (n, k) in enumerate(zip(ends, keys)):
         k = {"bf16": k, "fp8": k.to(torch.float8_e4m3fn).to(torch.bfloat16), "nvfp4": nvfp4_round(k)}[fmt].float()
         cut, ref = n - recent, torch.zeros(n, device=DEV)
         for row, position in enumerate(qpos[i]):
             if position >= 0:
                 q = queries[i + 1, row].float().view(kv, heads // kv, d)
-                ref[:position + 1] += torch.einsum("hgd,nhd->hgn", q, k[:position + 1]).mul(d ** -0.5).softmax(-1).sum((0, 1))
+                ref[:position + 1] += torch.einsum("hgd,nhd->hgn", q, k[:position + 1]).mul(scale * d ** -0.5).softmax(-1).sum((0, 1))
         ref = torch.nn.functional.pad(ref[:cut], (0, -cut % PAGE)).view(-1, PAGE).sum(-1)
         torch.testing.assert_close(mass[i, :len(ref)], ref, rtol=2e-2, atol=1e-4)
 
@@ -295,7 +295,7 @@ def test_selecting_verify_graph_exposes_queries_written_before_signal():
         max_context=16, max_batch=1, device=DEV, mrope=False, extras=Extras(), model=Model(),
         kv_pool=types.SimpleNamespace(nvfp4=False, pad_pages=lambda n: torch.zeros(n, dtype=torch.int32, device=DEV)),
         state_pool=None, target=types.SimpleNamespace(num_attention_heads=1),
-        attention=types.SimpleNamespace(paged_prefill=lambda *a, **kw: None),
+        attention=types.SimpleNamespace(paged_prefill=lambda *a, **kw: None, geometry=types.SimpleNamespace(use_flashinfer=True)),
     )
     spec = types.SimpleNamespace(
         ex=ex, device=DEV, k=1, inter_ssm=None, replay=None, conv_windows=None, aux_windows={},

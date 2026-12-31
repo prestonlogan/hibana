@@ -65,10 +65,10 @@ def nvfp4_linear(x: torch.Tensor, lin: Nvfp4Linear, prequantized: tuple[torch.Te
         m = x_fp4.shape[0]
         out_dtype = torch.bfloat16
     if (VERIFY_GEMM_ENABLED and FP4_GEMM_BACKEND == "cutlass" and out_dtype == torch.bfloat16
-            and verify_gemm.is_mlp(m, lin.out_features, lin.in_features)):
+            and verify_gemm.is_mlp(m, lin.out_features, lin.in_features, x_fp4.device)):
         return verify_gemm.fp4_mlp(x_fp4, x_sf, lin)
     if FP4_GEMM_BACKEND == "cutlass" and out_dtype == torch.bfloat16:
-        chosen = prefill_gemm.tactic(m, lin.out_features, lin.in_features)
+        chosen = prefill_gemm.tactic(m, lin.out_features, lin.in_features, x_fp4.device)
         if chosen is not None:
             return prefill_gemm.fp4_gemm(x_fp4, x_sf, lin, chosen)
     out = _mm_fp4(

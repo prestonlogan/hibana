@@ -6,7 +6,6 @@ the Triton kernel of `inkling_attention`, re-exported here.
 from __future__ import annotations
 
 import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,12 +21,12 @@ QKV_ROWS = 24  # rows `qkv` takes (from GEMV_ROWS + 1)
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_inkling_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+    return load(name=f"hibana_inkling_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
 def mix(states: torch.Tensor, count: int, partial: torch.Tensor, queries: torch.Tensor, outputs: int, weight: torch.Tensor,

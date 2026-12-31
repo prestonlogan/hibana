@@ -47,6 +47,9 @@ class KvPool:
                 raise ValueError("the NVFP4 KV pool has one token a page")
             dtype = torch.uint8
         self.target = target or DEFAULT_TARGET
+        packed = self.target.kv_row_bytes  # a token's K and V in one uint8 row of `k`: `v` holds None
+        if packed:
+            dtype = torch.uint8
         self.num_pages = num_pages
         self.page_size = page_size
         self.device = device
@@ -57,16 +60,19 @@ class KvPool:
         self.padding_rows = padding_rows
         self.padding_pages = torch.arange(num_pages, num_pages + padding_rows, dtype=torch.int32, device=device)
         if window_pages:
-            if nvfp4 or page_size != 1 or not self.target.window_layer_ids:
+            own = self.target.window_kv_bf16  # its format is the target's, whatever the full layers'
+            if (nvfp4 and not own) or page_size != 1 or not self.target.window_layer_ids:
                 raise ValueError("a sliding pool needs sliding-window layers, FP8 or BF16 pages and one token a page")
             window = [i for i in layer_ids if i in self.target.window_layer_ids]
             self.sliding = SlidingPool(window_pages, num_pages, self.target.sliding_window, window, device, self.num_kv_heads,
-                                       self.head_dim, dtype, padding_rows, rounding)
+                                       self.head_dim, torch.bfloat16 if own else dtype, padding_rows, None if own else rounding)
             layer_ids = [i for i in layer_ids if i not in self.sliding.layers]
         self.layer_ids = layer_ids
         shape = (num_pages + padding_rows, page_size, self.num_kv_heads, self.head_dim // 2 if nvfp4 else self.head_dim)
+        if packed:
+            shape = (*shape[:2], 1, packed)
         self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
-        self.v = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
+        self.v = {i: None if packed else torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
         # Per-page rows that belong to a token like its K/V and travel with the page
         # through the prefix cache and the SSD tier (Flash-Next's
         # sparse-attention index keys). Registered by the model before pools are shared.
@@ -88,8 +94,7 @@ class KvPool:
     @property
     def row_bytes(self) -> int:
         """Bytes one token holds: K and V of every layer plus its page aux rows."""
-        first = self.k[self.layer_ids[0]]
-        kv = 2 * len(self.layer_ids) * first[0].numel() * first.element_size()  # a page's rows (NVFP4: packed codes)
+        kv = sum(t[0].numel() * t.element_size() for pool in (self.k, self.v) for t in pool.values() if t is not None)
         return kv + sum(t[0].numel() * t.element_size() for t in self.page_aux.values())
 
     @property

@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from hibana.hardware.gb10 import sm120
 from hibana.kernels.flashnext_fused import _or
 from triton.language.extra import libdevice
 
@@ -393,6 +394,8 @@ class NemotronMoe:
         self.budget = cfg.moe_budget if self.keep else 0
         self.per_request = cfg.moe_budget_per_request
 
+        # the small-call kernels (`small`) use SM120's block-scaled MMA: on Thor every call takes `route` and `routed`
+        self.small_rows = self.SMALL_ROWS if sm120(device.index) else 0
         self.w3 = w3
         if w3 is not None:
             import dataclasses
@@ -410,7 +413,7 @@ class NemotronMoe:
             su, sd = self.shared_up, self.shared_down
             self.small_scales = [one(0.0), one(0.0), one(0.0), one(0.0), one(su.alpha), one(sd.alpha),
                                  one(su.input_scale_inv), one(sd.input_scale_inv)]
-            self._small = self._small_weights()
+            self._small = self._small_weights() if self.small_rows else None
             return
         if split:
             raise ValueError("Nemotron's NVFP4 experts serve on one Spark: tensor parallel serves the 3-bit experts "
@@ -431,10 +434,13 @@ class NemotronMoe:
         self.small_scales = [self.quant_scales[2].float().contiguous(), self.quant_scales[5].float().contiguous(),
                              one(self.quant_scales[0]), one(self.quant_scales[3]), one(su.alpha), one(sd.alpha),
                              one(su.input_scale_inv), one(sd.input_scale_inv)]
-        # calls past SMALL_ROWS rows: FlashInfer's b12x MoE on the same tensors
-        from hibana.kernels.b12x_moe import B12xExperts
-        self.b12x = B12xExperts(self.w1, self.s1, nv["g1"], in1, self.w2, self.s2, nv["g2"], in2, self.routed_scaling)
-        self._small = self._small_weights()
+        # calls past SMALL_ROWS rows: FlashInfer's b12x MoE on the same tensors on GB10; b12x is SM120 CuTe, so Thor
+        # runs its CUTLASS MoE (`routed`) on them
+        self.b12x = None
+        if sm120(device.index):
+            from hibana.kernels.b12x_moe import B12xExperts
+            self.b12x = B12xExperts(self.w1, self.s1, nv["g1"], in1, self.w2, self.s2, nv["g2"], in2, self.routed_scaling)
+        self._small = self._small_weights() if self.small_rows else None
 
     def small_weights(self) -> list[torch.Tensor]:
         """The tensors `kernels/nemotron_moe.py` reads, in its order."""
@@ -497,7 +503,15 @@ class NemotronMoe:
         if self.w3 is not None:
             from hibana.kernels.w3_moe import w3_moe
             return w3_moe(self.w3, latent, ids, weights)
-        return self.b12x(latent, ids, weights)
+        if self.b12x is not None:
+            return self.b12x(latent, ids, weights)
+        from flashinfer.fused_moe import ActivationType, cutlass_fused_moe
+        routed = cutlass_fused_moe(
+            input=latent, token_selected_experts=ids, token_final_scales=weights,
+            fc1_expert_weights=self.w1.view(torch.long), fc2_expert_weights=self.w2.view(torch.long),
+            output_dtype=torch.bfloat16, quant_scales=self.quant_scales, activation_type=ActivationType.Relu2,
+            use_fused_finalize=False)  # the fused finalize's atomics are run-to-run nondeterministic
+        return routed[0] if isinstance(routed, (list, tuple)) else routed
 
     def small(self, x: torch.Tensor, ctx) -> torch.Tensor:
         """The block through `kernels/nemotron_moe.py` (at most SMALL_ROWS rows): the router kernel also routes and
@@ -527,7 +541,7 @@ class NemotronMoe:
         """Post-norm rows x [M, H] BF16 -> the block's mixer output [M, H] BF16 (the residual add is the caller's).
         `x_q`: the mixers' common signature; this block reads BF16 x."""
         x = x.contiguous()
-        if x.shape[0] <= self.SMALL_ROWS:
+        if x.shape[0] <= self.small_rows:
             return self.small(x, ctx)
         fused = torch.mm(x, self.gate_fc1.T, out_dtype=torch.float32)  # [M, E + L]
         ids, weights, latent = self.route(fused, ctx)

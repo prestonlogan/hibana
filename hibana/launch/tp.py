@@ -114,10 +114,45 @@ def remote_path(local: Path, remote_home: Path) -> Path:
         return local
 
 
+def _resolve_peer_addr(peer_spec: str) -> str:
+    """Resolve an SSH host alias or DNS name to an IP address suitable for `ip route get`."""
+    import ipaddress
+    import socket
+
+    host = _host_of(peer_spec)
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    resolved = host
+    try:
+        ssh_cfg = subprocess.run(["ssh", "-G", peer_spec], capture_output=True, text=True, timeout=5)
+        if ssh_cfg.returncode == 0:
+            for line in ssh_cfg.stdout.splitlines():
+                if line.startswith("hostname "):
+                    resolved = line.split(None, 1)[1].strip()
+                    break
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        ipaddress.ip_address(resolved)
+        return resolved
+    except ValueError:
+        pass
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            return socket.getaddrinfo(resolved, None, family)[0][4][0]
+        except OSError:
+            continue
+    return resolved
+
+
 def link(peer_hosts: str | list[str]) -> tuple[str, str]:
     """(where the ranks meet, the network device NCCL uses) for the route to the peer(s)."""
     hosts = [peer_hosts] if isinstance(peer_hosts, str) else list(peer_hosts)
-    route = subprocess.run(["ip", "-o", "route", "get", _host_of(hosts[0])], capture_output=True, text=True, check=True).stdout.split()
+    target_ip = _resolve_peer_addr(hosts[0])
+    route = subprocess.run(["ip", "-o", "route", "get", target_ip], capture_output=True, text=True, check=True).stdout.split()
     return f"{route[route.index('src') + 1]}:{TP_PORT}", route[route.index("dev") + 1]
 
 
@@ -149,7 +184,14 @@ def setup(s: Settings, peer_host: str, w3: Path | None, log=print, models: bool 
     rhome = remote_home if remote_home is not None else peer_home(peer_host)
     rcheckout = remote_path(CHECKOUT, rhome)
     rvenv = remote_path(Path(sys.prefix), rhome)
-    uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    local_uv = Path.home() / ".local" / "bin" / "uv"
+    found_uv = shutil.which("uv")
+    if local_uv.is_file():
+        uv = str(local_uv)
+    elif found_uv and not found_uv.startswith("/snap/"):
+        uv = found_uv
+    else:
+        uv = str(local_uv)
     if ssh(peer_host, "test -x ~/.local/bin/uv || command -v uv", capture_output=True).returncode:
         ssh(peer_host, "mkdir -p ~/.local/bin", check=True)
         run(["scp", "-q", uv, f"{peer_host}:.local/bin/uv"])
@@ -164,15 +206,18 @@ def setup(s: Settings, peer_host: str, w3: Path | None, log=print, models: bool 
     if not models:
         return
     copies: list[Path] = []
-    for cache, repo, revision in pinned_snapshots(s):
-        snap = snapshot_dir(cache, repo, revision)
-        if snap is not None:
-            copies.append(snap.parents[1])  # models--<repo>, into its cache root
+    # GLM-5.4 stages per-Spark ~120 GiB slices locally (GLM54_ROOT) and scatters over RoCE; skip 474 GiB snapshot rsync.
+    if not (s.target == "glm54" and s.get("GLM54_ROOT")):
+        for cache, repo, revision in pinned_snapshots(s):
+            snap = snapshot_dir(cache, repo, revision)
+            if snap is not None:
+                copies.append(snap.parents[1])  # models--<repo>, into its cache root
     if s.draft_dir is not None:
         copies.append(s.draft_dir)
     if w3 is not None:  # the served checkpoint only: w3-checkpoints/ also holds other targets' and older calibrations
         copies.append(w3)
-    copy(peer_host, copies, log, remote_home=rhome)
+    if copies:
+        copy(peer_host, copies, log, remote_home=rhome)
     for d in (s.traces, s.ssd):
         if d is not None:
             ssh(peer_host, f"mkdir -p {shlex.quote(str(remote_path(d, rhome)))}", check=True)
@@ -201,7 +246,8 @@ def _is_roce_netdev(device: str) -> bool:
 def rank_env(s: Settings, w3: Path | None, device: str, tp: int = 2) -> dict[str, str]:
     venv_bin = str(Path(sys.prefix) / "bin")
     env = {**s.engine_env(w3), "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false",
-           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "CUDA_HOME": "/usr/local/cuda", "NCCL_SOCKET_IFNAME": device,
+           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "CUDA_HOME": "/usr/local/cuda",
+           "NCCL_SOCKET_IFNAME": device, "GLOO_SOCKET_IFNAME": device,
            "PATH": f"{venv_bin}:/usr/local/cuda/bin:/usr/bin:/bin", "PYTHONUNBUFFERED": "1"}
     env.setdefault("HIBANA_TP_ALLREDUCE", "rdma")
     for key in ("NCCL_IB_DISABLE", "NCCL_IB_HCA", "NCCL_IB_GID_INDEX", "NCCL_ALGO", "NCCL_DEBUG"):
@@ -249,7 +295,7 @@ class Group:
                 self.remotes.append(proc)
             # The engine's settings are exactly the resolved ones (`rank_env`), as on one Spark (`run.install_env`): none of
             # the caller's HIBANA_* settings, e.g. HIBANA_TRACES=off, which the engine would read as a trace directory.
-            base = {k: v for k, v in os.environ.items() if not k.startswith(("HIBANA_", "SHARAR_"))}
+            base = {k: v for k, v in os.environ.items() if not k.startswith(("HIBANA_", "SHARAR_", "GLM54_"))}
             self.rank0 = subprocess.Popen(self.command(0), env={**base, **self.env}, cwd=CHECKOUT)
         finally:
             signal.signal(signal.SIGINT, previous)

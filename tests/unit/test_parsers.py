@@ -147,3 +147,67 @@ def test_inkling_another_roles_message_ends_the_turn():
            "<|end_message|><|message_model|><|content_text|>not the model's")
     p.finish()
     assert p.content == "Hi." and p.reasoning == ""
+
+
+MUSE_TURN = (" to=self<|message|>Need both.<|eom|><|start|>assistant to=commentary<|message|>Checking a < b.<|eom|>"
+             '<|start|>assistant to=search<|message|><atem:function_calls>\n<atem:invoke name="search">\n'
+             '<atem:parameter name="query">if (a < b) &amp;\n< |x|></atem:parameter>\n<atem:parameter name="limit">3</atem:parameter>\n'
+             "</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search<|message|><atem:function_calls>\n"
+             '<atem:invoke name="search">\n</atem:invoke>\n</atem:function_calls><|eot|>')
+
+
+def muse_markers(turn):
+    """`turn` with its control tokens as the chat endpoints decode them."""
+    from hibana.api.parsers.muse import MARKERS
+    for token, marker in MARKERS.items():
+        turn = turn.replace(token, marker)
+    return turn
+
+
+@pytest.mark.parametrize("step", [1, 3, 7, 1000])
+def test_muse_turn_splits_by_recipient_at_any_chunking(step):
+    """Muse Glimmer names each message's recipient: self is reasoning, commentary and user are content, and each tool
+    message's call is cast by the tool's schema, its value kept verbatim but for the template's broken "<|"."""
+    from hibana.api.parsers.muse import MuseParser
+    p = MuseParser(tools=True)
+    turn = muse_markers(MUSE_TURN)
+    deltas = [p.feed(turn[i:i + step]) for i in range(0, len(turn), step)] + [p.finish()]
+    assert "".join(r for r, _ in deltas) == p.reasoning == "Need both."
+    assert "".join(c for _, c in deltas) == p.content
+    tools = [{"function": {"name": "search", "parameters": {"properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}}}]
+    content, calls = parse_tool_calls(p.content, tools)
+    assert content == "Checking a < b."
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [{"query": "if (a < b) &amp;\n<|x|>", "limit": 3}, {}]
+
+
+def test_muse_call_cut_off_stays_in_the_content():
+    from hibana.api.parsers.muse import MuseParser
+    p = MuseParser(tools=True)
+    body = '<atem:function_calls>\n<atem:invoke name="search">\n<atem:parameter name="query">a'
+    p.feed(muse_markers(" to=search<|message|>") + body)
+    p.finish()
+    assert parse_tool_calls(p.content, None) == (body, [])
+
+
+@pytest.mark.parametrize("step", [1, 3, 1000])
+def test_muse_control_tokens_written_as_text_are_content(tmp_path, step):
+    """The same characters in ordinary tokens neither end a message nor open one; only the control tokens do."""
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+
+    from hibana.api.detok import Detokenizer
+    from hibana.api.parsers.muse import MARKERS, MuseParser
+    from hibana.tokenizer import SnapshotTokenizer
+    raw = Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}, []))
+    raw.pre_tokenizer, raw.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+    raw.add_special_tokens([AddedToken(t, special=True) for t in MARKERS])
+    raw.save(str(tmp_path / "tokenizer.json"))
+    tok = SnapshotTokenizer(tmp_path)
+    literal = "Text: " + " ".join(MARKERS) + " <|other|> <"
+    text = [i for c in literal for i in tok.encode(c)]
+    ids = [*tok.encode(" to=self<|message|>"), *text, *tok.encode("<|eom|><|start|>assistant to=user<|message|>"), *text,
+           *tok.encode("<|eot|>")]
+    detok, p = Detokenizer(tok.with_markers(MARKERS), skip_special=False), MuseParser()
+    for n in [*range(step, len(ids), step), len(ids)]:
+        p.feed(detok.update(ids[:n]))
+    p.finish()
+    assert (p.reasoning, p.content) == (literal, literal)

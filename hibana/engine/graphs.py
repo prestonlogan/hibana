@@ -42,6 +42,46 @@ def check_context_capacity(counts: list[int], capacity: int) -> None:
         raise ValueError(f"KV lengths {counts} exceed graph capacity {capacity}")
 
 
+class PinnedIndptrRing:
+    """Event-guarded ring of pinned int32 host buffers for zero-sync indptr H2D staging."""
+
+    def __init__(self, max_len: int, slots: int = 8):
+        cuda = torch.cuda.is_available()
+        with torch.inference_mode(False):
+            self._bufs = [torch.zeros(max(2, max_len), dtype=torch.int32, pin_memory=cuda) for _ in range(slots)]
+        self._events = [torch.cuda.Event() for _ in range(slots)] if cuda else []
+        self._in_use = [False] * slots
+        self._next = 0
+
+    def copy_counts(self, dst: torch.Tensor, counts: list[int]) -> None:
+        n = len(counts) + 1
+        if not dst.is_cuda:
+            acc = 0
+            vals = [0]
+            for c in counts:
+                acc += c
+                vals.append(acc)
+            dst[:n].copy_(torch.tensor(vals, dtype=torch.int32))
+            return
+        idx = self._next
+        self._next = (idx + 1) % len(self._bufs)
+        if self._in_use[idx] and not self._events[idx].query():
+            self._events[idx].synchronize()
+        buf = self._bufs[idx]
+        if buf.shape[0] < n:
+            with torch.inference_mode(False):
+                buf = self._bufs[idx] = torch.zeros(n, dtype=torch.int32, pin_memory=True)
+        view = buf.numpy()
+        acc = 0
+        view[0] = 0
+        for i, c in enumerate(counts, 1):
+            acc += c
+            view[i] = acc
+        dst[:n].copy_(buf[:n], non_blocking=True)
+        self._events[idx].record()
+        self._in_use[idx] = True
+
+
 class DecodeGraphs:
     def __init__(self, executor):
         self.ex = executor
@@ -52,8 +92,14 @@ class DecodeGraphs:
         self.variants = graph_variants(executor)
         self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
         self._static: dict[int, dict] = {}
-        self._wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper] = {}
-        self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
+        self._wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper | None] = {}
+        self._ws = (torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
+                    if executor.attention.geometry.use_flashinfer else None)
+        self._indptr_ring = (
+            PinnedIndptrRing(max(self.sizes) + 1)
+            if (not executor.attention.geometry.use_flashinfer and self.device.type == "cuda")
+            else None
+        )
 
     def _make_static(self, b: int) -> dict:
         d = self.device
@@ -75,8 +121,18 @@ class DecodeGraphs:
     def _plan(self, b: int, counts: list[int], pages: list[torch.Tensor]) -> None:
         check_context_capacity(counts, self.max_context)
         st = self._static[b]
+        if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
+            indices = pages[0] if len(pages) == 1 else torch.cat(pages)
+            ring = getattr(self, "_indptr_ring", None)
+            if ring is not None:
+                ring.copy_counts(st["indptr"], counts)
+            else:
+                indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
+                st["indptr"].copy_(indptr, non_blocking=True)
+            st["indices"][:indices.shape[0]].copy_(indices)
+            return
         indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)  # host: no sync in plan()
-        indices = torch.cat(pages)
+        indices = pages[0] if len(pages) == 1 else torch.cat(pages)
         self.ex.attention.decode(self._wrappers[b], indptr, indices, st["last_page_len_host"], guard=False)  # graph-bound buffers
 
     def _ctx(self, b: int, variant: str = "dense") -> ForwardContext:
@@ -96,6 +152,8 @@ class DecodeGraphs:
         )
         if variant == "selecting":
             ctx = dataclasses.replace(ctx, extras=self.ex.extras.selecting(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
+        elif not self.ex.attention.geometry.use_flashinfer:
+            ctx = dataclasses.replace(ctx, extras=self.ex.extras.dense(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
         return ctx
 
     def capture(self, log=print) -> None:
@@ -111,7 +169,7 @@ class DecodeGraphs:
                 paged_kv_indptr_buffer=st["indptr"],
                 paged_kv_indices_buffer=st["indices"],
                 paged_kv_last_page_len_buffer=st["last_page_len"],
-            )
+            ) if self._ws is not None else None
             # Dummy rows: slot 0, one page (page 0). Position 0 keeps rope in range.
             dummy_pages = [torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(b)]
             self._plan(b, [1] * b, dummy_pages)

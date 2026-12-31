@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare separate and fused Mamba prefill cores through their public entry point.
 
-Example: python -m profiling.mamba_prefill --snapshot /cache/hub/models--nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB/snapshots/cf2effc5c4b794ee9fb8d34eab3d1d65ce64142f
+Example: python -m profiling.mamba_prefill --snapshot /cache/hub/models--nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4/snapshots/6aae0d6d0285e561bbb72efa10ba1425d41ebddc
 Use --random without weights. GPU timing reuses CUDA graphs; direct-call wall
 timing also includes allocations and Python dispatch. Projection GEMMs and plan
 construction are excluded. Run with exclusive GPU access.

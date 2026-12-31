@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,12 +14,8 @@ MAX_ROWS = 16
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
-
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
-    revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_nvfp4_tc_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+    from hibana.kernels.builds import load_cuda_extension
+    return load_cuda_extension("hibana_nvfp4_tc", _SRC, extra_cuda_cflags=["-O3"])
 
 
 def pack_weight_mma(weight: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:

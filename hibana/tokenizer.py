@@ -33,12 +33,18 @@ class SnapshotTokenizer:
 
     def without_specials(self, ids: set[int]) -> SnapshotTokenizer:
         """This tokenizer with the added tokens `ids` matched in text no more: their strings encode as text."""
+        # Random, since the renamed entry still matches: a request that knew it could write the hidden token.
+        return self._renamed(lambda t: f"\x00hibana-unmatched-{secrets.token_hex(16)}\x00" if t["id"] in ids else t["content"])
+
+    def with_markers(self, markers: dict[str, str]) -> SnapshotTokenizer:
+        """This tokenizer with each added token of `markers` decoding as its marker, so that a reply parser tells the
+        token from the same characters written as text."""
+        return self._renamed(lambda t: markers.get(t["content"], t["content"]))
+
+    def _renamed(self, content) -> SnapshotTokenizer:
         spec = json.loads(self._tok.to_str())
-        # keep each entry, with content no text holds: dropping one renumbers the added tokens after it. Random, since
-        # the renamed entry still matches: a request that knew it could write the hidden token.
-        for t in spec["added_tokens"]:
-            if t["id"] in ids:
-                t["content"] = f"\x00hibana-unmatched-{secrets.token_hex(16)}\x00"
+        for t in spec["added_tokens"]:  # keep each entry: dropping one renumbers the added tokens after it
+            t["content"] = content(t)
         out = SnapshotTokenizer.__new__(SnapshotTokenizer)
         out._tok = Tokenizer.from_str(json.dumps(spec))
         return out

@@ -133,10 +133,10 @@ def full_layers(target):
     if target.family == 'inkling':
         from hibana.model.inkling import config as c
         return [visit for visit, (layer, _) in enumerate(c.VISITS) if layer not in c.LOCAL_LAYERS]
-    return list(target.attention_layer_ids)
+    return [layer for layer in target.attention_layer_ids if layer not in target.window_layer_ids]
 
 
-PAGE_TARGETS = ('qwen38', 'flashnext', 'inkling')  # targets that return their attention queries (FeatureRequest.queries)
+PAGE_TARGETS = ('qwen38', 'flashnext', 'inkling', 'muse')  # targets that return their attention queries (FeatureRequest.queries)
 
 
 def hidraft_unusable(draft_cfg, target, ssd_dir, cuda):
@@ -150,7 +150,7 @@ def hidraft_unusable(draft_cfg, target, ssd_dir, cuda):
     if not cuda:
         return 'the GPU kernels'
     if target.family not in PAGE_TARGETS:
-        return 'a target that returns its attention queries (FeatureRequest.queries): the 27B, Flash-Next or Inkling'
+        return 'a target that returns its attention queries (FeatureRequest.queries): the 27B, Flash-Next, Inkling or Muse Glimmer'
     from hibana.cache.ssd_store import memory_backed
     if (fs := memory_backed(ssd_dir)) is not None:
         return f'HIBANA_SSD_DIR on the NVMe ({ssd_dir} is on {fs})'
@@ -172,6 +172,7 @@ class ParallelProposer:
     final_norm = False  # the draft also reads the target's final norm rows (set from the model)
     pages = False  # HIBANA_HIDRAFT: past its window a draft reads the pages the target attends to most
     store = kv_pool = None
+    score_scale = 1.0  # the target's factor on its attention scores (`Target.score_scale`), as the page scan applies it
     picks = None  # feature-window handle of a snapshot -> the pick of the request that left it: a resume reads it ahead
     page_drafts = window_drafts = 0  # drafts past the budget that read picked pages / still the window
     page_seconds = scan_seconds = 0.0  # the engine thread in `_page_histories`, and of that waiting for the scans
@@ -263,6 +264,7 @@ class ParallelProposer:
             raise ValueError(f"HIBANA_HIDRAFT_BUDGET={self.budget} must hold HIBANA_HIDRAFT_RECENT={self.recent} (at least {PAGE}) and "
                              f"fit the draft's {self.window}-token window less one")
         self.pick_pages = -(-(self.budget - self.recent) // PAGE)  # the most a pick holds (its last one may be cut)
+        self.score_scale = served.score_scale
         full = full_layers(served)
         self.pick_layer = full[len(full) // 2] if cfg.hidraft_pick_layer < 0 else cfg.hidraft_pick_layer
         if self.pick_layer not in full:
@@ -523,6 +525,8 @@ class ParallelProposer:
         if served.family == 'inkling':
             from hibana.model.inkling import config as c
             attention = target.layers[c.VISITS[self.pick_layer][0]].attn
+        elif served.family == 'muse':
+            attention = target.layers[self.pick_layer].attn
         else:
             attention = next(layer.mixer for layer in target.layers if layer.index == self.pick_layer)
         attention.signal = lambda: self.stamp_seen.copy_(self.stamp_next)
@@ -565,7 +569,7 @@ class ParallelProposer:
                                  np.cumsum([0] + ends[:-1]).tolist(), *zip(*(state.qpos for _, state in picking))], device=device)
             pages = torch.cat([kv_pages[i][:end] for (i, _), end in zip(picking, ends)]).contiguous()
             mass = page_mass(self.tq, meta[:4], meta[4:].T.contiguous(), pages, *self._keys(), self.key_format,
-                             max(-(-end // PAGE) for end in ends)).cpu().numpy()
+                             max(-(-end // PAGE) for end in ends), score_scale=self.score_scale).cpu().numpy()
         scanned = time.perf_counter()
         self.store.poll()
         for ((_, state), row), end in zip(zip(picking, mass), ends):
@@ -677,7 +681,8 @@ class ParallelProposer:
                              np.cumsum([0] + ends[:-1]).tolist(), *zip(*(state.qpos for _, state in picking))],
                             dtype=torch.int64, pin_memory=True).to(device, non_blocking=True)
         pages = torch.cat([req.pages[:end] for (req, _), end in zip(picking, ends)]) if len(picking) > 1 else picking[0][0].pages[:ends[0]]
-        mass = page_mass(self.tq, meta[:4], meta[4:].T.contiguous(), pages.contiguous(), *self._keys(), self.key_format, blocks)
+        mass = page_mass(self.tq, meta[:4], meta[4:].T.contiguous(), pages.contiguous(), *self._keys(), self.key_format, blocks,
+                         score_scale=self.score_scale)
         # tensor-parallel ranks each scored their own heads: the sum, so every rank picks the same pages
         mass = all_reduce(mass).cpu().numpy()
         agreed = None

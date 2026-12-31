@@ -19,7 +19,7 @@ from hibana.launch.settings import config_file
 
 # What the service inherits from the caller, as a foreground serve would: settings, the model cache, the GPU and the
 # caches and scratch space of the kernel compilers (Triton, Inductor, CUDA, FlashInfer); not the login session's rest.
-FORWARDED = ("HIBANA_", "HF_", "CUDA_", "NCCL_", "TRITON_", "TORCH", "PYTORCH_", "FLASHINFER_", "TOKENIZERS_")
+FORWARDED = ("HIBANA_", "GLM54_", "HF_", "CUDA_", "NCCL_", "TRITON_", "TORCH", "PYTORCH_", "FLASHINFER_", "TOKENIZERS_")
 FORWARDED_NAMES = ("XDG_CACHE_HOME", "TMPDIR", "LD_LIBRARY_PATH")
 MILESTONES = ("loading", "  weights loaded", "  w3: ", "  captured verify graph for batch", "  warmup done", "serving on",
               "downloading", "fetching", "[rank 1]   weights loaded")

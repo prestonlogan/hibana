@@ -45,7 +45,9 @@ def test_what_is_allocated_after_the_pools_comes_off_the_plan(monkeypatch):
     after = Ledger(start_available=90 * GIB).plan(max_running=4, context_len=32768, future_bytes=6 * GIB)
     pages_and_slots = lambda p: p.kv_tokens * DEFAULT_TARGET.kv_bytes_per_token + p.state_slots * DEFAULT_TARGET.state_bytes_per_slot  # noqa: E731
     assert after.after_pools_bytes == 6 * GIB
-    assert 5.9 * GIB / ledger_mod.POOL_COST < pages_and_slots(bare) - pages_and_slots(after) <= 6 * GIB / ledger_mod.POOL_COST
+    # what the slots leave goes to whole KV tokens, so the two plans' leftovers differ by up to one token's bytes
+    slack = DEFAULT_TARGET.kv_bytes_per_token
+    assert 5.9 * GIB / ledger_mod.POOL_COST < pages_and_slots(bare) - pages_and_slots(after) <= 6 * GIB / ledger_mod.POOL_COST + slack
     with pytest.raises(MemoryError, match="HIBANA_HOST_FLOOR_GIB"):
         Ledger(start_available=90 * GIB).plan(max_running=4, context_len=32768, future_bytes=90 * GIB)
 

@@ -32,7 +32,7 @@ class SlidingPool:
                  num_kv_heads: int, head_dim: int, dtype: torch.dtype, padding_rows: int = 0, rounding: tuple | None = None):
         """num_pages window pages (page 0 the dummy) and one padding page per padded graph row, for the KV pool's
         full_pages pages and its padding pages (which map to these); `rounding` as `KvPool`'s."""
-        self.num_pages, self.window, self.device, self.rounding = num_pages, window, device, rounding
+        self.num_pages, self.window, self.device, self.dtype, self.rounding = num_pages, window, device, dtype, rounding
         self.layers = frozenset(layer_ids)
         shape = (num_pages + padding_rows, 1, num_kv_heads, head_dim)
         self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in sorted(self.layers)}

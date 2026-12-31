@@ -32,7 +32,7 @@ class SchedulerConfig:
     chunk_size: int = 2048  # most prompt tokens one request prefills per step
     prefill_budget: int = 4096  # most prompt tokens one step spends across requests (oldest first)
     solo_chunk_size: int = 0  # chunk and budget when one request prefills and none decodes (0: chunk_size)
-    prefill_max_waits: int = 4  # prefill steps a request may be passed over before it goes first (bounds its wait)
+    prefill_max_waits: int = 4  # prefill steps later arrivals may pass over a request before it goes first (bounds its wait)
     decode_steps_per_chunk: int = 1  # decode steps run after each prefill step
     reserve_tokens: int = 64  # pages kept spare per admitted request for decoding
 
@@ -226,8 +226,10 @@ class Scheduler:
         """Spend up to prefill_budget prompt tokens (at most chunk_size each) on
         the prefilling requests in one forward: the fewest remaining prompt
         tokens first (shortest-remaining-first minimizes the mean time to first
-        token; ties keep admission order), except that a request passed over
-        prefill_max_waits steps in a row goes first. A request prefilling
+        token; ties keep admission order), except that a request later arrivals
+        passed over in prefill_max_waits steps goes first. One waiting behind
+        earlier requests only does not count: a burst of like prompts would
+        take turns, and all finish late. A request prefilling
         alone, with nothing decoding, takes solo_chunk_size: no other request's
         decode waits on the longer step. While requests decode, a chunk ends
         before an image whose encode is still running (`prefill_ready`), so
@@ -252,7 +254,9 @@ class Scheduler:
                 chunks.append((req, n))
                 budget -= n
         served = {r.request_id for r, _ in chunks}
-        self._prefill_waits = {r.request_id: 0 if r.request_id in served else waits.get(r.request_id, 0) + 1 for r in self.prefilling}
+        last = max((i for i, r in enumerate(self.prefilling) if r.request_id in served), default=-1)  # in admission order
+        self._prefill_waits = {r.request_id: 0 if r.request_id in served else waits.get(r.request_id, 0) + (i < last)
+                               for i, r in enumerate(self.prefilling)}
         if not chunks:
             return
         try:

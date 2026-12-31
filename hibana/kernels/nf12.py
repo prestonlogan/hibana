@@ -197,12 +197,12 @@ def copy(weight: torch.Tensor, parts: tuple[int, ...] | None = None) -> Nf12 | N
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_nf12_gemm_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
+    return load(name=f"hibana_nf12_gemm_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
 
 
 def gemv_row_bytes() -> int:
@@ -229,19 +229,19 @@ def qkv_splits(n: int, k: int, device: torch.device | None = None) -> int:
     return max(d for d in range(1, steps + 1) if steps % d == 0 and tiles * d <= 2 * sms)
 
 
-def gemv(x: torch.Tensor, weight: Nf12) -> torch.Tensor:
-    """x [M, K] or [S, M, K] BF16 (1 <= M <= GEMV_ROWS) and an NF12 copy -> x @ weight.T, BF16 [M, N], accumulated
-    in FP32: the BF16 matrix's result bit for bit, from three quarters of the bytes."""
-    return _module().gemv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes)
+def gemv(x: torch.Tensor, weight: Nf12, *, out_fp32: bool = False, out: torch.Tensor | None = None) -> torch.Tensor:
+    """x [M, K] or [S, M, K] BF16 (1 <= M <= GEMV_ROWS) and an NF12 copy -> x @ weight.T, BF16 (or FP32) [M, N],
+    accumulated in FP32: the BF16 matrix's result bit for bit, from three quarters of the bytes."""
+    return _module().gemv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes, bool(out_fp32), out)
 
 
-def qkv(x: torch.Tensor, weight: Nf12, *, splits: int = 1) -> torch.Tensor:
+def qkv(x: torch.Tensor, weight: Nf12, *, splits: int = 1, out_fp32: bool = False, out: torch.Tensor | None = None) -> torch.Tensor:
     """Tensor-core NF12 projection for up to QKV_ROWS (48) rows: x [M, K] or [S, M, K] BF16 and an NF12 copy of one
-    to three stacked matrices (K a multiple of 256) -> BF16 [M, N]. A single matrix may split K in `splits` slices
-    (`qkv_splits`; a row's bits depend on it, not on M), reduced through a per-device workspace."""
+    to three stacked matrices (K a multiple of 256) -> BF16 (or FP32) [M, N]. A single matrix may split K in `splits`
+    slices (`qkv_splits`; a row's bits depend on it, not on M), reduced through a per-device workspace."""
     if splits == 1:
         return _module().qkv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes, 1,
-                             x.new_empty(0, dtype=torch.float32), x.new_empty(0, dtype=torch.int32))
+                             x.new_empty(0, dtype=torch.float32), x.new_empty(0, dtype=torch.int32), bool(out_fp32), out)
     rows, n = x.shape[-2], weight.out_features
     need_ws = max(1 << 20, splits * rows * n)
     need_done = max(512, (n + 31) // 32)
@@ -251,13 +251,13 @@ def qkv(x: torch.Tensor, weight: Nf12, *, splits: int = 1) -> torch.Tensor:
             raise RuntimeError("qkv's split workspace is allocated by an eager call: make one before capturing a graph")
         split = _qkv_split[x.device] = (torch.empty(need_ws, dtype=torch.float32, device=x.device),
                                         torch.zeros(need_done, dtype=torch.int32, device=x.device))
-    return _module().qkv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes, splits, *split)
+    return _module().qkv(x, weight.packed, *weight.bounds, weight.scales, weight.escapes, splits, *split, bool(out_fp32), out)
 
 
-def nf12_linear(x: torch.Tensor, weight: Nf12, *, splits: int = 1) -> torch.Tensor:
+def nf12_linear(x: torch.Tensor, weight: Nf12, *, splits: int = 1, out_fp32: bool = False, out: torch.Tensor | None = None) -> torch.Tensor:
     """Unified NF12 decode/verify projection (`1 <= M <= MAX_ROWS`): dispatches `M <= GEMV_ROWS` (within
     `gemv_row_bytes()`) to `gemv` and wider calls up to `QKV_ROWS` (48) to tensor-core `qkv`."""
     rows, k = x.shape[-2], x.shape[-1]
     if 1 <= rows <= GEMV_ROWS and k * 2 <= gemv_row_bytes():
-        return gemv(x, weight)
-    return qkv(x, weight, splits=splits)
+        return gemv(x, weight, out_fp32=out_fp32, out=out)
+    return qkv(x, weight, splits=splits, out_fp32=out_fp32, out=out)

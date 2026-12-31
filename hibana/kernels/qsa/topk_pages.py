@@ -9,20 +9,21 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from .compression import CUDA_FLAGS
+from hibana.hardware.gb10 import CAPABILITIES
+from .compression import cuda_flags
 
 
 @lru_cache(maxsize=None)
 def load_topk_pages(build_directory=None):
     import tvm_ffi.cpp
-    if torch.cuda.get_device_capability() != (12, 1):
-        raise RuntimeError('QSA top-k page selection is compiled only for SM121')
+    if torch.cuda.get_device_capability() not in CAPABILITIES:
+        raise RuntimeError('QSA top-k page selection requires a supported GPU (SM121 or SM110)')
     build = Path(build_directory).resolve() if build_directory is not None else None
     if build is not None:
         build.mkdir(parents=True, exist_ok=True)
     module = tvm_ffi.cpp.load('qsa_topk_pages',
         sources=str(Path(__file__).parent/'csrc/topk_pages.cu'),
-        extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build) if build is not None else None)
+        extra_cuda_cflags=cuda_flags(), build_directory=str(build) if build is not None else None)
     return TopkPages(module)
 
 

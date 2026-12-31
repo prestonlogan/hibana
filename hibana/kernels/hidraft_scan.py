@@ -1,12 +1,12 @@
 """HiDraft's page pick for the DFlash2 draft, for every request of a round at once (proposers/parallel.py).
 
 `page_mass`: where the target looks. mass[request, page] = sum over heads and a request's kept queries of
-softmax_j(q . k_j / sqrt(d)) over the page's keys, each query's softmax taken over the cached keys at or before its own
-position. Queries and keys are the target's own at one attention layer: the queries as that layer attended with them,
-the keys read from its KV pool in the pool's format (BF16, FP8 or NVFP4). The kernel keeps each row's max and exp-sum
-per 64-key block in one read of the keys; their log-sum-exp is the row's normalizer, and a page's mass for a row is
-exp(m - lse) * l. No [heads, rows, keys] score matrix is stored. The block a request's recent tokens start in counts
-only the keys before them (`cut`).
+softmax_j(score_scale q . k_j / sqrt(d)) over the page's keys, each query's softmax taken over the cached keys at or
+before its own position. Queries and keys are the target's own at one attention layer: the queries as that layer
+attended with them, the keys read from its KV pool in the pool's format (BF16, FP8 or NVFP4). The kernel keeps each
+row's max and exp-sum per 64-key block in one read of the keys; their log-sum-exp is the row's normalizer, and a
+page's mass for a row is exp(m - lse) * l. No [heads, rows, keys] score matrix is stored. The block a request's recent
+tokens start in counts only the keys before them (`cut`).
 """
 import torch
 import triton
@@ -75,7 +75,7 @@ def _stats(Q, K, SF, Pages, M, L, Mc, Lc, Slot, Qpos, Off, N, Cut, stride_qs, st
         tl.store(Lc + edge + ri, l, mask=keep & (b == cut // BLOCK))
 
 
-def page_mass(queries, meta, qpos, pages, keys, scales, fmt, blocks, *, chunk=16, stages=3):
+def page_mass(queries, meta, qpos, pages, keys, scales, fmt, blocks, *, score_scale=1.0, chunk=16, stages=3):
     """queries [slots, Q, heads, d] bf16, each request's kept queries at its slot; qpos int64 [G, Q], their positions
     (-1: none). meta int64 [4, G] on the device, per request: slot, context tokens n, cut (its recent tokens start
     there), and where its n KV pages start in `pages` (int32). keys: the pool's [pool pages, 1, kv_heads, d] (bf16, E4M3
@@ -96,7 +96,7 @@ def page_mass(queries, meta, qpos, pages, keys, scales, fmt, blocks, *, chunk=16
     Mc, Lc = M.new_full((g_n, kv, R), float('-inf')), M.new_zeros((g_n, kv, R))
     _stats[(kv, triton.cdiv(blocks, chunk), g_n)](
         queries, keys, scales, pages, M, L, Mc, Lc, slots, qpos, off, n, cut, queries.stride(0), queries.stride(1),
-        queries.stride(2), keys.stride(0), keys.stride(2), scales.stride(0), d ** -0.5, blocks, GROUP=group, ROWS=rows, RG=R, D=d,
+        queries.stride(2), keys.stride(0), keys.stride(2), scales.stride(0), score_scale * d ** -0.5, blocks, GROUP=group, ROWS=rows, RG=R, D=d,
         BLOCK=BLOCK, CHUNK=chunk, FMT=FORMATS[fmt], STAGES=stages,
         # 128 rows (Flash-Next: 8 queries x 12 heads a KV head) over NVFP4 keys need 8 warps: several times slower on 4
         num_warps=8 if R >= 128 else 4)

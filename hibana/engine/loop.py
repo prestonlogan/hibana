@@ -23,6 +23,10 @@ class EngineUnavailable(RuntimeError):
     pass
 
 
+# After a passed drain deadline cancels the requests left, how long they may take to be released before the engine fails.
+DRAIN_RELEASE_S = 1.0
+
+
 def _resolve(future, value=None, error=None) -> None:
     if not future.done():
         future.set_exception(error) if error is not None else future.set_result(value)
@@ -80,6 +84,7 @@ class EngineLoop:
         self.tickets: dict[int, Ticket] = {}
         self.stop = False
         self.drain_deadline: float | None = None
+        self._drain_cancelled_at: float | None = None  # when a passed drain deadline cancelled what was left
         self.failure: str | None = None
         self._status_lock = threading.Lock()
         self.last_stats: dict = {}
@@ -95,7 +100,8 @@ class EngineLoop:
         return self.failure is None and not self.stop and self.drain_deadline is None and self.thread.is_alive()
 
     def drain(self, timeout: float = 30.0) -> None:
-        """Close admission and finish accepted work, with a bounded deadline.
+        """Close admission and finish accepted work, with a bounded deadline: what is still active at the deadline is
+        cancelled and cached as any cancelled request is (`_cancel_remaining`), not failed.
 
         Nonblocking: callers can continue consuming streams while we drain.
         Unexpected forward failures still invalidate shared state.
@@ -244,10 +250,11 @@ class EngineLoop:
                     self._latencies = tuple(self.sched.metrics.ttfts)
                     self._latency_finished = self.sched.metrics.finished
                 if self.drain_deadline is not None:
-                    if not self.sched.active and self.inbox.empty():
-                        self.stop = True
-                    elif time.monotonic() >= self.drain_deadline:
-                        raise EngineUnavailable("engine drain deadline exceeded")
+                    with self._status_lock:  # as `_enqueue` admits: a late cancel lands before this check or is refused
+                        if not self.sched.active and self.inbox.empty():
+                            self.stop = True
+                    if not self.stop and time.monotonic() >= self.drain_deadline:
+                        self._cancel_remaining()
             if self.tp.is_primary():
                 self._apply(("stop",))
                 self._broadcast_applied()
@@ -257,6 +264,24 @@ class EngineLoop:
         finally:
             if self.failure is None and (self.tickets or self.sched.active or not self.inbox.empty()):
                 self._fail(EngineUnavailable("engine stopped"))
+
+    def _cancel_remaining(self) -> None:
+        """The drain deadline passed with requests still active (their HTTP side never cancelled them). Cancel each
+        uncancelled request once, as the server, on every rank (`_apply`); the next step reaps them as any cancelled
+        request, so their sequences enter the prefix tree, the engine stops and `serve` persists the cached prefixes.
+        Requests still not released DRAIN_RELEASE_S after that, or a release that raises, fail the engine as before."""
+        now = time.monotonic()
+        reqs = [r for r in (*self.sched.queue, *self.sched.prefilling, *self.sched.running) if not r.cancel_requested]
+        if reqs:
+            self._drain_cancelled_at = now
+            logging.warning("hibana engine: drain deadline passed with %d request(s) active; cancelling them", len(reqs))
+            for req in reqs:
+                self._apply(("cancel", req.request_id, "cancelled"))
+        elif self.sched.active:
+            if self._drain_cancelled_at is None:
+                self._drain_cancelled_at = now
+            elif now >= self._drain_cancelled_at + DRAIN_RELEASE_S:
+                raise EngineUnavailable(f"engine drain deadline exceeded: {self.sched.active} request(s) not released")
 
     def _fail(self, exc: Exception) -> None:
         with self._status_lock:

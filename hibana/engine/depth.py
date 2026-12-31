@@ -12,6 +12,7 @@ their measured cost.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 import torch
@@ -91,11 +92,25 @@ class AcceptanceDepth:
     rank of a tensor-parallel pair makes the same one."""
 
     ADAPTIVE_BATCH = 4
+    OVERHEAD_ALPHA = 0.15
+    DELTA_WARM_ALPHA = 0.30
+    DELTA_ALPHA = 0.08
+    DELTA_MIN_FRAC = -0.20
+    DELTA_MAX_FRAC = 0.25
 
-    def __init__(self, base, step_cost: float, alpha: float = 0.1, prior: float = 0.8):
+    def __init__(self, base, step_cost: float, alpha: float = 0.1, prior: float = 0.8, adaptive_batch: int | None = None):
         if step_cost <= 0:
             raise ValueError("HIBANA_SPEC_STEP_COST must be positive")
+        if adaptive_batch is not None and adaptive_batch < 1:
+            raise ValueError("HIBANA_SPEC_ADAPTIVE_BATCH must be a positive integer")
         self.base, self.step_cost, self.alpha, self.prior = base, step_cost, alpha, prior
+        self.adaptive_batch = self.ADAPTIVE_BATCH if adaptive_batch is None else adaptive_batch
+        self.sizes: tuple[int, ...] = tuple(getattr(base, "sizes", ()))
+        self.costs: dict[tuple[int, int], float] = {}  # (bucket, depth) -> measured startup draft+verify ms
+        self.overhead: dict[tuple[int, bool], float] = {}  # (bucket, sampled) -> shared online EMA shift vs startup
+        self.depth_delta: dict[tuple[int, int, bool], float] = {}  # (bucket, depth, sampled) -> zero-mean residual ms
+        self._obs: Counter = Counter()  # (bucket, depth, sampled) -> online observation count
+        self.chosen: Counter = Counter()
 
     @property
     def depth(self) -> int:
@@ -106,32 +121,128 @@ class AcceptanceDepth:
         return self.base.depths
 
     def wanted(self, request, cap: int) -> int:
-        accepted, tested = request.spec_rate or (self.prior, 1.0)
+        accepted, tested = getattr(request, "spec_rate", None) or (self.prior, 1.0)
         q = min(accepted / tested, 0.999)
         return max(range(1, cap + 1), key=lambda d: (1 - q ** (d + 1)) / (1 - q) / (1 + self.step_cost * (d - 1)))
 
+    def reset_online(self) -> None:
+        """Clear online round-time state (e.g., after Executor.warmup()) while keeping startup graph costs."""
+        self.overhead.clear()
+        self.depth_delta.clear()
+        self._obs.clear()
+        self.chosen.clear()
+
+    def _round_cost(self, bucket: int, depth: int, sampled: bool) -> float:
+        base = self.costs[bucket, depth]
+        est = base + self.overhead.get((bucket, sampled), 0.0) + self.depth_delta.get((bucket, depth, sampled), 0.0)
+        return max(0.5 * base, est, 1e-6)
+
+    def _effective_cost(self, bucket: int, depth: int, cap: int, sampled: bool) -> float:
+        """Round cost for depth selection, enforcing a convex d=1 floor on single-stream buckets.
+
+        At batch=1, uncorrelated random tokens during startup timing make d=1 artificially cheaper than the
+        true marginal d=2->d=3 slope, which causes single-stream bursts to cliff-dive straight from d=3 to d=1
+        (skipping d=2 and slowing EMA recovery). Bounding cost(1) >= 2*cost(2) - cost(3) restores smooth adaptation.
+        """
+        c = self._round_cost(bucket, depth, sampled)
+        if bucket == 1 and depth == 1 and cap >= 3:
+            c2 = self._round_cost(bucket, 2, sampled)
+            c3 = self._round_cost(bucket, 3, sampled)
+            c = max(c, c2 - max(0.0, c3 - c2))
+        return c
+
+    def _expected_tokens(self, request, depth: int) -> float:
+        """Unbiased right-censored geometric MLE expected emitted tokens for `request` at `depth`."""
+        accepted, tested = getattr(request, "spec_rate", None) or (self.prior, 1.0)
+        q = min(max(accepted / tested, 0.01), 0.999)
+        return (1.0 - q ** (depth + 1)) / (1.0 - q)
+
     def choose(self, requests) -> int:
+        """Pure, idempotent depth choice (called by both executor and SpecDecoder.prepare)."""
         cap = self.base.choose(requests)
-        if not cap or len(requests) > self.ADAPTIVE_BATCH:
+        if not cap or len(requests) > self.adaptive_batch:
             return cap
+        if self.costs and self.sizes:
+            bucket = graph_set.pick(self.sizes, len(requests))
+            if all((bucket, d) in self.costs for d in range(1, cap + 1)):
+                sampled = any(not getattr(getattr(r, "params", None), "greedy", True) for r in requests)
+                return max(
+                    range(1, cap + 1),
+                    key=lambda d: sum(self._expected_tokens(r, d) for r in requests) / self._effective_cost(bucket, d, cap, sampled),
+                )
         return max(self.wanted(r, cap) for r in requests)
 
     def observe(self, request, depth: int, accepted: int) -> None:
         """After a round: `accepted` of `depth` drafted tokens; the positions tested are those plus the first rejected."""
-        a, t = request.spec_rate or (self.prior, 1.0)
+        a, t = getattr(request, "spec_rate", None) or (self.prior, 1.0)
         tested = accepted + (accepted < depth)
         request.spec_rate = ((1 - self.alpha) * a + self.alpha * accepted, (1 - self.alpha) * t + self.alpha * tested)
 
+    def observe_round(self, b: int, rows: int, ms: float, tokens: int, *, sampled: bool = False) -> None:
+        """Hierarchical online GPU round-time feedback: shared bucket overhead + zero-mean per-depth residual."""
+        del tokens
+        if not self.costs or not self.sizes or not math.isfinite(ms) or ms <= 0 or b <= 0 or b > self.sizes[-1]:
+            return
+        bucket = graph_set.pick(self.sizes, b)
+        if rows <= 0 or rows % bucket != 0:
+            return
+        depth = rows // bucket - 1
+        base = self.costs.get((bucket, depth))
+        if base is None or base <= 0:
+            return
+        self.chosen[bucket, depth] += 1
+        if ms > 4.0 * base:
+            return
+        key = (bucket, sampled)
+        dkey = (bucket, depth, sampled)
+        self._obs[dkey] += 1
+        if key not in self.overhead:
+            self.overhead[key] = max(-0.5 * base, min(1.0 * base, ms - base))
+            self.depth_delta.setdefault(dkey, 0.0)
+            return
+        pred = base + self.overhead[key] + self.depth_delta.get(dkey, 0.0)
+        err = max(-0.25 * base, min(0.35 * base, ms - pred))
+        self.overhead[key] = max(-0.5 * base, min(2.0 * base, self.overhead[key] + self.OVERHEAD_ALPHA * err))
+        rem = max(-0.25 * base, min(0.35 * base, ms - (base + self.overhead[key])))
+        a_d = self.DELTA_WARM_ALPHA if self._obs[dkey] <= 3 else self.DELTA_ALPHA
+        d_new = (1.0 - a_d) * self.depth_delta.get(dkey, 0.0) + a_d * rem
+        self.depth_delta[dkey] = max(self.DELTA_MIN_FRAC * base, min(self.DELTA_MAX_FRAC * base, d_new))
+        vis = [k for k in self.depth_delta if k[0] == bucket and k[2] == sampled]
+        if len(vis) >= 2:
+            mean_d = sum(self.depth_delta[k] for k in vis) / len(vis)
+            self.overhead[key] = max(-0.5 * base, min(2.0 * base, self.overhead[key] + mean_d))
+            for k in vis:
+                k_base = self.costs[k[0], k[1]]
+                self.depth_delta[k] = max(
+                    self.DELTA_MIN_FRAC * k_base,
+                    min(self.DELTA_MAX_FRAC * k_base, self.depth_delta[k] - mean_d),
+                )
+
+    def stats(self) -> dict:
+        per_bucket = lambda counts: {
+            str(b): {str(d): n for (bb, d), n in sorted(counts.items()) if bb == b}
+            for b in sorted({b for b, _ in counts})
+        }
+        return {
+            "costs_ms": {f"{b}:{d}": round(v, 2) for (b, d), v in sorted(self.costs.items())},
+            "overhead_ms": {f"{b}{':sampled' if s else ''}": round(v, 2) for (b, s), v in sorted(self.overhead.items())},
+            "depth_delta_ms": {f"{b}:{d}{':sampled' if s else ''}": round(v, 2) for (b, d, s), v in sorted(self.depth_delta.items())},
+            "depths": per_bucket(self.chosen),
+        }
+
     def sizes_for(self, depth: int, sizes: tuple[int, ...]) -> tuple[int, ...]:
-        """The batch buckets verifying at `depth`: up to ADAPTIVE_BATCH those whose cap reaches it, above it those whose
-        cap is it."""
+        """The batch buckets verifying at `depth`: up to the bucket serving `adaptive_batch` those whose cap reaches it,
+        above it those whose cap is it."""
         cap = (lambda b: self.base.depth) if self.base.depths is None else (lambda b: self.base.depths.get(b, 0))
-        return tuple(b for b in sizes if (cap(b) >= depth if b <= self.ADAPTIVE_BATCH else cap(b) == depth))
+        limit = next((b for b in sizes if b >= self.adaptive_batch), sizes[-1]) if sizes else self.adaptive_batch
+        return tuple(b for b in sizes if (cap(b) >= depth if b <= limit else cap(b) == depth))
 
     @property
     def verify_depths(self) -> tuple[int, ...]:
         caps = self.base.depths or {1: self.base.depth}
-        small = max((d for b, d in caps.items() if b <= self.ADAPTIVE_BATCH), default=0)
+        buckets = sorted(caps)
+        limit = next((b for b in buckets if b >= self.adaptive_batch), buckets[-1])
+        small = max((d for b, d in caps.items() if b <= limit), default=0)
         return tuple(sorted(set(range(1, small + 1)) | {d for d in caps.values() if d}))
 
 
@@ -227,9 +338,9 @@ class RowBudget:
         return tokens
 
     def choose(self, requests) -> int:
-        """Before drafting: the depth to draft. A greedy batch drafts the whole block, scored and allotted after (one
-        forward costs about the same at any depth); a sampled one verifies one depth from past rounds. Idempotent: the
-        executor asks too (a depth of 0 would decode plainly; this policy never returns one)."""
+        """Before drafting: the depth to draft. A greedy batch drafts to the bucket's cap, scored and allotted
+        after; a sampled one verifies one depth from past rounds. Idempotent: the executor asks
+        too (a depth of 0 would decode plainly; this policy never returns one)."""
         self._round = None
         b = len(requests)
         bucket = graph_set.pick(self.sizes, b)

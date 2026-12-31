@@ -11,7 +11,7 @@ def test_defaults_match_the_old_module_defaults():
     assert (c.w3_decode, c.w3_checkpoint, c.w3_warning, c.stable_numerics, c.device_accept) == (False, None, None, False, False)
     assert (c.flashnext_trunk, c.draft_head, c.draft_head_rescore, c.draft_vocab) == ("fp8", "fp8", 8, 0)
     assert (c.accept_default, c.qsa_sparse_graphs, c.ssd_gib, c.traces_max_mib) == ("off", True, 200.0, 32768)
-    assert not c.ssd and c.max_context is None and c.spec is None and c.cuda_arch == "12.1a"
+    assert not c.ssd and c.max_context is None and c.spec is None and c.cuda_arch is None
 
 
 def test_accept_soft_is_a_finite_number_at_least_zero():
@@ -21,6 +21,14 @@ def test_accept_soft_is_a_finite_number_at_least_zero():
             EngineConfig.from_env({"HIBANA_ACCEPT_SOFT": bad})
     assert EngineConfig.from_env({}).accept_soft_gate == "off"
     assert EngineConfig.from_env({"HIBANA_ACCEPT_SOFT_GATE": "3:2.0"}).accept_soft_gate == "3:2.0"
+
+
+def test_w3_read_ahead_reads_the_environment():
+    assert EngineConfig.from_env({}).w3_read_ahead_gib == EngineConfig().w3_read_ahead_gib == 6.0
+    assert EngineConfig.from_env({"HIBANA_W3_READ_AHEAD_GIB": "0"}).w3_read_ahead_gib == 0.0  # off, not the default
+    for bad in ("-1", "inf", "nan"):
+        with pytest.raises(ValueError, match="HIBANA_W3_READ_AHEAD_GIB"):
+            EngineConfig.from_env({"HIBANA_W3_READ_AHEAD_GIB": bad})
 
 
 def test_environment_names_are_unchanged():
@@ -159,3 +167,15 @@ def test_max_queued_reads_the_environment():
     assert EngineConfig.from_env({"HIBANA_MAX_QUEUED": "4096"}).max_queued == 4096
     with pytest.raises(ValueError, match="HIBANA_MAX_QUEUED"):
         EngineConfig(max_queued=-1)
+
+
+def test_shutdown_grace_reads_the_environment():
+    assert EngineConfig.from_env({}).shutdown_grace_s == EngineConfig().shutdown_grace_s == 30.0  # uvicorn's former fixed value
+    assert EngineConfig.from_env({"HIBANA_SHUTDOWN_GRACE_S": "0"}).shutdown_grace_s == 0.0  # cancel at once, not the default
+    assert EngineConfig.from_env({"HIBANA_SHUTDOWN_GRACE_S": "2.5"}).shutdown_grace_s == 2.5
+    for bad in ("-1", "inf", "nan", "abc"):
+        with pytest.raises(ValueError, match="HIBANA_SHUTDOWN_GRACE_S"):
+            EngineConfig.from_env({"HIBANA_SHUTDOWN_GRACE_S": bad})
+    from hibana.launch import settings
+    with pytest.raises(ValueError, match="HIBANA_SHUTDOWN_GRACE_S"):
+        settings.resolve("27b", env={"HIBANA_SHUTDOWN_GRACE_S": "abc"})

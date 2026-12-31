@@ -57,7 +57,7 @@ class Executor:
                              + f" only ({current().kv_format} is not supported for it yet)")
         max_context = self.target.context_length if max_context is None else max_context
         self.profile = ServingProfile(max_context=max_context, max_batch=max_batch, chunk_size=self.target.prefill_chunk,
-                                      solo_chunk_size=self.target.solo_prefill_chunk)
+                                      solo_chunk_size=self.target.solo_prefill_chunk, prefill_budget=self.target.prefill_budget)
         import flashinfer
 
         self.max_context = max_context
@@ -84,10 +84,11 @@ class Executor:
         width = max(MAX_DEPTHS.values()) + 1  # the widest verify block any proposer may use
         window_bytes, plan_page_bytes, slot_bytes, window_step = 0, None, state_bytes, 0
         if self.target.window_layer_ids:
-            if cfg.kv_format == "nvfp4":
+            bf16 = self.target.window_kv_bf16
+            if cfg.kv_format == "nvfp4" and not bf16:
                 raise ValueError(f"{self.target.name}'s sliding pool serves FP8 or simulated KV formats (HIBANA_KV_FORMAT)")
             plan_page_bytes = self.target.split_kv_bytes()[0]
-            window_bytes = self.target.split_kv_bytes(1 if cfg.kv_format == "fp8" else 2)[1]  # the screens' BF16 pages
+            window_bytes = self.target.split_kv_bytes(1 if cfg.kv_format == "fp8" and not bf16 else 2)[1]  # the screens' BF16 pages
             slot_bytes = state_bytes + self.target.sliding_window * window_bytes
             window_step = max_batch * width + max(self.profile.prefill_budget, self.profile.chunk_size, self.profile.solo_chunk_size)
 
@@ -136,10 +137,9 @@ class Executor:
         if cfg.kv_format == "nvfp4":
             # 4.5 bits a value (codes and scales) where FP8 takes 8: the memory planned for FP8 pages holds more of
             # them (the 27B 16/9; Flash-Next ~1.4, its BF16 index keys unchanged)
-            nvfp4 = True
-            kv_token_bytes = self.target.nvfp4_kv_bytes_per_token
+            nvfp4, planned_bytes, kv_token_bytes = True, kv_token_bytes, self.target.nvfp4_kv_bytes_per_token
             if planned_pages and not cfg.kv_pool_tokens:
-                num_pages = num_pages * (self.target.kv_bytes_per_token + extra_page) // (kv_token_bytes + extra_page)
+                num_pages = num_pages * (planned_bytes + extra_page) // (kv_token_bytes + extra_page)
         elif cfg.kv_format != "fp8":
             # An accuracy screen: a BF16 pool whose writes round through the screened format, in the FP8 pool's memory
             from hibana.kernels.kv_fp4 import SIMULATED
@@ -161,9 +161,9 @@ class Executor:
                 raise MemoryError(f"{exc}: HIBANA_KV_POOL_TOKENS={num_pages} leaves less than the plan's headroom; "
                                   f"the plan alone gives {plan.kv_tokens} KV tokens") from None
             raise
-        # One write-only page per padded graph row: the widest bucket's padding times the widest verify block any
-        # proposer may use (speculation can be enabled after construction).
-        self.kv_pool = KvPool(num_pages, self.device, target=self.target, padding_rows=(max(capture_sizes(max_batch)) - 1) * width,
+        # One write-only page per padded graph row and unaccepted verify-block row (`MtpProposer.feedback_device`
+        # scatters up to `max(capture_sizes(max_batch)) * width` rows when `b == max_batch`).
+        self.kv_pool = KvPool(num_pages, self.device, target=self.target, padding_rows=max(capture_sizes(max_batch)) * width,
                               dtype=kv_dtype, rounding=rounding, nvfp4=nvfp4, window_pages=window_pages)
         model.register_pages(self.kv_pool)  # per-page rows beyond K/V, e.g. Flash-Next's sparse-attention index keys (KvPool.page_aux)
         self.ledger.record_cuda_allocated("kv_pool")
@@ -174,18 +174,22 @@ class Executor:
         self.state = StateManager(self.kv_pool, self.state_pool, cache)
         self.sampler = Sampler(self.device)
         self.max_batch = max_batch
-        self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
-        # The CUDA-core decode kernel rejects GQA group size 6 (24/4 heads); the
-        # tensor-core path is what the reference runs for this model too.
-        self._decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(self._ws, "NHD", use_tensor_cores=True)
-        wide = max(1, -(-max_batch // 64))  # FlashInfer's scratch grows with the rows: two batches of 64 need twice
-        self._prefill_ws = torch.empty(256 * 1024 * 1024 * wide, dtype=torch.uint8, device=self.device)
-        self._paged_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self._prefill_ws, "NHD")
-        # Eager verification plans its own wrapper: plan() uploads from a pinned buffer
-        # asynchronously, so one wrapper shared with prefill could be re-planned in the same
-        # scheduler step before the GPU read the previous plan.
-        self._verify_ws = torch.empty(128 * 1024 * 1024 * wide, dtype=torch.uint8, device=self.device)
-        self._verify_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self._verify_ws, "NHD")
+        if self.target.use_flashinfer:
+            self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
+            # The CUDA-core decode kernel rejects GQA group size 6 (24/4 heads); the
+            # tensor-core path is what the reference runs for this model too.
+            self._decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(self._ws, "NHD", use_tensor_cores=True)
+            wide = max(1, -(-max_batch // 64))  # FlashInfer's scratch grows with the rows: two batches of 64 need twice
+            self._prefill_ws = torch.empty(256 * 1024 * 1024 * wide, dtype=torch.uint8, device=self.device)
+            self._paged_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self._prefill_ws, "NHD")
+            # Eager verification plans its own wrapper: plan() uploads from a pinned buffer
+            # asynchronously, so one wrapper shared with prefill could be re-planned in the same
+            # scheduler step before the GPU read the previous plan.
+            self._verify_ws = torch.empty(128 * 1024 * 1024 * wide, dtype=torch.uint8, device=self.device)
+            self._verify_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self._verify_ws, "NHD")
+        else:
+            self._ws = self._prefill_ws = self._verify_ws = None
+            self._decode_wrapper = self._paged_prefill = self._verify_prefill = None
         self.ledger.record_cuda_allocated("workspaces")
         self.graphs: DecodeGraphs | None = None
         self.use_graphs = False
@@ -678,7 +682,7 @@ class Executor:
         self._image_rows(ctx, [(req, start, end, 0)])
         if start:
             ctx.prefix_attention = self._prefix_attention([t], [start], req.pages[:start])
-            if ctx.prefix_attention is None:
+            if ctx.prefix_attention is None and self._paged_prefill is not None:
                 self._plan_paged_prefill(req.pages[:start], t)
                 ctx.paged_prefill_wrapper = self._paged_prefill
         for _, pos, slot in self.state.prefill_checkpoints([(req, self._checkpoint_positions(req, start, end))]):
@@ -735,7 +739,7 @@ class Executor:
         self._image_rows(ctx, spans)
         if any(prefix_lens):
             ctx.prefix_attention = self._prefix_attention(seq_lens, prefix_lens, torch.cat(kv_indices))
-            if ctx.prefix_attention is None:
+            if ctx.prefix_attention is None and self._paged_prefill is not None:
                 self.attention.paged_prefill(self._paged_prefill, torch.tensor(cu, dtype=torch.int32), torch.tensor(kv_indptr, dtype=torch.int32),
                                              torch.cat(kv_indices), torch.ones(len(chunks), dtype=torch.int32), causal=False)
                 ctx.paged_prefill_wrapper = self._paged_prefill
@@ -819,11 +823,22 @@ class Executor:
         a = self.admit(random_ids(300, 11, *text), params)
         self.prefill(a, max_tokens=256)  # chunk 1
         self.prefill(a)  # chunk 2 with prefix
-        b = self.admit(random_ids(40, 12, *text), params)
-        c = self.admit(random_ids(70, 13, *text), params)
-        self.prefill_batch([(b, 40), (c, 70)])
-        for r in (a, b, c):
-            self.release(r)
+        self.release(a)
+        if self.max_batch >= 2:
+            b = self.admit(random_ids(40, 12, *text), params)
+            c = self.admit(random_ids(70, 13, *text), params)
+            self.prefill_batch([(b, 40), (c, 70)])
+            self.release(b)
+            self.release(c)
+        # A full solo chunk and a tail with its prefix, as a long prompt arriving alone prefills, so the first long
+        # request does not pay the first use of the long-chunk paths (their kernels' setup and the allocator's growth to
+        # the chunk's activations): on Thor the first 13.6K-token prompt took 10 s to minutes against 3 to 8 s after
+        solo = self.profile.solo_chunk_size or self.profile.chunk_size
+        if solo > 256 and solo + 300 < self.profile.max_context:
+            a = self.admit(random_ids(solo + 300, 16, *text), params)
+            self.prefill(a, max_tokens=solo)
+            self.prefill(a)
+            self.release(a)
         if self.max_batch > 4:
             self.flush_cache()  # sixteen live warmup rows need every state slot the plan guarantees
         if self.spec is not None:
@@ -836,12 +851,14 @@ class Executor:
             spec_params = SamplingParams(max_new_tokens=max(12 if self.max_batch <= 4 else 64, 1 + rounds * self.spec.steps),
                                          ignore_eos=True)
             d = self.admit(random_ids(50, 14, *text), spec_params)
-            e = self.admit(random_ids(60, 15, *text), spec_params)
             self.prefill(d)
-            self.prefill(e)
             self.decode_step([d])
-            self.decode_step([d, e][:self.max_batch])
-            live = [d, e]
+            live = [d]
+            if self.max_batch >= 2:
+                e = self.admit(random_ids(60, 15, *text), spec_params)
+                self.prefill(e)
+                live.append(e)
+                self.decode_step(live)
             for size in (4, 8, 16):  # every captured size, so no round pays a first-use compile
                 if self.max_batch < size:
                     break
@@ -866,6 +883,8 @@ class Executor:
             log("  warmup done")
 
     def _plan_decode(self, reqs: list[Request], pages: list[torch.Tensor]) -> None:
+        if self._decode_wrapper is None:
+            return
         counts = [r.context_len for r in reqs]
         indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
         indices = torch.cat(pages)

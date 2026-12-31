@@ -104,7 +104,8 @@ def main() -> int:
     spec = int(cfg.spec or 15)
     model = targets.load_model(target, snap)
     ex = Executor(model, max_batch=4, max_context=max(map(len, prompts)) + args.tokens + 64, log=print,
-                  spec_config=SpecConfig("dflash2", spec, "reconstruct", os.environ.get("HIBANA_DRAFT_PRECISION", "fp8"), cfg.draft_dir))
+                  spec_config=SpecConfig("dflash2", spec, "reconstruct" if target.linear_num_key_heads else "snapshots",
+                                         os.environ.get("HIBANA_DRAFT_PRECISION", "fp8"), cfg.draft_dir))
     ex.capture_graphs(log=print)
     ex.warmup(log=print)
     recorder = ex.spec.depth_policy = Recorder(spec)

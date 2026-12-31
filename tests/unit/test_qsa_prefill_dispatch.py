@@ -58,12 +58,13 @@ def test_replicated_tp2_draft_stays_original(monkeypatch):
     assert ix._prefill is None
 
 
+@pytest.mark.parametrize('cap', [(12, 1), (11, 0)])
 @pytest.mark.parametrize('backend', ['auto', 'optimized'])
-def test_supported_backend_initializes_adapter(monkeypatch, backend):
+def test_supported_backend_initializes_adapter(monkeypatch, backend, cap):
     from hibana.engine.config import EngineConfig, using
     import hibana.distributed as distributed
     monkeypatch.setattr(distributed, 'get_tp_info', lambda: SimpleNamespace(size=1))
-    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (12, 1))
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: cap)
     adapter = object()
     monkeypatch.setattr('hibana.kernels.qsa.prefill.PrefillKernels', lambda table: adapter)
     ix = fake_indexer()

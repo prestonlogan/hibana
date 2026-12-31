@@ -43,14 +43,17 @@ class AttentionGeometry:
     # set: FlashInfer rotates the queries and keys itself (plain RoPE), a key at its index in the request's rows and the
     # queries at the last ones, so the cache holds unrotated keys (the parallel draft's HiDraft pages)
     rope_theta: float | None = None
+    use_flashinfer: bool = True
+    score_scale: float = 1.0  # on the scores besides 1 / sqrt(head_dim) (`Target.score_scale`)
 
     @property
     def sm_scale(self) -> float:
-        return self.head_dim ** -0.5
+        return self.score_scale * self.head_dim ** -0.5
 
     @classmethod
     def of_target(cls, target, page_size: int, kv_dtype: torch.dtype) -> AttentionGeometry:
-        return cls(target.num_attention_heads, target.num_kv_heads, target.head_dim, page_size, kv_dtype)
+        return cls(target.num_attention_heads, target.num_kv_heads, target.head_dim, page_size, kv_dtype,
+                   use_flashinfer=target.use_flashinfer, score_scale=target.score_scale)
 
 
 class AttentionPlanner:
@@ -58,6 +61,8 @@ class AttentionPlanner:
         self.geometry = geometry
 
     def _call(self, wrapper, args, kwargs, guard: bool) -> None:
+        if not self.geometry.use_flashinfer or wrapper is None:
+            return
         if guard:
             plan_guard.plan(wrapper, *args, **kwargs)
         else:

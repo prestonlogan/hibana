@@ -9,14 +9,15 @@ import json
 import random
 import threading
 import time
+import weakref
 
 import pytest
 import torch
 
 from hibana.cache.kv_pool import KvPool
-from hibana.cache.radix import RadixCache, owner_kind
+from hibana.cache.radix import Node, RadixCache, SsdRef, owner_kind
 from hibana.cache.request_state import StateManager
-from hibana.cache.snapshot import Snapshot
+from hibana.cache.snapshot import Snapshot, tick
 from hibana.cache.ssd import SsdTier
 from hibana.cache import ssd, ssd_store
 from hibana.cache.ssd_store import BLOCK, SsdStore, drive_space, memory_backed
@@ -156,6 +157,172 @@ def test_restore_after_a_restart_from_the_headers_alone(tmp_path):
     assert tier2.rebuild(cache2) == 1 and cache2.ssd_nodes >= 1
     assert tier2.restore(cache2, IDS + [5, 6]) == len(IDS)
     assert same(restored(cache2, kv2, sp2, IDS), before)
+
+
+def reference_rebuild(tier, cache) -> int:
+    """`SsdTier.rebuild` as a reference: every stored prefix's ids built up front and digested whole, each path matched
+    token by token and each ref placed by a scan of the path (`reference_insert`)."""
+    blocks, wins, tails = {}, {}, []
+    for header, size in tier.store.scan():
+        if not tier._valid_layout(header):
+            tier.store.delete(header.kind, header.key)
+        elif header.kind == "kv":
+            blocks[header.key] = (header, size)
+        elif header.kind == "win":
+            wins[header.key] = (header, size)
+        else:
+            tails.append((header, size))
+    candidates = []
+    for tail, size in tails:
+        chain, parent = [], tail.parent
+        while parent != tier.store.root.hex():
+            got = blocks.get(parent)
+            if got is None:
+                break
+            chain.append(got)
+            parent = got[0].parent
+        else:
+            chain.reverse()
+            ids = [t for h, _ in chain for t in h.tokens] + tail.tokens
+            if ([h.start for h, _ in chain] == list(range(0, len(chain) * tier.block, tier.block))
+                    and tail.start == len(chain) * tier.block
+                    and (windows := tier._stored_windows(chain, tail, wins)) is not None):
+                candidates.append((ssd._digest(ids), ids, chain, tail, size, windows))
+                continue
+        tier.store.delete("tail", tail.key)
+    everywhere = set(tier._held_by_all([c[0] for c in candidates]))
+    for c in (c for c in candidates if c[0] not in everywhere):
+        tier.store.delete("tail", c[3].key)
+    listing = sorted((c for c in candidates if c[0] in everywhere), key=lambda c: c[0])
+    sizes = iter(tier._largest([s for _, _, chain, _, size, windows in listing
+                                for s in [*(s for _, s in chain), size, *(s for _, _, s in windows)]]))
+    kept, kept_windows = {}, {}
+    for _, ids, chain, tail, _, windows in listing:
+        refs = {h.end: SsdRef(h.key, True, kept.setdefault(h.key, next(sizes))) for h, _ in chain}
+        size = next(sizes)
+        wrefs = {e: SsdRef(h.key, True, kept_windows.setdefault(h.key, next(sizes))) for e, h, _ in windows}
+        reference_insert(cache, ids, refs, SsdRef(tail.key, True, size), wrefs)
+        tier.used += size
+    tier.used += sum(kept.values()) + sum(kept_windows.values())
+    for key in blocks.keys() - kept.keys():
+        tier.store.delete("kv", key)
+    for key in wins.keys() - kept_windows.keys():
+        tier.store.delete("win", key)
+    tier.prefixes = cache.ssd_prefixes()
+    return len(listing)
+
+
+def reference_insert(cache, ids, blocks, tail, windows) -> None:
+    """`RadixCache.insert_ssd_path` as a reference: the path matched token by token, each ref put on the node the scan
+    of the path finds first."""
+    node, pos, path = cache.root, 0, []
+    while pos < len(ids):
+        child = node.children.get(ids[pos])
+        if child is None:
+            child = Node(key=ids[pos:], pages=None, parent=node)
+            node.children[ids[pos]] = child
+            cache.ssd_nodes += 1
+            n = len(child.key)
+        else:
+            k, n = child.key, 0
+            while n < len(k) and pos + n < len(ids) and k[n] == ids[pos + n]:
+                n += 1
+            if n < len(k):
+                child = cache._split(child, n)
+        path.append((pos, child))
+        node, pos = child, pos + n
+    for refs, owned in ((blocks, "blocks"), (windows, "windows")):
+        for end, ref in refs.items():
+            for start, n in path:
+                if start < end <= start + len(n.key):
+                    getattr(n, owned).setdefault(end, ref)
+                    break
+    if node is not cache.root and node.tail is None:
+        node.tail = tail
+
+
+def rebuilt(tmp_path, make, rebuild):
+    """A restart's engine (`make`) rebuilt by `rebuild`, its store deletions recorded instead of made, so the next
+    restart reads the same store; and the tree's dump: every node below the root depth first in its children's order
+    (start, key, residency, recency counted from the rebuild's start, block refs, tail, window refs, children), then the
+    digests the ranks would compare, the totals and the deletions."""
+    made = make(tmp_path)
+    cache, tier = made[:2]
+    deleted, digests, held = [], [], tier._held_by_all
+    tier.store.delete = lambda kind, key: deleted.append((kind, key))
+    tier._held_by_all = lambda values: (digests.extend(values), held(values))[1]
+    since = tick()
+    listed = rebuild(tier, cache)
+    rows, stack = [], [(n, 0) for n in reversed(cache.root.children.values())]
+    while stack:
+        n, start = stack.pop()
+        rows.append((start, n.key, n.in_l1, n.last_access - since, list(n.blocks.items()), n.tail, list(n.windows.items()),
+                     list(n.children)))
+        stack.extend((c, start + len(n.key)) for c in reversed(n.children.values()))
+    return made, rows, (digests, listed, tier.used, tier.prefixes, cache.ssd_nodes, cache.cached_tokens, tick() - since,
+                        deleted)
+
+
+def test_a_restart_builds_one_prefixs_ids_at_a_time_and_the_tree_the_reference_rebuild_builds(tmp_path, monkeypatch):
+    """Many prefixes, sharing blocks and parting inside blocks, at a block's end and inside tails, some extending
+    another, and one that lost a block: the rebuild builds a prefix's ids only to insert it (no other prefix's still
+    alive) and leaves the reference rebuild's tree, digests, totals and deletions, each block ref on the node holding
+    its last token."""
+    rng, fresh = random.Random(5), iter(range(20000, 10**6))
+    prefixes = [IDS[:BLOCK + 5], IDS, IDS[:2 * BLOCK + 10] + [7, 8, 9], IDS[:BLOCK + 100] + list(range(5000, 5300)),
+                IDS[:2 * BLOCK] + list(range(6000, 6040)), list(range(9000, 9300))]
+    while len(prefixes) < 24:
+        base = rng.choice(prefixes)
+        cut = rng.choice([rng.randrange(len(base)), len(base) // BLOCK * BLOCK, len(base)])
+        prefixes.append(base[:cut] + [next(fresh) for _ in range(max(rng.randrange(1, 2 * BLOCK), BLOCK + 1 - cut))])
+    lost = [next(fresh) for _ in range(2 * BLOCK + 9)]
+    cache, tier, kv, sp, feats = engine(tmp_path)
+    for seed, ids in enumerate(prefixes + [lost]):
+        release(cache, tier, kv, sp, feats, ids, seed=60 + seed)
+        settle(cache, tier)
+        evict_all(cache, kv)  # stored as a leaf: its tail stays when later prefixes pass through it
+        settle(cache, tier)
+    tier.store.delete("kv", tier._hashes(lost)[0].hex())  # its tail and second block can no longer be listed
+    tier.store.wait()
+    _, *reference = rebuilt(tmp_path, engine, reference_rebuild)
+
+    class Ids(list):  # a list a weak reference can watch
+        pass
+
+    alive, at_insert, real_ids = [0], [], ssd._prefix_ids
+
+    def prefix_ids(chain, tail):
+        ids = Ids(real_ids(chain, tail))
+        alive[0] += 1
+        weakref.finalize(ids, lambda: alive.__setitem__(0, alive[0] - 1))
+        return ids
+
+    def rebuild(tier, cache):
+        insert = cache.insert_ssd_path
+        cache.insert_ssd_path = lambda ids, *rest: (at_insert.append((type(ids), alive[0])), insert(ids, *rest))[1]
+        return tier.rebuild(cache)
+
+    monkeypatch.setattr(ssd, "_prefix_ids", prefix_ids)
+    (cache2, tier2, *_), rows, totals = rebuilt(tmp_path, engine, rebuild)
+    assert [rows, totals] == reference
+    assert at_insert == [(Ids, 1)] * len(prefixes) and alive == [0]
+    assert totals[1] == len(prefixes) and sorted(kind for kind, _ in totals[-1]) == ["kv", "tail"]
+    assert len(rows) > len(prefixes) and sum(len(row[-1]) > 1 for row in rows) > 5  # it branches, here and there
+    for ids in prefixes:
+        node = cache2.node_at(ids)
+        assert node is not None and node.tail is not None and not node.in_l1
+        path = []
+        while node.parent is not None:
+            path.append(node)
+            node = node.parent
+        refs, start = {}, 0
+        for n in reversed(path):
+            assert all(start < end <= start + len(n.key) for end in n.blocks)
+            refs.update({end: ref.key for end, ref in n.blocks.items()})
+            start += len(n.key)
+        assert refs == {(i + 1) * BLOCK: key.hex() for i, key in enumerate(tier2._hashes(ids))}
+    assert all(n.tail is not None or len(n.children) > 1 for n in cache2._walk())  # nodes only where paths end or part
+    assert tier2.restore(cache2, prefixes[3] + [5]) == len(prefixes[3])
 
 
 def test_a_shared_prefix_is_written_once_and_a_corrupt_block_is_a_miss(tmp_path):
@@ -1656,6 +1823,38 @@ def test_a_short_turn_writes_only_its_new_window_objects(tmp_path, monkeypatch):
     assert same(window_bytes(cache, kv, sp, IDS), first)
 
 
+@pytest.mark.parametrize("more, branch", [(64, False), (66, True)])
+def test_a_resume_point_whose_one_new_window_object_ends_on_a_block_boundary_writes_it(tmp_path, monkeypatch, more, branch):
+    """The first resume point's window objects run to 704; the next one needs only the object ending on the block
+    boundary 768, where its node starts (the turn ends there, or another sequence branches there). Its key has no
+    tokens past the block, and a restart finds it by that key."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    written = []
+    submit = tier._submit
+    monkeypatch.setattr(tier, "_submit", lambda kind, key, *a, **k: (written.append((kind, a[1] + len(a[2]))), submit(kind, key, *a, **k))[1])
+    ids = list(range(1000, 1000 + 2 * BLOCK + 3 * 64))
+    window_release(cache, tier, kv, sp, ids, seed=11)
+    settle(cache, tier)
+    assert sorted(e for k, e in written if k == "win") == [576, 640, 704]
+    written.clear()
+    seq, second = window_turn(cache, tier, kv, sp, ids, list(range(9000, 9000 + more)), seed=12)
+    if branch:  # another sequence departs on the boundary: the turn's own node now starts at 768
+        cache.insert(seq[:3 * BLOCK] + [4242], torch.cat([cache.path_pages(cache.node_at(seq))[:3 * BLOCK], kv.alloc(1)]), [])
+        assert len(cache.node_at(seq).key) == more - 64
+    settle(cache, tier)
+    assert [e for k, e in written if k == "win"] == [3 * BLOCK]  # [568, 768) or [570, 770): 640 and 704 are stored
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, seq + [7]) == len(seq)
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, seq), second)
+    cache2, tier2, kv2, sp2 = window_engine(tmp_path)  # a restart lists the turn only if it finds the object by its key
+    assert tier2.rebuild(cache2) == 2
+    assert tier2.restore(cache2, seq + [7]) == len(seq)
+    window_check(cache2, kv2)
+    assert same(window_bytes(cache2, kv2, sp2, seq), second)
+
+
 def test_a_restart_lists_a_tail_only_with_its_window_objects(tmp_path):
     cache, tier, kv, sp = window_engine(tmp_path)
     before = window_release(cache, tier, kv, sp, IDS, seed=9)
@@ -1674,6 +1873,37 @@ def test_a_restart_lists_a_tail_only_with_its_window_objects(tmp_path):
     assert tier3.rebuild(cache3) == 0
     tier3.store.wait()  # the store's writers delete the unlisted tail
     assert not any((tmp_path / "v2").rglob("*.tail"))
+
+
+def test_a_window_store_rebuilds_the_tree_the_reference_rebuild_builds_and_restores_byte_exact(tmp_path):
+    """Resume points sharing window objects, parting at a resume point and inside a block, one extending another, and
+    a root that lost a window object: the rebuild leaves the reference rebuild's tree (window refs included), digests,
+    totals and deletions, and every prefix it lists restores byte-exact, its window included."""
+    cache, tier, kv, sp = window_engine(tmp_path, window_pages=1024)  # six windows held at once
+    turns = [(IDS, window_release(cache, tier, kv, sp, IDS, seed=21))]
+    turns.append(window_turn(cache, tier, kv, sp, IDS, list(range(9000, 9030)), seed=22))  # one object more
+    turns.append(window_turn(cache, tier, kv, sp, IDS, list(range(9100, 9100 + BLOCK + 70)), seed=23))
+    turns.append(window_turn(cache, tier, kv, sp, turns[-1][0], list(range(9500, 9540)), seed=24))
+    parted = IDS[:BLOCK + 40] + list(range(7000, 7400))
+    turns.append((parted, window_release(cache, tier, kv, sp, parted, seed=25)))
+    lost = list(range(30000, 30000 + 3 * BLOCK + 5))  # its window objects end 640, 704 and 768
+    window_release(cache, tier, kv, sp, lost, seed=26)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    tier.store.delete("win", cache.node_at(lost).windows[704].key)
+    tier.store.wait()
+    _, *reference = rebuilt(tmp_path, window_engine, reference_rebuild)
+    (cache2, tier2, kv2, sp2), rows, totals = rebuilt(tmp_path, window_engine, lambda tier, cache: tier.rebuild(cache))
+    assert [rows, totals] == reference
+    assert totals[1] == len(turns) and sum(len(row[6]) for row in rows) == 8  # 448 512 576 768 832 896, parted's 576 640
+    assert sorted(kind for kind, _ in totals[-1]) == ["kv"] * 3 + ["tail"] + ["win"] * 2  # all of lost's
+    for seq, before in turns:
+        assert tier2.restore(cache2, seq + [7]) == len(seq)
+        window_check(cache2, kv2)
+        assert same(window_bytes(cache2, kv2, sp2, seq), before)
+        evict_all(cache2, kv2)
+        settle(cache2, tier2)
 
 
 def test_an_async_restore_pins_resident_window_pages_against_snapshot_eviction(tmp_path):
