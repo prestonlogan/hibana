@@ -1,0 +1,247 @@
+// The gated delta product for a few rows a sequence: three Householder updates a token on the FP32 state [heads, 64, 128].
+// A block has 16 of a head's 64 value rows, 8 threads each, and keeps its part of the state in registers between tokens.
+
+#include <cuda_bf16.h>
+#include <torch/extension.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cstdint>
+
+namespace {
+
+constexpr int K = 128;
+constexpr int V = 64;
+constexpr int H = 3;
+constexpr int V_SPLITS = 4;
+constexpr int V_PER_BLK = V / V_SPLITS;
+constexpr int LANES_PER_ROW = 8;  // 8 lanes * 16 floats = 128 = K
+constexpr int THREADS = V_PER_BLK * LANES_PER_ROW;  // 128
+
+__device__ __forceinline__ void l2norm4(float (&x)[4]) {
+  float ss = ((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2]) + x[3] * x[3];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  const float inv = rsqrtf(ss + 1e-6f);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) x[i] *= inv;
+}
+
+__device__ __forceinline__ void load_norm_vec(float* __restrict__ dst, const __nv_bfloat16* __restrict__ src, int lane, float scale) {
+  float x[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) x[i] = __bfloat162float(src[4 * lane + i]);
+  l2norm4(x);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) dst[4 * lane + i] = x[i] * scale;
+}
+
+__device__ __forceinline__ float reduce8(float x) {
+  x += __shfl_xor_sync(0xffffffffu, x, 4, 8);
+  x += __shfl_xor_sync(0xffffffffu, x, 2, 8);
+  x += __shfl_xor_sync(0xffffffffu, x, 1, 8);
+  return x;
+}
+
+// A thread's 16 columns are four runs of four, 32 apart, so its row's 8 threads read 32 adjacent floats at a time.
+__device__ __forceinline__ void load_row_coal(float (&h)[16], const float* __restrict__ src, int sl) {
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 f = reinterpret_cast<const float4*>(src)[c * 8 + sl];
+    h[4 * c] = f.x; h[4 * c + 1] = f.y; h[4 * c + 2] = f.z; h[4 * c + 3] = f.w;
+  }
+}
+
+__device__ __forceinline__ void store_row_coal(float* __restrict__ dst, const float (&h)[16], int sl) {
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    reinterpret_cast<float4*>(dst)[c * 8 + sl] = make_float4(h[4 * c], h[4 * c + 1], h[4 * c + 2], h[4 * c + 3]);
+  }
+}
+
+__device__ __forceinline__ void step_decay_coal(float (&h)[16], const float* __restrict__ kn, int sl, float eg, float v, float beta) {
+  float a = 0.f;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 kv = reinterpret_cast<const float4*>(kn)[c * 8 + sl];
+    h[4 * c] *= eg; h[4 * c + 1] *= eg; h[4 * c + 2] *= eg; h[4 * c + 3] *= eg;
+    a = fmaf(h[4 * c], kv.x, fmaf(h[4 * c + 1], kv.y, fmaf(h[4 * c + 2], kv.z, fmaf(h[4 * c + 3], kv.w, a))));
+  }
+  const float vp = (v - reduce8(a)) * beta;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 kv = reinterpret_cast<const float4*>(kn)[c * 8 + sl];
+    h[4 * c] = fmaf(kv.x, vp, h[4 * c]);
+    h[4 * c + 1] = fmaf(kv.y, vp, h[4 * c + 1]);
+    h[4 * c + 2] = fmaf(kv.z, vp, h[4 * c + 2]);
+    h[4 * c + 3] = fmaf(kv.w, vp, h[4 * c + 3]);
+  }
+}
+
+__device__ __forceinline__ void step_unit_coal(float (&h)[16], const float* __restrict__ kn, int sl, float v, float beta) {
+  float a = 0.f;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 kv = reinterpret_cast<const float4*>(kn)[c * 8 + sl];
+    a = fmaf(h[4 * c], kv.x, fmaf(h[4 * c + 1], kv.y, fmaf(h[4 * c + 2], kv.z, fmaf(h[4 * c + 3], kv.w, a))));
+  }
+  const float vp = (v - reduce8(a)) * beta;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 kv = reinterpret_cast<const float4*>(kn)[c * 8 + sl];
+    h[4 * c] = fmaf(kv.x, vp, h[4 * c]);
+    h[4 * c + 1] = fmaf(kv.y, vp, h[4 * c + 1]);
+    h[4 * c + 2] = fmaf(kv.z, vp, h[4 * c + 2]);
+    h[4 * c + 3] = fmaf(kv.w, vp, h[4 * c + 3]);
+  }
+}
+
+__device__ __forceinline__ float dot_coal(const float (&h)[16], const float* __restrict__ x, int sl) {
+  float a = 0.f;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float4 xv = reinterpret_cast<const float4*>(x)[c * 8 + sl];
+    a = fmaf(h[4 * c], xv.x, fmaf(h[4 * c + 1], xv.y, fmaf(h[4 * c + 2], xv.z, fmaf(h[4 * c + 3], xv.w, a))));
+  }
+  return reduce8(a);
+}
+
+__global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    const __nv_bfloat16* __restrict__ decay,
+    const __nv_bfloat16* __restrict__ beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ state,
+    const int32_t* __restrict__ state_indices,
+    const int32_t* __restrict__ cu_seqlens,
+    float* __restrict__ inter_ssm,
+    const int32_t* __restrict__ inter_indices,
+    __nv_bfloat16* __restrict__ out,
+    int heads, int inter_steps, float q_scale, bool inplace_state,
+    int64_t sq_t, int64_t sk_t, int64_t sv_t, int64_t sd_t, int64_t sb_t) {
+  const int seq = blockIdx.x;
+  const int head = blockIdx.y;
+  const int v_blk = blockIdx.z;  // 0..3
+  const int tid = threadIdx.x;   // 0..127
+  const int warp = tid >> 5;     // one warp each normalizes q and the three keys
+  const int lane = tid & 31;
+  const int v_idx = v_blk * V_PER_BLK + (tid >> 3);  // 0..63
+  const int sl = tid & 7;                            // 0..7
+
+  const int slot = state_indices[seq];
+  if (slot < 0) return;
+
+  const int t0 = cu_seqlens ? cu_seqlens[seq] : seq;
+  const int t1 = cu_seqlens ? cu_seqlens[seq + 1] : (seq + 1);
+
+  float h[16];
+  const int64_t state_row = ((int64_t)slot * heads + head) * V + v_idx;
+  load_row_coal(h, state + state_row * K, sl);
+
+  __shared__ float sq[K];
+  __shared__ float sk[H][K];
+  __shared__ float s_eg;
+  __shared__ float s_beta[H];
+
+  const float neg_exp_a = -expf(A_log[head]);
+  const float bias_h = dt_bias[head];
+  const int scratch = (inter_ssm && inter_indices) ? inter_indices[seq] : -1;
+
+  for (int t = t0; t < t1; ++t) {
+    const __nv_bfloat16* qt = q + t * sq_t + head * K;
+    const __nv_bfloat16* kt = k + t * sk_t + head * (H * K);
+    if (warp == 0) load_norm_vec(sq, qt, lane, q_scale);
+    else if (warp == 1) load_norm_vec(sk[0], kt, lane, 1.f);
+    else if (warp == 2) load_norm_vec(sk[1], kt + K, lane, 1.f);
+    else load_norm_vec(sk[2], kt + 2 * K, lane, 1.f);
+
+    if (tid == 0) {
+      const float x = __bfloat162float(decay[t * sd_t + head]) + bias_h;
+      const float sp = (x <= 20.f) ? log1pf(expf(x)) : x;
+      s_eg = expf(neg_exp_a * sp);
+      const __nv_bfloat16* bt = beta + t * sb_t + head * H;
+#pragma unroll
+      for (int u = 0; u < H; ++u) {
+        const float bval = __bfloat162float(bt[u]);
+        s_beta[u] = 1.f / (1.f + expf(-bval));
+      }
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* vt = v + t * sv_t + head * (H * V);
+    const float v0 = __bfloat162float(vt[v_idx]);
+    const float v1 = __bfloat162float(vt[V + v_idx]);
+    const float v2 = __bfloat162float(vt[2 * V + v_idx]);
+
+    step_decay_coal(h, sk[0], sl, s_eg, v0, s_beta[0]);
+    step_unit_coal(h, sk[1], sl, v1, s_beta[1]);
+    step_unit_coal(h, sk[2], sl, v2, s_beta[2]);
+
+    const float o = dot_coal(h, sq, sl);
+    if (sl == 0) {
+      out[(t * (int64_t)heads + head) * V + v_idx] = __float2bfloat16(o);
+    }
+
+    if (inter_ssm && scratch >= 0) {
+      if (t + 1 < t1) {
+        const int step_idx = t - t0;
+        const int64_t irow = ((((int64_t)scratch * inter_steps + step_idx) * heads) + head) * V + v_idx;
+        store_row_coal(inter_ssm + irow * K, h, sl);
+      } else {
+        // the state after the last row goes to the slot itself: a fully accepted block has nothing to copy
+        store_row_coal(state + state_row * K, h, sl);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (inplace_state) {
+    store_row_coal(state + state_row * K, h, sl);
+  }
+}
+
+torch::Tensor gdp_recurrent(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v,
+    torch::Tensor decay, torch::Tensor beta,
+    torch::Tensor A_log, torch::Tensor dt_bias,
+    torch::Tensor state, torch::Tensor state_indices,
+    c10::optional<torch::Tensor> cu_seqlens,
+    c10::optional<torch::Tensor> inter_ssm,
+    c10::optional<torch::Tensor> inter_indices,
+    bool inplace_state) {
+  const int T = q.size(0);
+  const int heads = q.size(1);
+  const int N = cu_seqlens.has_value() ? (cu_seqlens->size(0) - 1) : state_indices.size(0);
+  auto out = torch::empty({T, heads, V}, q.options());
+  if (T == 0 || N == 0) return out;
+  const int inter_steps = inter_ssm.has_value() ? inter_ssm->size(1) : 0;
+  dim3 grid(N, heads, V_SPLITS);
+  dim3 block(THREADS);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  gdp_recurrent_kernel<<<grid, block, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(decay.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr<at::BFloat16>()),
+      A_log.data_ptr<float>(),
+      dt_bias.data_ptr<float>(),
+      state.data_ptr<float>(),
+      state_indices.data_ptr<int32_t>(),
+      cu_seqlens.has_value() ? cu_seqlens->data_ptr<int32_t>() : nullptr,
+      inter_ssm.has_value() ? inter_ssm->data_ptr<float>() : nullptr,
+      inter_indices.has_value() ? inter_indices->data_ptr<int32_t>() : nullptr,
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+      heads, inter_steps, 1.f / sqrtf((float)K), inplace_state,
+      q.stride(0), k.stride(0), v.stride(0), decay.stride(0), beta.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("gdp_recurrent", &gdp_recurrent);
+}

@@ -56,6 +56,8 @@ def main():
                     'hibana/v1/models/glm54/target/kernels/csrc/prefill_bf16.cuh',
                     'hibana/v1/models/glm54/target/kernels/csrc/prefill_ring.cu',
                     'hibana/v1/models/glm54/target/kernels/csrc/prefill_ring.cuh',
+                    'hibana/v1/models/nemochonk/target/kernels/csrc/gdp_verify.cu',
+                    'hibana/v1/models/nemochonk/target/kernels/csrc/mxfp4_moe_prefill.cu',
                     'hibana/benchmark_data/request_state_7aebbe6.txt']
         with zipfile.ZipFile(wheel) as archive:
             for name in required:
