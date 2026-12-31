@@ -449,7 +449,8 @@ class Bf16Linear:
         rows = flat.shape[0]
         if self.q8asym is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import q8g32_asym as q8asym_mod
-            return q8asym_mod.gemv(flat, self.q8asym).reshape(*x.shape[:-1], self.out_features)
+            multi = 5 <= rows <= 12 and current().nemochonk_q8_packed5_multi
+            return q8asym_mod.gemv(flat, self.q8asym, multi=multi).reshape(*x.shape[:-1], self.out_features)
         if self.head_stage1_w2 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             cand, exact = self.forward_compact(flat)
             out = torch.full((rows, self.out_features), float("-inf"), dtype=x.dtype, device=x.device)

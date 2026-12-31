@@ -223,12 +223,14 @@ def gemv4_relu2(x: torch.Tensor, p4: torch.Tensor, sz4: torch.Tensor, clamp_scal
     return module().q8g32_packed4_gemv_relu2(x.contiguous(), p4, sz4, float(clamp_scale))
 
 
-def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
+def gemv(x: torch.Tensor, q8: Q8G32Asym, *, multi: bool = False) -> torch.Tensor:
     xc = x.contiguous()
     if q8.p4 is not None and 1 <= xc.shape[0] <= 8:
         if q8.w_tail is not None:
             return module().q8g32_packed4_gemv_with_bf16_tail(xc, q8.p4, q8.sz4, q8.w_tail)
         return module().q8g32_packed4_gemv(xc, q8.p4, q8.sz4)
+    if multi and q8.p5 is not None and 5 <= xc.shape[0] <= 12:
+        return module().q8g32_packed5_multi(xc, q8.p5, q8.sz5, q8.w_tail)
     if q8.p5 is not None and 1 <= xc.shape[0] <= 8:
         if q8.w_tail is not None:
             return module().q8g32_packed5_gemv_with_bf16_tail(xc, q8.p5, q8.sz5, q8.w_tail)
@@ -258,4 +260,6 @@ def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
         return module().q8g32_packed7_gemv(xc, q8.p7, q8.sz7)
     if q8.w_tail is not None:
         return module().q8g32_asym_gemv_with_bf16_tail(xc, q8.q, q8.sz, q8.w_tail)
+    if multi and 5 <= xc.shape[0] <= 12 and xc.shape[1] in (768, 1536):
+        return module().q8g32_asym_multi(xc, q8.q, q8.sz)
     return module().q8g32_asym_gemv(xc, q8.q, q8.sz)

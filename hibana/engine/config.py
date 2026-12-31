@@ -126,6 +126,7 @@ class EngineConfig:
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot/ring RDMA collective for tensor-parallel ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
+    nemochonk_q8_packed5_multi: bool = False  # HIBANA_NEMOCHONK_Q8_PACKED5_MULTI: multi-row Q8 and packed-5 decode
     nemochonk_nf11_multi: bool = True        # HIBANA_NEMOCHONK_NF11_MULTI: NemoChonk fused NF11 router and down projection for 5–12 rows
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
@@ -249,6 +250,7 @@ class EngineConfig:
             reasoning_effort=_str(e, "HIBANA_REASONING_EFFORT", "").lower(),
             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
+            nemochonk_q8_packed5_multi=_flag(e, "HIBANA_NEMOCHONK_Q8_PACKED5_MULTI"),
             nemochonk_nf11_multi=_flag(e, "HIBANA_NEMOCHONK_NF11_MULTI", True),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
