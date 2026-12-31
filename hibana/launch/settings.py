@@ -109,12 +109,12 @@ PROFILE_NAMES = ("exact", "fast", "throughput")
 
 
 def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", tp: int = 1,
-                     proposer: str | None = None) -> dict[str, str]:
-    """The profile's value for each knob it sets, as HIBANA_* settings, for one Spark or `tp` of them and the drafter
-    `proposer` (None: the target's own)."""
+                     proposer: str | None = None, engine: str | None = None) -> dict[str, str]:
+    """The profile's value for each knob it sets, as HIBANA_* settings, for one Spark or `tp` of them, the drafter
+    `proposer` (None: the target's own) and the engine HIBANA_ENGINE names."""
     if target == "nemotron":
         return nemotron_defaults(profile)
-    if target == "nemochonk":
+    if target == "nemochonk" and engine != "v1":
         return nemochonk_defaults(profile)
     if target == "muse":
         if profile not in PROFILE_NAMES:
@@ -128,7 +128,7 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             # with 15 drafts, 232.9 / 223.3 with 7, 223.8 / 218.3 with 5; at 16 284.7 / 280.9, 391.9 / 371.5, 383.5 / 364.1
             p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS="8:7,16:7")
         return p
-    if target in registry.ENGINES:
+    if registry.serves(target, engine):
         return registry.profile(target, profile, experts=flashnext_experts, tp=tp, proposer=proposer)
     if target == "inkling":
         if profile not in PROFILE_NAMES:
@@ -650,6 +650,11 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     tp = tp if tp is not None else TARGET_SETTINGS[name].get("default_tp", 1)
     values: dict[str, str] = {}
     values.update({k: v for k, v in TARGET_SETTINGS[name].items() if k.startswith(("HIBANA_", "GLM54_"))})
+    engine = {**user, **(overrides or {})}.get("HIBANA_ENGINE") or "stock"
+    v1 = registry.serves(name, engine)
+    _check(engine == "stock" or (engine == "v1" and v1), "HIBANA_ENGINE must be stock, or v1 for " + ", ".join(registry.OPTIONAL))
+    if v1:
+        values.update({k: v for k, v in registry.settings(name).DEFAULTS.items() if k.startswith(("HIBANA_", "GLM54_"))})
     values.update(overrides or {})
     values.update({k: v for k, v in user.items() if v != "" and k not in (overrides or {})})
     values["HIBANA_TARGET"] = name
@@ -657,7 +662,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     chosen = {**user, **(overrides or {})}.get("HIBANA_PROPOSER")
     if not chosen and TARGET_SETTINGS[name].get("proposer_by_profile"):  # the profile's own drafter (Qwen4)
         values["HIBANA_PROPOSER"] = TARGET_SETTINGS[name]["proposer_by_profile"].get(profile, values["HIBANA_PROPOSER"])
-    defaults = profile_defaults(profile, name, values.get("HIBANA_FLASHNEXT_EXPERTS", "w3"), tp, values["HIBANA_PROPOSER"])
+    defaults = profile_defaults(profile, name, values.get("HIBANA_FLASHNEXT_EXPERTS", "w3"), tp, values["HIBANA_PROPOSER"], engine)
     for k, v in defaults.items():
         if k == "HIBANA_SSM_STATE" and values.get("HIBANA_VERIFY_STATE", "reconstruct") != "reconstruct":
             continue  # the quantized state commits through the verify ring: other accepted states keep FP32
@@ -677,7 +682,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     if defaults.get("HIBANA_SPEC_POLICY") == values.get("HIBANA_SPEC_POLICY") == "budget" and values.get("HIBANA_SPEC") == "0" \
             and "HIBANA_SPEC_POLICY" not in {**user, **(overrides or {})}:
         values.pop("HIBANA_SPEC_POLICY")  # plain decode: the profile's adaptive verification has nothing to verify
-    if name in registry.ENGINES:
+    if v1:
         registry.settings(name).apply_defaults(values, {**user, **(overrides or {})})
     values["HIBANA_PROFILE"] = profile
 
@@ -780,7 +785,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "each other: the budget decides each request's depth itself")
     max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
     _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
-    if name in registry.ENGINES:
+    if v1:
         found = list(registry.settings(name).problems(values, tp=tp))
         _check(not found, "; ".join(found))
     if tp > 1:

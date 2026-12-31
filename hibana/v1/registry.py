@@ -5,12 +5,18 @@ from __future__ import annotations
 from importlib import import_module
 
 ENGINES = ("glm54",)
+OPTIONAL = ("nemochonk",)  # served by their v1 engine under HIBANA_ENGINE=v1, else by hibana/model
 
 
 def _module(name: str, part: str):
-    if name not in ENGINES:
-        raise ValueError(f"no v1 engine for {name!r}; choose from {ENGINES}")
+    if name not in ENGINES + OPTIONAL:
+        raise ValueError(f"no v1 engine for {name!r}; choose from {ENGINES + OPTIONAL}")
     return import_module(f"hibana.v1.models.{name}.{part}")
+
+
+def serves(name: str, chosen: str | None) -> bool:
+    """Whether a v1 engine serves the target; `chosen`: HIBANA_ENGINE."""
+    return name in ENGINES or (name in OPTIONAL and chosen == "v1")
 
 
 def engine(name: str):

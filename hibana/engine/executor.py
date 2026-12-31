@@ -45,6 +45,7 @@ class PrefillBatch:
 
 class Executor:
     timing = False  # benchmarks set True: synchronize to attribute prefill wall time (class attribute: test executors skip __init__)
+    engine = None  # the v1 engine that loaded the model (v1/contract.Engine); None: the shared speculation, graphs and checkpoints
     extras = None  # the model's forward side inputs (`forward_extras()`, e.g. Flash-Next's); class attribute for the same reason
     vision, images = None, None  # the model's image input (engine/contracts.VisionEncoder) and its `media.Encoder`, likewise
     mrope = False  # image tokens rotate by 2-D positions (engine/mrope.py), likewise
@@ -63,6 +64,7 @@ class Executor:
         self.max_context = max_context
         self.model = model
         self.device = model.device
+        self.engine = getattr(model, "engine", None)
         self.extras = model.forward_extras()  # what the model's forwards need beyond the context (None for the 27B)
         self.vision = getattr(model, "vision", None)  # optional: engine/contracts.VisionEncoder
         self.images = Encoder(self.vision, self.device) if self.vision is not None else None
@@ -242,9 +244,13 @@ class Executor:
         after = after_plan_bytes(self.max_batch, self.target)
         check_load_headroom(fixed + per_page * self.kv_pool.num_pages + after["graphs"] + after["first_use"] + after["activations"])
         context = ProposerContext(self.device, self.max_batch, self.max_context)
-        from hibana.proposers.factory import create
-        adapter = create(proposer, k, self.model, context, self.kv_pool.num_pages, draft_precision=draft_precision, draft_dir=draft_dir,
-                         padding_rows=self.kv_pool.padding_rows)
+        if self.engine is not None:
+            adapter = self.engine.drafter(SpecConfig(proposer, k, state_strategy, draft_precision, draft_dir), self.model, context,
+                                          self.kv_pool.num_pages, self.kv_pool.padding_rows)
+        else:
+            from hibana.proposers.factory import create
+            adapter = create(proposer, k, self.model, context, self.kv_pool.num_pages, draft_precision=draft_precision, draft_dir=draft_dir,
+                             padding_rows=self.kv_pool.padding_rows)
         self.set_proposer(adapter, state_strategy=state_strategy)
         self.ledger.record_cuda_allocated("proposer_and_verify")
         if log:
@@ -269,7 +275,7 @@ class Executor:
             proposer.bind_checkpoint_cache(self.state_pool)
         if getattr(proposer, "pages", False):  # HiDraft ranks its pages against the target's cached keys
             proposer.bind_kv_pool(self.kv_pool)
-        self.spec = SpecDecoder(self, proposer, state_strategy)
+        self.spec = SpecDecoder(self, proposer, state_strategy) if self.engine is None else self.engine.round(self, proposer)
 
     def variant(self, seqs) -> str:
         """The graph variant a decode or verification batch needs: "dense" unless the model's side inputs say
@@ -277,7 +283,7 @@ class Executor:
         return self.extras.variant(seqs) if self.extras is not None else "dense"
 
     def capture_graphs(self, log=print) -> None:
-        self.graphs = DecodeGraphs(self)
+        self.graphs = (DecodeGraphs if self.engine is None else self.engine.decode_graphs)(self)
         self.graphs.capture(log=log)
         if self.spec is not None:
             self.spec.capture_graphs(log=log)
@@ -553,6 +559,8 @@ class Executor:
         Nothing while the cache flushes, or for a request that is not cached."""
         if self.cache is None or self.cache.flushing or not req.cache_enabled or not req.cacheable:
             return []
+        if self.engine is not None:
+            return self.engine.cache_policy.checkpoints(req, start, end)
         n = req.prefill_len
         targets = [(rank, t) for rank, t in ((0, req.params.message_boundary), (1, req.branching_seqlen)) if 0 < t < n]
         points: dict[int, list] = {}  # position -> [spare, allocation rank]
@@ -898,7 +906,7 @@ class Executor:
         assert 0 < len(reqs) <= self.max_batch
         spec_reqs = [r for r in reqs if self.spec is not None and self.spec.ready(r)
                      and (r.params.greedy or not self.spec.proposer.requirements.greedy_only)]
-        if spec_reqs and self.spec.depth_policy.choose(reqs) == 0:
+        if spec_reqs and self.spec.depth_policy is not None and self.spec.depth_policy.choose(reqs) == 0:
             spec_reqs = []  # a wide batch at depth 0 (the throughput profile): plain decode; the proposer still follows
         plain = [r for r in reqs if r not in spec_reqs]
         need = len(plain) + (len(spec_reqs) * self.spec.steps if spec_reqs else 0)

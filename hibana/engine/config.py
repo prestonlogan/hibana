@@ -124,6 +124,7 @@ class EngineConfig:
     # --- target and files
     profile: str = "fast"                     # HIBANA_PROFILE: exact / fast / throughput (resolved by the launcher, reported here)
     target: str | None = None                 # HIBANA_TARGET: qwen38 (default) or flashnext
+    engine: str = "stock"                     # HIBANA_ENGINE: v1 serves the target with its engine under hibana/v1/models (NemoChonk); stock: the shared one
     model_alias: str = ""                     # HIBANA_MODEL_ALIAS: the served model name (the id in /v1/models and in responses); root stays the checkpoint id
     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
@@ -149,6 +150,7 @@ class EngineConfig:
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     nemochonk_lm_head: str = "bf16"           # HIBANA_NEMOCHONK_LM_HEAD: bf16 (exact FP32 logits) | fp8 (MXFP8) | w3 (MXFP8 prefill + 3-bit decode)
+    nemochonk_requant_dir: str | None = None  # HIBANA_NEMOCHONK_REQUANT_DIR: gdp5.safetensors and mxfp6.safetensors, the v1 engine's 5- and 6-bit copies (unset: its 8-bit ones)
     nemochonk_trunk: str = "nf12"             # HIBANA_NEMOCHONK_TRUNK: nf12 (lossless 12-bit GDP decode/verify) | fp8 | bf16
     w3_read_ahead_gib: float = 6.0            # HIBANA_W3_READ_AHEAD_GIB: NemoChonk's 3-bit copies are read and checked on the read pool from the start of the load, in attach order, at most this many GiB ahead of the attach (0: each read when attached)
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
@@ -209,6 +211,8 @@ class EngineConfig:
     moe_budget_per_request: int = 0           # the P of HIBANA_MOE_BUDGET=P:B
 
     def __post_init__(self) -> None:
+        if self.engine not in ("stock", "v1"):
+            raise ValueError(f"HIBANA_ENGINE must be stock or v1; got {self.engine!r}")
         if self.nemochonk_lm_head not in ("bf16", "fp8", "w3"):
             raise ValueError(f"HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3; got {self.nemochonk_lm_head!r}")
         if self.nemochonk_trunk not in ("bf16", "nf12", "fp8"):
@@ -247,6 +251,7 @@ class EngineConfig:
         return cls(
             profile=_str(e, "HIBANA_PROFILE", "fast"),
             target=_str(e, "HIBANA_TARGET"),
+            engine=_str(e, "HIBANA_ENGINE", "stock"),
             model_alias=_str(e, "HIBANA_MODEL_ALIAS", ""),
             hf_cache=_str(e, "HIBANA_HF_CACHE") or _str(e, "HF_HOME"),
             flashnext_cache=_str(e, "HIBANA_FLASHNEXT_CACHE"),
@@ -271,6 +276,7 @@ class EngineConfig:
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             nemochonk_lm_head=_str(e, "HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
+            nemochonk_requant_dir=_str(e, "HIBANA_NEMOCHONK_REQUANT_DIR"),
             nemochonk_trunk=_str(e, "HIBANA_NEMOCHONK_TRUNK", "nf12"),
             w3_read_ahead_gib=float(_str(e, "HIBANA_W3_READ_AHEAD_GIB") or 6.0),
             vision=_flag(e, "HIBANA_VISION"),

@@ -30,6 +30,7 @@ class Engine:
     round: type[Round]
     decode_graphs: type[DecodeGraphs]
     cache_policy: CachePolicy
+    kernels: tuple[Callable, ...] = ()  # the loaders of the extensions its first uses call (kernels/builds.py)
 
 
 class DecodeGraphs(Protocol):
@@ -60,6 +61,7 @@ class Round:
     this holds only the counters and the pass-throughs the executor, the server and device acceptance read."""
 
     on_wait = None  # the engine loop's hook: it hands streamed tokens over while the host waits for the GPU
+    depth_policy = None  # `choose(reqs)`: the drafts a round verifies, 0 for plain decode; None: always the round's own
     timing = False  # CLI benchmarks set it; a prototype round reports no phase split
 
     def __init__(self, executor, proposer: Proposer):

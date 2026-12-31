@@ -49,6 +49,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
     at its first use, as before; one listed that the target never calls only costs its build."""
     from hibana.kernels import (accept_match, fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12,
                                 nvfp4_moe, shortlist_rescore, verify_attn_cuda, w3)
+    if cfg.engine == "v1":
+        from hibana.v1 import registry
+        return list(registry.engine(target.name).kernels)
     spec = cfg.spec not in (None, "", "0")  # the server installs its resolved depth; None: a tool without speculation
     loaders = []
     if target.family == "inkling":

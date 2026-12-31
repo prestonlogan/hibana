@@ -593,6 +593,13 @@ def get(name: str | None) -> Target:
 
 def load_model(target: Target, snap: Path, **kwargs):
     """Construct the target's model object; the executor reads its `.target` and `.weights_identity`."""
+    from hibana.engine.config import current
+    if current().engine == "v1":
+        from hibana.distributed import get_tp_info
+        from hibana.kernels import builds
+        from hibana.v1 import registry
+        builds.start(target, current(), get_tp_info().size)
+        return registry.engine(target.name).load(target, snap, **kwargs)
     if target.family == "qwen38":
         from hibana.model.qwen38 import Qwen38 as cls
     elif target.family == "flashnext":
@@ -611,7 +618,6 @@ def load_model(target: Target, snap: Path, **kwargs):
     else:
         raise ValueError(f"no loader for target {target.name!r}")
     from hibana.distributed import get_tp_info
-    from hibana.engine.config import current
     from hibana.kernels import builds
     builds.start(target, current(), get_tp_info().size)  # compile the first-use kernels while the weights load
     from hibana.weights.safetensors import snapshot_identity
