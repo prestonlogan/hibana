@@ -8,8 +8,6 @@ activation rounding.
 
 from __future__ import annotations
 
-import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,14 +18,16 @@ _DIR = Path(__file__).resolve().parent / "csrc"
 
 @lru_cache(maxsize=2)
 def _module(source: str):
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.builds import load_cuda_extension
+    return load_cuda_extension(f"hibana_{Path(source).stem}", _DIR / source)
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
-    src = _DIR / source
-    # One build per source revision (as kernels/w3.py): checkouts of different revisions share the build cache.
-    revision = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_{src.stem}_{revision}", sources=[str(src)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
+
+def _small_module():
+    return _module("hyper_mix_cuda.cu")
+
+
+def _tc_module():
+    return _module("hyper_mix_tc.cu")
 
 
 def hyper_mix_fp8_cuda(normed: torch.Tensor, w_down: torch.Tensor, s_down: torch.Tensor, w_up: torch.Tensor, s_up: torch.Tensor,
@@ -36,5 +36,5 @@ def hyper_mix_fp8_cuda(normed: torch.Tensor, w_down: torch.Tensor, s_down: torch
     scales -> BF16 [M, hidden]."""
     sd, su = s_down.reshape(1).contiguous(), s_up.reshape(1).contiguous()
     if normed.shape[0] <= 4:
-        return _module("hyper_mix_cuda.cu").hyper_mix_fp8(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
-    return _module("hyper_mix_tc.cu").hyper_mix_tc(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
+        return _small_module().hyper_mix_fp8(normed.contiguous(), w_down, sd, w_up, su, int(hidden))
+    return _tc_module().hyper_mix_tc(normed.contiguous(), w_down, sd, w_up, su, int(hidden))

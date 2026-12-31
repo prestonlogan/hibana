@@ -74,6 +74,7 @@ class GatedDeltaNet:
         # z gate can stay a strided view of the qkvz projection (no copy).
         self.norm_weight = w.get(f"{prefix}.norm.weight").to(device).repeat(self.num_v_heads).contiguous()
         self.out = load_fp8_linear(w, [f"{prefix}.out_proj"], device, ROW_PARALLEL)
+        self.in_qkvz_w3 = None
         self._scratch_conv: torch.Tensor | None = None
         self._scratch_ssm: torch.Tensor | None = None
 
@@ -95,8 +96,15 @@ class GatedDeltaNet:
     def _project(self, x: torch.Tensor, x_q: torch.Tensor | None = None):
         if x_q is None:
             x_q = quant_fp8(x, self.in_qkv.input_scale)
-        mixed_qkv = ops.fp8_linear(None, self.in_qkv, x_q=x_q)
-        z = ops.fp8_linear(None, self.in_z, x_q=x_q)
+        rows = x_q.shape[0]
+        if (self.in_qkvz_w3 is not None and ops.w3_decode(self.in_qkv, rows, self.in_qkv.w3_rows)
+                and ops.w3_decode(self.in_z, rows, self.in_z.w3_rows)):
+            from hibana.kernels import w3
+            qkvz = w3.w3_linear(x_q, self.in_qkvz_w3, x_scale=self.in_qkv.input_scale)
+            mixed_qkv, z = qkvz.split([self.conv_dim, self.value_dim], dim=-1)
+        else:
+            mixed_qkv = ops.fp8_linear(None, self.in_qkv, x_q=x_q)
+            z = ops.fp8_linear(None, self.in_z, x_q=x_q)
         b, a = self._project_ba(x)
         return mixed_qkv, z, b, a
 

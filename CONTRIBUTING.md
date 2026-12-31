@@ -116,7 +116,8 @@ engine, pools and graphs read `executor.target`; do not add module-level
 constants for a new model, and keep `config.py` describing the 27B for the
 tools that import it. Validate a new target with layer-by-layer parity
 against a reference server, the CPU contracts, the GPU lifecycle suites and a
-`tools/evaluate.py` run (quality and speed) before it is served.
+`tools/evaluate.py` run (quality and speed) before it is served. List it in
+`docs/models.json`, for the website and other tools ([fields](docs/README.md)).
 
 ## Add a proposer
 
@@ -220,11 +221,11 @@ trailing period:
 
 - `type`: `feat`, `fix`, `perf`, `refactor`, `build`, `ci`, `docs`, `test`, `chore`.
 - `scope`, optional: the package or model touched, such as `engine`, `cache`, `api`, `kernels`, `proposers`,
-  `weights`, `launch`, `27b`, `flashnext`, `nemotron`, `bolt`, `deps`.
+  `weights`, `launch`, `27b`, `flashnext`, `nemotron`, `deps`.
 - A breaking change adds `!` after the scope and explains it in the body.
 
 ```
-perf(bolt): fuse the mamba prefill scan and grouped normalization
+perf(nemotron): fuse the mamba prefill scan and grouped normalization
 fix(nemotron): size the grammar for the served vocabulary
 docs: a launch guide for each model in the README
 ```

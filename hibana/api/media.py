@@ -136,7 +136,8 @@ class Markers:
     def __init__(self, tok, vision):
         self.image_token = vision.image_token
         self.marker = vision.marker
-        self.text = tok.without_specials({vision.image_token, vision.image_start, vision.image_end})
+        self.text = tok.without_specials({vision.image_token, vision.image_start, vision.image_end,
+                                          getattr(vision, "image_break", None)} - {None})
 
     def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         ids, offsets, at = [], [], 0
@@ -157,23 +158,35 @@ class Markers:
 
 
 def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tuple[list[int], int, tuple[media.Image, ...]]:
-    """`ids` with the n-th `<image>` token replaced by `<img>`, the n-th image's placeholders and `</img>`; the message
-    boundary moved past what was inserted before it (0 stays unknown); and the engine's images."""
+    """`ids` with the n-th `<image>` token replaced by optional `image_start`, the n-th image's placeholders
+    (with optional `image_break` between grid rows) and `image_end`; the message boundary moved past what was
+    inserted before it (0 stays unknown); and the engine's images."""
     marks = [i for i, t in enumerate(ids) if t == vision.image_token]
     if len(marks) != len(images):
         raise InvalidRequest(f"the template placed {len(marks)} of the request's {len(images)} images")
+    image_start, image_break = vision.image_start, getattr(vision, "image_break", None)
     out: list[int] = []
     engine_images: list[media.Image] = []
     moved, last = boundary, 0
     for mark, image in zip(marks, images):
         out += ids[last:mark]
-        out.append(vision.image_start)
+        if image_start is not None:
+            out.append(image_start)
         engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens), data=image.data,
-                                         grid=image.grid))
-        out += engine_images[-1].ids
+                                         grid=image.grid, image_break=image_break))
+        pids, breaks = engine_images[-1].ids, 0
+        if engine_images[-1]._has_breaks:
+            rows, cols = image.grid
+            for r in range(rows):
+                if r:
+                    out.append(image_break)
+                    breaks += 1
+                out += pids[r * cols:(r + 1) * cols]
+        else:
+            out += pids
         out.append(vision.image_end)
         last = mark + 1
         if boundary and mark < boundary:
-            moved += image.tokens + 1
+            moved += (1 if image_start is not None else 0) + image.tokens + breaks
     out += ids[last:]
     return out, moved, tuple(engine_images)

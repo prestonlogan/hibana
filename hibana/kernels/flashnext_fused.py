@@ -576,9 +576,9 @@ def _moe_combine_pairs_kernel(Yp, Ids, Wt, S, X, G, Y, e_lo, e_n, stride_yp, str
 
 def moe_combine_pairs(y: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, shared: torch.Tensor, x: torch.Tensor, gate_w: torch.Tensor,
                       e_lo: int = 0, e_n: int = 512) -> torch.Tensor:
-    """`moe_combine(w3_moe(...), shared, x, gate_w)` from `w3_moe(..., pairs=True)`'s FP32 pair outputs y [m*topk, H], bit
-    for bit, without writing the routed sum: ids int32 / weights fp32 [m, topk]; pairs whose expert is outside
-    e_lo .. e_lo + e_n - 1 add nothing."""
+    """`moe_combine(routed, shared, x, gate_w)` from the routed experts' pair outputs y [m*topk, H], bit for bit, without
+    writing the routed sum: y is `w3_moe(..., pairs=True)`'s FP32 or `nvfp4_moe.moe`'s BF16 pairs; ids int32 / weights
+    fp32 [m, topk]; pairs whose expert is outside e_lo .. e_lo + e_n - 1 are never read and add nothing."""
     m, topk = ids.shape
     h = y.shape[1]
     out = torch.empty((m, h), dtype=torch.bfloat16, device=y.device)

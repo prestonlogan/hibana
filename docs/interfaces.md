@@ -37,7 +37,11 @@ scheduler, state manager, radix cache, verifier and proposer contracts do not ch
 
 ## Request state
 
-`Request` owns logical prompt/output history, RNG, stream cursor and lifecycle. Its `RequestState` base groups
+`Request` owns logical prompt/output history, RNG, stream cursor and lifecycle. With `SamplingParams.logprobs`, `output_logprobs`
+holds each output id's log-probability under the model's own law (temperature 1, before top-k and top-p) at the logits
+row that predicted it, whichever path emitted it (prefill, decode, a verify round). Another forward over the same tokens (a
+rescoring prefill) gives slightly different values: GEMM results depend on how many rows share the call, and the FP4
+expert activations amplify that. Its `RequestState` base groups
 resource handles and `committed_len`. Only `StateManager` transfers request page/slot ownership or advances this
 processed prefix. Kernels may write supplied views on the executor's CUDA stream. Callers use pool allocation, free
 and `free_count`, never the private free lists.
@@ -162,8 +166,8 @@ selector effects: dense q is `[B,k,V]`, sparse q and its unique support `[B,k,C]
 proposals. The verifier accepts with `min(1,p[y]/q[y])`, samples a rejection from normalized `max(p-q,0)`, draws a
 target bonus after full acceptance and consumes no target draws past the first rejection; with `accept_soft` s > 0
 it also accepts y when u·q[y] < e^s·p[y] on the same draw u, the residual unchanged. Each sampled request owns
-its generator, seeded or not. MTP proposals are point masses, or with `HIBANA_MTP_SAMPLE` (on in `fast` and `throughput`)
-a sampled batch's drafts drawn from each request's law over the draft head's candidates, with that law as sparse q
+its generator, seeded or not. MTP proposals are point masses, or with `HIBANA_MTP_SAMPLE` (on in `fast`, `throughput`,
+and NemoChonk `exact`) a sampled batch's drafts drawn from each request's law over the draft head's candidates, with that law as sparse q
 ([operations](operations.md#sampled-mtp-drafts)); a `greedy_only` proposer uses ordinary decode for
 positive temperature. For an all-greedy DFlash2 batch, `kernels/draft_selection.py` walks the conditional selector
 lattice on the device with the same candidate rank and tie rules.

@@ -7,7 +7,7 @@ import torch
 from hibana.cache.ssm_format import FP32, SsmFormat, WindowLayout
 from hibana.cache.state_pool import StatePool
 from hibana.engine.config import EngineConfig
-from hibana.target import DEFAULT_TARGET, FLASHNEXT, NEMOTRON
+from hibana.target import DEFAULT_TARGET, FLASHNEXT, NEMOCHONK, NEMOTRON
 
 
 def test_fp32_is_the_targets_state():
@@ -128,9 +128,16 @@ def test_formats_stay_on_their_recurrence():
         with pytest.raises(ValueError, match="gdn state"):
             StatePool(2, torch.device("cpu"), target=gdn, ssm_format=SsmFormat("fp16_sr"))
         assert StatePool(2, torch.device("cpu"), target=gdn).ssm_all.dtype == torch.float32
-    assert {t.recurrence for t in TARGETS.values()} == {"gdn", "mamba2"}
+    assert {t.recurrence for t in TARGETS.values()} == {"gdn", "mamba2", "gdp"}
     for name, t in TARGETS.items():
         assert TARGET_SETTINGS[name].get("recurrence", "gdn") == t.recurrence
+    for bad in ("fp16_sr", "int8", "int4"):
+        with pytest.raises(ValueError, match="gdp state is stored as fp32"):
+            SsmFormat(bad).state_bytes_per_slot(NEMOCHONK)
+        with pytest.raises(ValueError, match="gdp state"):
+            StatePool(2, torch.device("cpu"), target=NEMOCHONK, ssm_format=SsmFormat(bad))
+    assert FP32.state_bytes_per_slot(NEMOCHONK) == NEMOCHONK.state_bytes_per_slot == 32 * (16896 * 3 * 2 + 24 * 64 * 128 * 4)
+    assert StatePool(2, torch.device("cpu"), target=NEMOCHONK).ssm_all.dtype == torch.float32
 
 
 def test_windows_hold_nemotrons_mamba_state():

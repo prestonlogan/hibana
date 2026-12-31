@@ -10,6 +10,9 @@ from hibana.engine.context import ForwardContext
 from hibana.model.gdn_plan import prepare_gdn_prefill
 from hibana.kernels.gdn_prefill import prefill, backend
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                                reason="the SM120 CuTe delta rule: GB10 only")
+
 
 def plan_for(lengths, slots, checkpoints=()):
     t = sum(lengths)

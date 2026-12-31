@@ -5,7 +5,10 @@ Torch's; and the attention output through the indexer."""
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(torch.cuda.get_device_capability() != (12, 1), reason="SM121 kernels")
+from hibana.hardware.gb10 import CAPABILITIES
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() not in CAPABILITIES,
+                                reason="QSA CUDA kernels require GB10 or Thor")
 SCALE = 128 ** -0.5
 
 

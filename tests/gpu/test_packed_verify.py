@@ -10,23 +10,30 @@ from hibana.engine import graph_set
 from hibana.engine.sampler import SamplingParams
 
 
-@pytest.fixture(scope='module')
-def runtime(qwen38):
-    from hibana import config
+@pytest.fixture(scope='module', params=['qwen38', 'muse'])
+def runtime(request):
     from hibana.engine.config import current, using
     from hibana.engine.depth import RowBudget
     from hibana.engine.executor import Executor
     from hibana.engine.prompts import PARAGRAPH
-    from hibana.tokenizer import SnapshotTokenizer
+    from hibana.target import get, load_model
     gc.collect()  # the previous module's executor
     torch.cuda.empty_cache()
-    with using(current().replace(spec_policy='budget')), torch.inference_mode():
-        ex = Executor(qwen38, num_pages=35000, num_slots=12)
-        ex.enable_spec(15, proposer='dflash2', state_strategy='reconstruct', draft_precision='fp8')
+    target = get(request.param)
+    try:
+        snap = target.snapshot_dir()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+    muse = dict(target='muse', w3_decode=False, w3_checkpoint=None, kv_format='nvfp4') if request.param == 'muse' else {}
+    with using(current().replace(spec_policy='budget', **muse)), torch.inference_mode():
+        model = load_model(target, snap, log=None) if muse else request.getfixturevalue('qwen38')
+        ex = Executor(model, num_pages=35000, num_slots=12)
+        ex.enable_spec(15, proposer='dflash2', state_strategy='snapshots' if muse else 'reconstruct',
+                       draft_precision='bf16' if muse else 'fp8')
         ex.capture_graphs(log=print)
         ex.warmup(log=print)
         assert isinstance(ex.spec.depth_policy, RowBudget) and ex.spec.depth_policy.costs
-        tok = SnapshotTokenizer(config.snapshot_dir())
+        tok = target.tokenizer(snap)
         prompts = [tok.encode(PARAGRAPH * n)[:length] for n, length in ((8, 300), (6, 220), (4, 150), (3, 90))]
         yield ex, prompts
         ex.flush_cache()

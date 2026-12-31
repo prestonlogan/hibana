@@ -119,7 +119,7 @@ def test_block_matches_reference(weights, moe, m):
     with torch.inference_mode():
         out = moe(x, None)
         assert out.dtype == torch.bfloat16 and out.shape == x.shape
-        b12x = m > moe.SMALL_ROWS  # b12x rounds less exactly than cutlass and Hibana's kernels
+        b12x = moe.b12x is not None and m > moe.small_rows  # b12x rounds less exactly than cutlass and Hibana's kernels
         assert cos(out, moe.reference(x, quantize_activations=True)) > (B12X_BLOCK_COS if b12x else 0.9999)
         assert cos(out, moe.reference(x)) > 0.998
 
@@ -142,6 +142,8 @@ def test_routing_is_torch_topk(weights, moe, m):
     assert torch.equal(lat, fused[:, moe.experts:].bfloat16())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="the small-call kernels use SM120's block-scaled MMA: GB10 only")
 @pytest.mark.parametrize("m,k,slots,steps", [(16, 22, None, 1), (12, 22, [5, 0, 9], 4), (8, 6, None, 1)])
 def test_small_router_routes_as_route_topk(weights, moe, m, k, slots, steps):
     """The small-call router kernel's own routing (and its padded rows, and a reduced k) is route_topk's, bitwise."""
@@ -155,6 +157,8 @@ def test_small_router_routes_as_route_topk(weights, moe, m, k, slots, steps):
     assert torch.equal(ids, ref_ids) and torch.equal(w, ref_w)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="b12x is SM120 CuTe: GB10 only")
 @pytest.mark.parametrize("m", [1, 9, 64, 600])
 def test_b12x_routed_matches_cutlass(weights, moe, m):
     """FlashInfer's b12x MoE (calls past 16 rows) on the checkpoint's tensors: the routed sum against
@@ -178,6 +182,8 @@ def test_b12x_routed_matches_cutlass(weights, moe, m):
             assert cos(out, ref) > B12X_COS
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+                    reason="the small-call kernels use SM120's block-scaled MMA: GB10 only")
 def test_small_budget_path(weights, moe):
     """Budgeted selection on a small verify call: route_budget's ids through the small kernels (the plan from them)
     equal the large-call path's experts (the routed sum through `cutlass_routed`), to the W4A4 bound."""
@@ -186,7 +192,7 @@ def test_small_budget_path(weights, moe):
     m.keep, m.budget, m.per_request = 6, 64, 0
     ctx = ctx_for("verify", [3, 2], 4)
     big = copy.copy(m)
-    big.SMALL_ROWS = 0
+    big.small_rows = 0
     big.routed = lambda lat, ids, w: cutlass_routed(big, lat, ids, w)
     with torch.inference_mode():
         assert cos(m(x, ctx), big(x, ctx)) > 0.9999
@@ -337,3 +343,41 @@ def test_binding_cap(weights, moe, m, floor, cap):
         assert ids[r][live].tolist() == want
         torch.testing.assert_close(w[r][live], s[r, want] / s[r, want].sum(), rtol=1e-6, atol=1e-7)
     assert (w[real:] == 0).all()
+
+
+@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("m", [4, 16, 40])
+def test_tensor_parallel_ranks_sum_to_the_whole_block(weights, size, m):
+    """Tensor parallel: each rank's block (its range of the 3-bit experts, its 128-column chunks of the shared expert:
+    11, 11, 10 and 10 of 42 on four ranks) gives a partial sum, and the ranks' sum is the whole block's output, through
+    the small-call kernels (<= 16 rows) and the wide path."""
+    from pathlib import Path
+    from hibana.distributed import set_tp_info
+    from hibana.engine.config import current
+    from hibana.model.nemotron.model import load_latent_experts
+    from hibana.model.nemotron.moe import NemotronMoe
+    from hibana.target import NEMOTRON
+    from hibana.weights.w3_checkpoint import CalibratedWeights
+    directory = Path(current().results) / "w3-checkpoints" / "nemotron-current"
+    if not directory.is_dir():
+        pytest.skip(f"no Nemotron W3 checkpoint at {directory}")
+    calibrated = CalibratedWeights(directory, revision=NEMOTRON.model_revision)
+    dev = torch.device("cuda")
+    x = rows(weights[1], m, 100 + m)
+    with torch.inference_mode():
+        whole = NemotronMoe(weights[1], PREFIX, dev, NEMOTRON, w3=load_latent_experts(calibrated, "layers.1", NEMOTRON, dev, parallel=False))
+        expected = whole(x, None).float()
+        del whole
+        total = torch.zeros_like(expected)
+        widths = []
+        for rank in range(size):
+            set_tp_info(rank, size)
+            try:
+                part = NemotronMoe(weights[1], PREFIX, dev, NEMOTRON, w3=load_latent_experts(calibrated, "layers.1", NEMOTRON, dev))
+                widths.append(part.shared_up.out_features)
+                total += part(x, None).float()
+                del part
+            finally:
+                set_tp_info(0, 1)
+    assert sum(widths) == NEMOTRON.shared_expert_intermediate_size and all(w % 128 == 0 for w in widths)
+    assert cos(total, expected) > 0.9999
