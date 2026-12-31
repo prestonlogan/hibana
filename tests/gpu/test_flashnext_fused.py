@@ -42,6 +42,22 @@ def test_gate_mean_and_inject(t):
     _close(fk.inject_combine(hyper, block, inj, HC, H), ref.to(torch.bfloat16))
 
 
+@pytest.mark.parametrize("keep_fp8", [False, True])
+@pytest.mark.parametrize("rows", [1, 4, 8, 10, 16, 17, 64])
+@pytest.mark.parametrize("n,k", [(2048, 512), (4096, 2048), (1024, 2560)])
+def test_nvfp4_trunk_matches_bf16_reference(rows, n, k, keep_fp8):
+    """The packed kernel (up to 16 rows), and flashinfer's GEMM or the kept FP8 copy past it, against the BF16 product."""
+    from hibana.model.flashnext.linear import TrunkLinear
+
+    g = torch.Generator(device="cuda").manual_seed(rows * 31 + n + k)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16, generator=g)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
+    lin = TrunkLinear.from_bf16(w, "nvfp4", keep_fp8=keep_fp8)
+    assert lin.nvfp4 is not None and (lin.scale is not None) == keep_fp8
+    cos = F.cosine_similarity(lin(x).float().flatten(), (x.float() @ w.float().T).flatten(), dim=0).item()
+    assert cos > (0.994 if rows <= 16 or keep_fp8 else 0.985), cos
+
+
 @pytest.mark.parametrize("shape", [(1, 2560), (4, 6144), (3, 640)])
 def test_quant_small_matches_draft_quant(shape):
     from hibana.kernels.draft_fp8 import quant_dynamic

@@ -710,6 +710,12 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     ab = values.get("HIBANA_SPEC_ADAPTIVE_BATCH", "0")
     _check(ab.isdigit(), "HIBANA_SPEC_ADAPTIVE_BATCH must be a non-negative integer (0 = default 4)")
     _check(values.get("HIBANA_FLASHNEXT_EXPERTS", "w3") in ("w3", "nvfp4"), "HIBANA_FLASHNEXT_EXPERTS must be w3 or nvfp4")
+    _check(values.get("HIBANA_FLASHNEXT_TRUNK", "fp8") in ("bf16", "fp8", "nvfp4"),
+           "HIBANA_FLASHNEXT_TRUNK must be bf16, fp8 or nvfp4")
+    _check(not (values.get("HIBANA_FLASHNEXT_TRUNK") == "nvfp4" and values.get("HIBANA_STABLE_NUMERICS") == "1"),
+           "HIBANA_FLASHNEXT_TRUNK=nvfp4 is not shape-stable under HIBANA_STABLE_NUMERICS=1")
+    _check(not (name == "flashnext" and values.get("HIBANA_FLASHNEXT_TRUNK") == "nvfp4" and values.get("HIBANA_W3_DECODE") == "1"),
+           "HIBANA_FLASHNEXT_TRUNK=nvfp4 cannot combine with Flash-Next's calibrated 3-bit copies: set HIBANA_W3_DECODE=0")
     _check(values.get("HIBANA_DRAFT_HEAD", "fp8") in ("fp8", "w3", "w2"), "HIBANA_DRAFT_HEAD must be fp8, w3 or w2")
     _check(values.get("HIBANA_QSA_SPARSE_GRAPHS", "1") in ("0", "1"), "HIBANA_QSA_SPARSE_GRAPHS must be 0 or 1")
     _check(values.get("HIBANA_PLE_RESIDENT", "auto") in ("auto", "0", "1"), "HIBANA_PLE_RESIDENT must be auto, 0 or 1")

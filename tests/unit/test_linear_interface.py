@@ -36,3 +36,21 @@ def test_dequantize_matches_the_packed_sources():
     n = f["nvfp4"]
     ref = unpack_fp4(n.weight, torch.ones(128, 4)) * (n.alpha * n.input_scale_inv).float()
     assert torch.equal(n.dequantize(), ref)
+
+
+def test_an_nvfp4_trunk_matrix_routes_by_row_count(monkeypatch):
+    """Up to NVFP4_ROWS rows take the packed copy; wider calls its GEMM layout, or the FP8 copy of a head that has one."""
+    from hibana.model.flashnext.linear import NVFP4_ROWS, Nvfp4Copy, TrunkLinear
+    assert Nvfp4Copy.fits(2048, 2048) and Nvfp4Copy.fits(1024, 2048)
+    assert not Nvfp4Copy.fits(256, 8192) and not Nvfp4Copy.fits(2048, 320) and not Nvfp4Copy.fits(1032, 512)
+    calls = []
+    for name in ("small", "wide"):
+        monkeypatch.setattr(Nvfp4Copy, name, lambda self, x, name=name: calls.append(name) or torch.zeros(x.shape[0], 1024))
+    copy = Nvfp4Copy(torch.zeros(1024 * 256, dtype=torch.uint8), torch.zeros(1024 * 32, dtype=torch.uint8), torch.ones(1), (1024, 512))
+    lin = TrunkLinear(torch.zeros(1024, 256, dtype=torch.uint8), nvfp4=copy)
+    assert (lin.out_features, lin.in_features, lin.bytes) == (1024, 512, 1024 * 288)
+    assert lin(torch.zeros(1, NVFP4_ROWS, 512, dtype=torch.bfloat16)).shape == (1, NVFP4_ROWS, 1024)
+    lin(torch.zeros(NVFP4_ROWS + 1, 512, dtype=torch.bfloat16))
+    assert calls == ["small", "wide"]
+    # on the CPU, and for shapes the kernels do not take, the precision falls back to FP8
+    assert TrunkLinear.from_bf16(torch.randn(32, 64).to(torch.bfloat16), "nvfp4").scale is not None

@@ -240,22 +240,24 @@ class NemoChonk(nn.Module):
         self.num_streams = NUM_RESIDUAL_STREAMS
         self.weights_identity, self._extras, self.vision = "", None, None
 
-        self.tok_embeddings = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False)
-        self.norm = nn.Parameter(torch.ones((self.hidden_size,), dtype=torch.bfloat16), requires_grad=False)
         self.lm_head_format = current().nemochonk_lm_head
         self.lm_head: Mxfp8Linear | None = None
         self.lm_head_w3: w3.W3Weight | None = None
         self.output_nf12: nf12.Nf12 | None = None
         self.w3_identity: str | None = None
         self.arithmetic_identity = arithmetic_identity(current(), target.experts_per_token)
-        self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format == "bf16" else None
-        self.wide_residual_readout = WideResidualReadout(self.num_streams)
-
         attn_ids = set(target.attention_layer_ids)
-        self.layers = nn.ModuleList([
-            NemoChonkDecoderBlock(i, target.layer_types[i], target.ffn_layer_types[i], target, i if i in attn_ids else None)
-            for i in range(target.num_layers)
-        ])
+        # Allocate parameters directly on `self.device`: building on CPU then `.to(dev)` page-faults ~7.5 GB of
+        # untouched empty host pages across GB10 ATS (~36 s wasted before weights overwrite them).
+        with torch.device(self.device):
+            self.tok_embeddings = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False)
+            self.norm = nn.Parameter(torch.ones((self.hidden_size,), dtype=torch.bfloat16), requires_grad=False)
+            self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format == "bf16" else None
+            self.wide_residual_readout = WideResidualReadout(self.num_streams)
+            self.layers = nn.ModuleList([
+                NemoChonkDecoderBlock(i, target.layer_types[i], target.ffn_layer_types[i], target, i if i in attn_ids else None)
+                for i in range(target.num_layers)
+            ])
 
     def register_pages(self, kv_pool) -> None:
         """Per-page rows beyond K/V in the executor's KV pool: each attention layer's packed FP8 index key."""
@@ -685,20 +687,21 @@ def _load_nemochonk(snap: Path | str, target: Target, device: torch.device | str
 
     snap, dev = Path(snap), torch.device(device)
     params = check_config(target, snap)
-    model = NemoChonk(target=target, device=dev).to(dev)
+    model = NemoChonk(target=target, device=dev)
     weights = MistralWeights(snap)
     all_names = weights.names()
     has_vision = bool(cfg.vision) and any(n.startswith("vision_encoder.") for n in all_names)
 
     if has_vision:
         vc = params.get("vision_encoder") or {}
-        model.vision = PixtralVision(
-            lm_hidden_size=target.hidden_size, hidden_size=vc.get("hidden_size", 2048),
-            num_layers=vc.get("num_hidden_layers", 30), num_heads=vc.get("num_attention_heads", 16),
-            intermediate_size=vc.get("intermediate_size", 6144), patch_size=vc.get("patch_size", 14),
-            spatial_merge_size=vc.get("spatial_merge_size", 2), max_image_size=vc.get("max_image_size", 1540),
-            rope_theta=float(vc.get("rope_theta", 10000.0)), eps=target.rms_norm_eps,
-        ).to(dev)
+        with torch.device(dev):
+            model.vision = PixtralVision(
+                lm_hidden_size=target.hidden_size, hidden_size=vc.get("hidden_size", 2048),
+                num_layers=vc.get("num_hidden_layers", 30), num_heads=vc.get("num_attention_heads", 16),
+                intermediate_size=vc.get("intermediate_size", 6144), patch_size=vc.get("patch_size", 14),
+                spatial_merge_size=vc.get("spatial_merge_size", 2), max_image_size=vc.get("max_image_size", 1540),
+                rope_theta=float(vc.get("rope_theta", 10000.0)), eps=target.rms_norm_eps,
+            )
 
     w3_expert_blocks: set[int] = set()
     if use_w3:

@@ -74,14 +74,15 @@ class NemoChonkMtpHead(nn.Module):
             setattr(self, attr, nn.Parameter(torch.ones((h,), dtype=torch.bfloat16, device=self.device), requires_grad=False))
         self.mtp_linear: Mxfp8Linear | None = None
         self.wq = self.wk = self.wv = self.wqkv = self.wkv = self.wo = None
-        self.indexer = NemoChonkIndexer(
-            layer_id=0, hidden_size=h, n_heads=t.indexer_n_heads, head_dim=t.indexer_head_dim, topk=self.index_topk, eps=INDEXER_NORM_EPS,
-        ).to(self.device)
-        self.moe = NemoChonkShortcutMoe(
-            hidden_size=h, num_experts=t.num_experts, topk=t.experts_per_token, moe_intermediate_size=t.moe_intermediate_size,
-            latent_size=t.moe_latent_size, routed_scale=t.routed_scaling_factor, clamp_scale=ACTIVATION_TANH_CLAMP_SCALE,
-            eps=self.eps, enable_budget=False,
-        ).to(self.device)
+        with torch.device(self.device):
+            self.indexer = NemoChonkIndexer(
+                layer_id=0, hidden_size=h, n_heads=t.indexer_n_heads, head_dim=t.indexer_head_dim, topk=self.index_topk, eps=INDEXER_NORM_EPS,
+            )
+            self.moe = NemoChonkShortcutMoe(
+                hidden_size=h, num_experts=t.num_experts, topk=t.experts_per_token, moe_intermediate_size=t.moe_intermediate_size,
+                latent_size=t.moe_latent_size, routed_scale=t.routed_scaling_factor, clamp_scale=ACTIVATION_TANH_CLAMP_SCALE,
+                eps=self.eps, enable_budget=False,
+            )
         self.moe.ensure_expert_buffers(self.device)
 
         bf16_kv_target = dataclasses.replace(t, kv_row_bytes=0)

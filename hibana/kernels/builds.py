@@ -48,7 +48,7 @@ def needed(target, cfg, tp_size: int = 1) -> list:
     """The extension loaders serving `target` under `cfg` calls at its first uses. A loader missing here still builds
     at its first use, as before; one listed that the target never calls only costs its build."""
     from hibana.kernels import (accept_match, fp8_gemv_cuda, gdn_verify, inkling, kv_copy, nemotron_moe, nf12,
-                                nvfp4_moe, shortlist_rescore, verify_attn_cuda, w3)
+                                nvfp4_moe, nvfp4_tc, shortlist_rescore, verify_attn_cuda, w3)
     if cfg.engine == "v1":
         from hibana.v1 import registry
         return list(registry.engine(target.name).kernels)
@@ -74,7 +74,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         loaders.append(nvfp4_moe._module)
     if target.family == "flashnext":
         from hibana.model.flashnext import ple
-        if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode and verify rows (`small_rows`), the MTP head's decode rows
+        if cfg.flashnext_trunk == "nvfp4":  # its large matrices' decode and verify rows; the others are FP8
+            loaders.append(nvfp4_tc._module)
+        if cfg.flashnext_trunk in ("fp8", "nvfp4"):  # the FP8 trunk's decode and verify rows (`small_rows`), the MTP head's decode rows
             loaders += [inkling._module, fp8_gemv_cuda._module]
         if not ple.resident_on(cfg.ple_resident, tp_size):  # a table in device memory never reads the host maps
             loaders.append(ple._native)
