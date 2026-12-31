@@ -959,29 +959,9 @@ __global__ void transpose_w2_col_kernel(
 // - Strictly ascending k = 0..I-1 + exact group-32 scale factoring -> bit-exact!
 // - Cold-L2 verified: 2.86ms/28L at M=4 high-ov (vs 4.27ms dense), 5.41ms at M=8 (vs 15.35ms dense)!
 template <int SPLIT_K>
-__global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
-    const int32_t* __restrict__ flat_ids,
-    const float* __restrict__ flat_w,
-    const __nv_bfloat16* __restrict__ inter,
-    const uint8_t* __restrict__ w2_col,     // [E, I, N/2]
-    const uint8_t* __restrict__ s2_col,     // [E, I/32, N]
-    float* __restrict__ pair_out_split,     // [pairs, SPLIT_K, N]
-    int pairs, int I, int N) {
-  const int chunk = blockIdx.x;  // 0..2 (256 cols/warp, 8 cols/lane)
-  const int sk = blockIdx.y;     // 0..SPLIT_K-1
-  const int p = blockIdx.z;      // 0..pairs-1
-  const int lane = threadIdx.x;
-  if (p >= pairs) return;
-  const int out_base = chunk * 256 + lane * 8;
-  if (out_base >= N) return;
-  const int e = flat_ids[p];
-  float* dst = pair_out_split + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + out_base;
-  if (e < 0) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) dst[i] = 0.f;
-    return;
-  }
-
+__device__ __forceinline__ void mxfp4_down_sparse_slice(
+    const __nv_bfloat16* inter, const uint8_t* w2_col, const uint8_t* s2_col,
+    int p, int e, int I, int N, int out_base, int lane, int sk, float (&a)[8]) {
   const int N_half = N >> 1;
   const int n_grp = I >> 5;
   const int g_per = n_grp / SPLIT_K;
@@ -992,7 +972,8 @@ __global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
   const uint8_t* w_base = w2_col + static_cast<int64_t>(e) * I * N_half + (out_base >> 1);
   const uint8_t* s_base = s2_col + static_cast<int64_t>(e) * n_grp * N + out_base;
 
-  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) a[i] = 0.f;
   for (int grp = g0; grp < g1; ++grp) {
     const int kbase = grp << 5;
     const __nv_bfloat16 val_lane = in_p[kbase + lane];
@@ -1032,18 +1013,88 @@ __global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
       fma8_inline(v0, w0); fma8_inline(v1, w1); fma8_inline(v2, w2); fma8_inline(v3, w3);
     }
     const uint2 sb = __ldg(reinterpret_cast<const uint2*>(s_base + grp * N));
-    a0 = fmaf(t0, __int_as_float(static_cast<int32_t>(sb.x & 0xFFu) << 23), a0);
-    a1 = fmaf(t1, __int_as_float(static_cast<int32_t>((sb.x >> 8) & 0xFFu) << 23), a1);
-    a2 = fmaf(t2, __int_as_float(static_cast<int32_t>((sb.x >> 16) & 0xFFu) << 23), a2);
-    a3 = fmaf(t3, __int_as_float(static_cast<int32_t>((sb.x >> 24) & 0xFFu) << 23), a3);
-    a4 = fmaf(t4, __int_as_float(static_cast<int32_t>(sb.y & 0xFFu) << 23), a4);
-    a5 = fmaf(t5, __int_as_float(static_cast<int32_t>((sb.y >> 8) & 0xFFu) << 23), a5);
-    a6 = fmaf(t6, __int_as_float(static_cast<int32_t>((sb.y >> 16) & 0xFFu) << 23), a6);
-    a7 = fmaf(t7, __int_as_float(static_cast<int32_t>((sb.y >> 24) & 0xFFu) << 23), a7);
+    a[0] = fmaf(t0, __int_as_float(static_cast<int32_t>(sb.x & 0xFFu) << 23), a[0]);
+    a[1] = fmaf(t1, __int_as_float(static_cast<int32_t>((sb.x >> 8) & 0xFFu) << 23), a[1]);
+    a[2] = fmaf(t2, __int_as_float(static_cast<int32_t>((sb.x >> 16) & 0xFFu) << 23), a[2]);
+    a[3] = fmaf(t3, __int_as_float(static_cast<int32_t>((sb.x >> 24) & 0xFFu) << 23), a[3]);
+    a[4] = fmaf(t4, __int_as_float(static_cast<int32_t>(sb.y & 0xFFu) << 23), a[4]);
+    a[5] = fmaf(t5, __int_as_float(static_cast<int32_t>((sb.y >> 8) & 0xFFu) << 23), a[5]);
+    a[6] = fmaf(t6, __int_as_float(static_cast<int32_t>((sb.y >> 16) & 0xFFu) << 23), a[6]);
+    a[7] = fmaf(t7, __int_as_float(static_cast<int32_t>((sb.y >> 24) & 0xFFu) << 23), a[7]);
   }
+}
+
+template <int SPLIT_K>
+__global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
+    const int32_t* __restrict__ flat_ids,
+    const float* __restrict__ flat_w,
+    const __nv_bfloat16* __restrict__ inter,
+    const uint8_t* __restrict__ w2_col,     // [E, I, N/2]
+    const uint8_t* __restrict__ s2_col,     // [E, I/32, N]
+    float* __restrict__ pair_out_split,     // [pairs, SPLIT_K, N]
+    int pairs, int I, int N) {
+  const int chunk = blockIdx.x;  // 0..2 (256 cols/warp, 8 cols/lane)
+  const int sk = blockIdx.y;     // 0..SPLIT_K-1
+  const int p = blockIdx.z;      // 0..pairs-1
+  const int lane = threadIdx.x;
+  if (p >= pairs) return;
+  const int out_base = chunk * 256 + lane * 8;
+  if (out_base >= N) return;
+  const int e = flat_ids[p];
+  float* dst = pair_out_split + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + out_base;
+  if (e < 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = 0.f;
+    return;
+  }
+
+  float a[8];
+  mxfp4_down_sparse_slice<SPLIT_K>(inter, w2_col, s2_col, p, e, I, N, out_base, lane, sk, a);
   const float wt = flat_w[p];
-  dst[0] = a0 * wt; dst[1] = a1 * wt; dst[2] = a2 * wt; dst[3] = a3 * wt;
-  dst[4] = a4 * wt; dst[5] = a5 * wt; dst[6] = a6 * wt; dst[7] = a7 * wt;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) dst[i] = a[i] * wt;
+}
+
+// Both schedules keep the baseline's eight logical splits. Each CTA owns
+// one expert pair and one 256-column tile.
+template <int WARPS>
+__global__ __launch_bounds__(WARPS * 32) void mxfp4_down_inline_sparse_pair_smem_kernel(
+    const int32_t* __restrict__ ids, const float* __restrict__ weights,
+    const __nv_bfloat16* __restrict__ inter, const uint8_t* __restrict__ w2_col,
+    const uint8_t* __restrict__ s2_col, float* __restrict__ out, int I, int N) {
+  constexpr int SPLIT_K = 8;
+  constexpr int COLS = 8;
+  constexpr int TILE = 32 * COLS;
+  const int p = blockIdx.y;
+  const int e = ids[p];
+  if (e < 0) return;
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int col = blockIdx.x * TILE + lane * COLS;
+  const float wt = weights[p];
+  __shared__ float partial[SPLIT_K][COLS][32];
+
+#pragma unroll 1
+  for (int sk = warp; sk < SPLIT_K; sk += WARPS) {
+    float a[COLS];
+    mxfp4_down_sparse_slice<SPLIT_K>(inter, w2_col, s2_col, p, e, I, N, col, lane, sk, a);
+#pragma unroll
+    for (int i = 0; i < COLS; ++i) partial[sk][i][(lane + 4 * i) & 31] = a[i] * wt;
+  }
+  __syncthreads();
+
+  // Transpose into coalesced stores, using distinct banks on both accesses.
+#pragma unroll
+  for (int sk = warp; sk < SPLIT_K; sk += WARPS) {
+    float* dst = out + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + blockIdx.x * TILE;
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) {
+      const int c = j * 32 + lane;
+      const int i = c % COLS;
+      dst[c] = partial[sk][i][(c / COLS + 4 * i) & 31];
+    }
+  }
 }
 
 template <int SPLIT_K>
@@ -1079,6 +1130,61 @@ std::tuple<torch::Tensor, torch::Tensor> transpose_w2_col(torch::Tensor w2, torc
   return {w2_col, s2_col};
 }
 
+void launch_mxfp4_down_sparse(
+    const int32_t* ids, const float* weights, const __nv_bfloat16* inter,
+    const uint8_t* w2_col, const uint8_t* s2_col, __nv_bfloat16* out, torch::Tensor& pair_split,
+    int M, int K, int I, int L, int split_k, bool use_smem, cudaStream_t stream) {
+  const int pairs = M * K;
+  if (use_smem && M >= 5 && M <= 16 && I == 4096 && L == 768) {
+    const dim3 grid(L / 256, pairs);
+    if (M <= 8) {
+      mxfp4_down_inline_sparse_pair_smem_kernel<8><<<grid, 256, 0, stream>>>(
+          ids, weights, inter, w2_col, s2_col, pair_split.data_ptr<float>(), I, L);
+    } else {
+      mxfp4_down_inline_sparse_pair_smem_kernel<4><<<grid, 128, 0, stream>>>(
+          ids, weights, inter, w2_col, s2_col, pair_split.data_ptr<float>(), I, L);
+    }
+    reduce_pairs_split_kernel<8><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
+        pair_split.data_ptr<float>(), ids, out, K, L);
+  } else if (split_k == 8) {
+    mxfp4_down_inline_sparse_kernel<8><<<dim3((L + 255) / 256, 8, pairs), 32, 0, stream>>>(
+        ids, weights,
+        inter,
+        w2_col, s2_col,
+        pair_split.data_ptr<float>(), pairs, I, L);
+    reduce_pairs_split_kernel<8><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
+        pair_split.data_ptr<float>(), ids,
+        out, K, L);
+  } else {
+    mxfp4_down_inline_sparse_kernel<4><<<dim3((L + 255) / 256, 4, pairs), 32, 0, stream>>>(
+        ids, weights,
+        inter,
+        w2_col, s2_col,
+        pair_split.data_ptr<float>(), pairs, I, L);
+    reduce_pairs_split_kernel<4><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
+        pair_split.data_ptr<float>(), ids,
+        out, K, L);
+  }
+}
+
+torch::Tensor mxfp4_down_sparse(
+    torch::Tensor ids, torch::Tensor weights, torch::Tensor inter,
+    torch::Tensor w2_col, torch::Tensor s2_col, bool use_smem) {
+  const int M = ids.size(0), K = ids.size(1), I = inter.size(1), L = s2_col.size(2);
+  auto out = torch::empty({M, L}, inter.options());
+  if (M == 0) return out;
+  const int split_k = M <= 16 ? 8 : 4;
+  auto pair_split = torch::empty({M * K, split_k, L}, out.options().dtype(torch::kFloat32));
+  launch_mxfp4_down_sparse(
+      ids.data_ptr<int32_t>(), weights.data_ptr<float>(),
+      reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
+      w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), pair_split,
+      M, K, I, L, split_k, use_smem, at::cuda::getCurrentCUDAStream());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor mxfp4_moe_small_sparse(
     torch::Tensor x,
     torch::Tensor topk_ids,
@@ -1087,7 +1193,7 @@ torch::Tensor mxfp4_moe_small_sparse(
     torch::Tensor s1,
     torch::Tensor w2_col,
     torch::Tensor s2_col,
-    double clamp_scale) {
+    double clamp_scale, bool use_smem) {
   const int M = x.size(0);
   const int L = x.size(1);
   const int K = topk_ids.size(1);
@@ -1124,25 +1230,12 @@ torch::Tensor mxfp4_moe_small_sparse(
       reinterpret_cast<__nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       I, K, static_cast<float>(clamp_scale), static_cast<float>(1.0 / clamp_scale));
 
-  if (split_k == 8) {
-    mxfp4_down_inline_sparse_kernel<8><<<dim3((L + 255) / 256, 8, pairs), 32, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
-        w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
-        pair_split.data_ptr<float>(), pairs, I, L);
-    reduce_pairs_split_kernel<8><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), K, L);
-  } else {
-    mxfp4_down_inline_sparse_kernel<4><<<dim3((L + 255) / 256, 4, pairs), 32, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
-        w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
-        pair_split.data_ptr<float>(), pairs, I, L);
-    reduce_pairs_split_kernel<4><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), K, L);
-  }
+  launch_mxfp4_down_sparse(
+      topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
+      reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
+      w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), pair_split,
+      M, K, I, L, split_k, use_smem, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1170,5 +1263,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("router_topk512", &router_topk512, "Fused 512-expert BF16->FP32 sigmoid+bias+topk+scale router");
   m.def("topk_512", &topk_512, "Top-K 512 from precomputed FP32 biased/raw_sig");
   m.def("transpose_w2_col", &transpose_w2_col, "Transpose w2/s2 to column-major");
-  m.def("mxfp4_moe_small_sparse", &mxfp4_moe_small_sparse, "Inline-ballot sparse column-major MXFP4 MoE");
+  m.def("mxfp4_moe_small_sparse", &mxfp4_moe_small_sparse,
+        pybind11::arg("x"), pybind11::arg("topk_ids"), pybind11::arg("topk_weights"),
+        pybind11::arg("w1"), pybind11::arg("s1"), pybind11::arg("w2_col"), pybind11::arg("s2_col"),
+        pybind11::arg("clamp_scale"), pybind11::arg("use_smem") = false);
+  m.def("mxfp4_down_sparse", &mxfp4_down_sparse);
 }

@@ -628,6 +628,7 @@ class MxFp4Experts:
         self.num_experts, self.inter, self.latent = w1.shape[0], w1.shape[1], w1.shape[2] * 2
         self.clamp_scale = float(clamp_scale)
         self.use_cuda_moe = os.environ.get('HIBANA_NEMOCHONK_CUDA_MOE', '0') == '1'
+        self.use_down_smem = current().nemochonk_moe_down_smem
         self.w4a8_prefill = os.environ.get('HIBANA_NEMOCHONK_W4A8_PREFILL', '0') == '1'
         self.use_sparse_w2 = (os.environ.get('HIBANA_NEMOCHONK_SPARSE_W2', '1') == '1'
                               and w2.is_cuda and self.latent % 2 == 0 and self.inter % 32 == 0)
@@ -654,7 +655,10 @@ class MxFp4Experts:
         if self.use_cuda_moe and m <= small_cap:
             from hibana.kernels import mxfp4_moe
             if self.use_sparse_w2:
-                return mxfp4_moe.run_small_sparse(x, topk_ids, topk_weights, self.w1, self.s1, self.w2_col, self.s2_col, self.clamp_scale)
+                return mxfp4_moe.run_small_sparse(
+                    x, topk_ids, topk_weights, self.w1, self.s1, self.w2_col, self.s2_col,
+                    self.clamp_scale, use_smem=self.use_down_smem,
+                )
             return mxfp4_moe.run_small(x, topk_ids, topk_weights, self.w1, self.s1, self.w2, self.s2, self.clamp_scale)
         x = x.contiguous()
         flat_ids = topk_ids.reshape(-1).contiguous()
