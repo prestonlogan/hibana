@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import flashinfer
 import torch
 
 from hibana.engine import graph_set
@@ -70,6 +69,8 @@ class DraftGraphs:
                 st.update(table=table, lengths=torch.ones((depth, b), dtype=torch.int32, device=d))
                 self._capture(st, [ShortAttention(table, st["lengths"][j], scratch) for j in range(depth)])
             st = self._long[b] = self._buffers(b, 1)
+            import flashinfer
+
             st["planned"] = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
                 self._workspace, "NHD", use_cuda_graph=True,
                 qo_indptr_buf=torch.arange(b + 1, dtype=torch.int32, device=d),

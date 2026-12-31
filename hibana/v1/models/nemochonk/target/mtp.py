@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 
-import flashinfer
 import torch
 import torch.nn.functional as F
 
@@ -37,6 +36,8 @@ class MtpLayer:
         self.kv = KvPool(num_pages, device, layer_ids=[0], dtype=torch.bfloat16, target=dataclasses.replace(t, kv_row_bytes=0),
                          padding_rows=padding_rows)
         self.planner = AttentionPlanner(AttentionGeometry(self.heads, 1, self.head_dim))
+        import flashinfer
+
         self._attention = flashinfer.BatchPrefillWithPagedKVCacheWrapper(torch.empty(128 * 2**20, dtype=torch.uint8, device=device), "NHD")
 
     @property
