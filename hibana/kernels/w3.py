@@ -35,7 +35,6 @@ and load through `HIBANA_W3_CHECKPOINT` before graph capture.
 from __future__ import annotations
 
 import hashlib
-import os
 import struct
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -89,6 +88,59 @@ class W3Weight:
     @property
     def bits(self) -> int:
         return self.planes.shape[2]
+
+
+def cat_rows(a: W3Weight, b: W3Weight) -> tuple[W3Weight, W3Weight, W3Weight]:
+    """Concatenate two compatible 3-bit weights along their output rows: returns `(fused, view_a, view_b)` where the
+    last two are zero-copy slices of `fused`, so callers that keep both projections pay no extra memory."""
+    if (a.in_features != b.in_features or a.bits != b.bits or a.codebook != b.codebook or a.lut != b.lut
+            or a.out_features % 32 or b.out_features % 32):
+        raise ValueError("cat_rows requires compatible W3Weight matrices with 32-row aligned outputs")
+    planes = torch.cat([a.planes, b.planes], dim=0).contiguous()
+    scales = torch.cat([a.scales, b.scales], dim=0).contiguous()
+    row_scale = torch.cat([a.row_scale, b.row_scale], dim=0).contiguous()
+    na, nb = a.out_features, b.out_features
+    ta = na // 32
+    fused = W3Weight(planes, scales, row_scale, na + nb, a.in_features, a.codebook, a.lut)
+    view_a = W3Weight(planes[:ta], scales[:ta], row_scale[:na], na, a.in_features, a.codebook, a.lut)
+    view_b = W3Weight(planes[ta:], scales[ta:], row_scale[na:], nb, b.in_features, b.codebook, b.lut)
+    return fused, view_a, view_b
+
+
+def fuse_gdn_qkvz(model) -> int:
+    """Fuse GDN `in_qkv` and `in_z` 3-bit copies into one `in_qkvz_w3` matrix per layer so decode/verify runs one GEMM
+    instead of two; keeps zero-copy views on `in_qkv.w3` and `in_z.w3`."""
+    fused_count = 0
+    for layer in getattr(model, "layers", ()):
+        mixer = getattr(layer, "mixer", None)
+        qkv = getattr(mixer, "in_qkv", None)
+        z = getattr(mixer, "in_z", None)
+        if qkv is None or z is None:
+            continue
+        wq, wz = getattr(qkv, "w3", None), getattr(z, "w3", None)
+        if (wq is None or wz is None or wq.in_features != wz.in_features or wq.bits != wz.bits
+                or wq.codebook != wz.codebook or wq.lut != wz.lut or (wq.out_features + wz.out_features) % 128
+                # Whole 27B (16384 x 5120) already saturates the SMs and spills L2 if fused; fuse smaller shapes.
+                or (wq.out_features + wz.out_features) * wq.in_features > 8192 * 5120):
+            continue
+        fused, qkv.w3, z.w3 = cat_rows(wq, wz)
+        mixer.in_qkvz_w3 = fused
+        fused_count += 1
+    return fused_count
+
+
+def pad_rows(weight: W3Weight, multiple: int = 128) -> W3Weight:
+    """`weight` with zero rows appended up to a multiple of `multiple` output rows (the kernels' row blocks): a
+    tensor-parallel rank's share of a fused projection (Nemotron's Mamba in_proj, 4640 rows at TP=4) need not divide.
+    The padded rows compute zeros; the caller keeps the first `out_features` columns (`ops.fp8_linear`)."""
+    n = -(-weight.out_features // multiple) * multiple
+    if n == weight.out_features:
+        return weight
+    extra = (n - weight.out_features) // 32
+    pad = lambda t: torch.cat([t, t.new_zeros((extra, *t.shape[1:]))])  # noqa: E731
+    return replace(weight, planes=pad(weight.planes), scales=pad(weight.scales),
+                               row_scale=torch.cat([weight.row_scale, weight.row_scale.new_zeros(n - weight.out_features)]),
+                               out_features=n)
 
 
 def interleave_rows(weight: W3Weight, block: int) -> W3Weight:
@@ -246,14 +298,14 @@ def dequantize(w3: W3Weight) -> torch.Tensor:
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
-    from hibana.engine.config import current
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    from hibana.hardware.gb10 import build_tag
+    tag = build_tag()
     # Images can restore older source timestamps into a shared build cache.
     # Separate source revisions so Ninja cannot reuse another revision's object.
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
-    return load(name=f"hibana_w3_gemm_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
+    return load(name=f"hibana_w3_gemm_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
 
 
 _WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -267,12 +319,23 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (14336, 5120, 16): 1, (14336, 5120, 32): 1, (14336, 5120, 64): 1,
     (4096, 5120, 16): 4, (4096, 5120, 32): 4, (4096, 5120, 64): 2,
     (5120, 4096, 16): 4, (5120, 4096, 32): 1, (5120, 4096, 64): 2,
-    (13312, 2560, 16): 4,  # Flash-Next's trunk at decode and verify widths, measured on GB10
+    (13312, 2560, 16): 4,  # Flash-Next's trunk at decode and verify widths
+    # Flash-Next GDN fused in_qkvz at TP=4: 4 splits matches the separate projections' K-split and is faster at 64 rows
+    (4096, 2560, 64): 4,
     # Inkling's attention copies: q|k|v|gate, q|gate, k or v, o
     (8192, 2304, 16): 1, (8192, 2304, 32): 1, (8192, 2304, 64): 1,
     (6144, 2304, 16): 1, (6144, 2304, 32): 1, (6144, 2304, 64): 1,
     (1024, 2304, 16): 9, (1024, 2304, 32): 3, (1024, 2304, 64): 3,
     (2304, 3072, 16): 4, (2304, 3072, 32): 4, (2304, 3072, 64): 4,
+    # NemoChonk's copies: GDP q|k|v|gate, out; attention q|k|v, o; shared/dense FFN; output
+    (18432, 3072, 16): 1, (18432, 3072, 32): 1, (18432, 3072, 64): 1,
+    (3072, 1536, 16): 6, (3072, 1536, 32): 4, (3072, 1536, 64): 4,
+    (4608, 3072, 16): 4, (4608, 3072, 32): 1, (4608, 3072, 64): 1,
+    (3072, 4096, 16): 8, (3072, 4096, 32): 4, (3072, 4096, 64): 4,
+    (4096, 3072, 16): 6, (4096, 3072, 32): 3, (4096, 3072, 64): 1,
+    (12288, 3072, 16): 1, (12288, 3072, 32): 1, (12288, 3072, 64): 1,
+    (3072, 12288, 16): 8, (3072, 12288, 32): 4, (3072, 12288, 64): 4,
+    (262144, 3072, 16): 1, (262144, 3072, 32): 1, (262144, 3072, 64): 1,
 }
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 
@@ -295,6 +358,7 @@ def splits_for(n: int, k: int, m: int = 16) -> int:
 WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     # the 27B: MLP gate_up, down; GDN in_qkv, in_z (and attention o), out; attention qkv; DFlash2 draft q, o
     (34816, 5120): {48: None, 64: (4143, 1), 128: (8183, 1)},
+    (8192, 5120): {48: None, 64: None, 128: (8183, 1)},
     (5120, 17408): {48: None, 64: (2244, 1), 128: (8183, 2)},
     (10240, 5120): {48: None, 64: (4143, 1), 128: (8183, 1)},
     (6144, 5120): {48: (2244, 1), 64: (4144, 1), 128: (4243, 1)},
@@ -307,6 +371,15 @@ WIDE: dict[tuple[int, int], dict[int, tuple[int, int] | None]] = {
     (6144, 2304): {48: (4144, 1), 64: (2144, 1), 128: (4142, 1)},
     (1024, 2304): {48: (2144, 3), 64: (2144, 3), 128: (2144, 1)},
     (2304, 3072): {48: (2144, 1), 64: (2144, 1), 128: (4142, 1)},
+    # NemoChonk's copies: GDP q|k|v|gate, out; attention q|k|v, o; shared/dense FFN; output
+    (18432, 3072): {48: (3144, 1), 64: (2144, 1), 128: (8144, 1)},
+    (3072, 1536): {48: (2144, 1), 64: (2144, 1), 128: (8144, 1)},
+    (4608, 3072): {48: (3144, 1), 64: (2144, 1), 128: (8144, 1)},
+    (3072, 4096): {48: (3143, 4), 64: (2144, 2), 128: (8144, 1)},
+    (4096, 3072): {48: (3143, 1), 64: (4142, 1), 128: (8144, 1)},
+    (12288, 3072): {48: None, 64: (4142, 1), 128: (8144, 1)},
+    (3072, 12288): {48: None, 64: (4142, 4), 128: (8144, 1)},
+    (262144, 3072): {48: (3144, 1), 64: (4143, 1), 128: (8144, 1)},
 }
 
 
@@ -348,9 +421,11 @@ def quant_groups(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return out, scale
 
 
-def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None, splits: int | None = None) -> torch.Tensor:
+def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None, splits: int | None = None,
+              out: torch.Tensor | None = None) -> torch.Tensor:
     """y = x @ W^T for x [M, K] in BF16 (quantized per row and 32-group here) or E4M3 with its scale; M <= MAX_ROWS.
-    Returns BF16 [M, N]."""
+    Returns BF16 [M, N]. An optional `out` must be a contiguous BF16 [M, N] tensor on
+    `x.device` with a 4-byte-aligned data pointer."""
     m, k = x.shape
     n = w3.out_features
     if m > MAX_ROWS or k != w3.in_features:
@@ -366,14 +441,21 @@ def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None
         config, parts = wide
         rows = 16 * (config // 1000) * (config // 100 % 10)
         ws, counters = _workspace(x.device, parts * m * n if parts > 1 else 0, (n // 64) * -(-m // rows))
-        return _module().w3_gemm_wide(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, config, parts, ws, counters)
+        return _module().w3_gemm_wide(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, config, parts, ws, counters, out)
     if m > NARROW_ROWS:  # two-bit copies: the narrow kernel in parts
         tail = None if scale.numel() == 1 else scale
+        if out is not None:
+            if out.shape != (m, n):
+                raise ValueError(f"w3_linear: out shape {tuple(out.shape)} != ({m}, {n})")
+            for i in range(0, m, NARROW_ROWS):
+                j = min(m, i + NARROW_ROWS)
+                w3_linear(x_q[i:j], w3, scale if tail is None else tail[i:j], splits, out=out[i:j])
+            return out
         return torch.cat([w3_linear(x_q[i:i + NARROW_ROWS], w3, scale if tail is None else tail[i:i + NARROW_ROWS], splits)
                           for i in range(0, m, NARROW_ROWS)])
     splits = splits or splits_for(n, k, m)
     ws, counters = _workspace(x.device, splits * m * n if splits > 1 else 0, n // 128)
-    return _module().w3_gemm(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, splits, ws, counters)
+    return _module().w3_gemm(x_q, scale, w3.planes, w3.scales, w3.row_scale, w3.lut, splits, ws, counters, out)
 
 
 # ------------------------------------------------------------------ attaching to the served model
@@ -408,6 +490,7 @@ def attach_model(model, log=print, codebook=DEFAULT_CODEBOOK) -> dict:
     for (_, lin), w3 in zip(todo, copies):
         lin.w3 = w3
         total += lin.w3.bytes; count += 1
+    fuse_gdn_qkvz(model)
     torch.cuda.synchronize()
     model.w3_identity = calibrated.identity if calibrated else "nearest:" + str(codebook)
     _module()  # build the kernel before serving starts

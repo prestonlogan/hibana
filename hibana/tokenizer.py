@@ -10,8 +10,17 @@ from tokenizers import Tokenizer
 
 
 class SnapshotTokenizer:
-    def __init__(self, snap: Path):
+    def __init__(self, snap: Path, text_tokens: tuple[str, ...] = ()):
+        """`text_tokens`: added tokens that decode as text even where the vocabulary marks them special (Qwen4's
+        tokenizer-compat marks <think> and <tool_call> special, which the Qwen3.8 vocabularies do not, so a decode that
+        skips special tokens dropped the tags the reply parsers split on)."""
         self._tok = Tokenizer.from_file(str(snap / "tokenizer.json"))
+        if text_tokens:
+            spec = json.loads(self._tok.to_str())
+            for t in spec["added_tokens"]:
+                if t["content"] in text_tokens:
+                    t["special"] = False
+            self._tok = Tokenizer.from_str(json.dumps(spec))
 
     def encode(self, text: str) -> list[int]:
         # The chat template already carries every special token, so never add any.
@@ -24,12 +33,18 @@ class SnapshotTokenizer:
 
     def without_specials(self, ids: set[int]) -> SnapshotTokenizer:
         """This tokenizer with the added tokens `ids` matched in text no more: their strings encode as text."""
+        # Random, since the renamed entry still matches: a request that knew it could write the hidden token.
+        return self._renamed(lambda t: f"\x00hibana-unmatched-{secrets.token_hex(16)}\x00" if t["id"] in ids else t["content"])
+
+    def with_markers(self, markers: dict[str, str]) -> SnapshotTokenizer:
+        """This tokenizer with each added token of `markers` decoding as its marker, so that a reply parser tells the
+        token from the same characters written as text."""
+        return self._renamed(lambda t: markers.get(t["content"], t["content"]))
+
+    def _renamed(self, content) -> SnapshotTokenizer:
         spec = json.loads(self._tok.to_str())
-        # keep each entry, with content no text holds: dropping one renumbers the added tokens after it. Random, since
-        # the renamed entry still matches: a request that knew it could write the hidden token.
-        for t in spec["added_tokens"]:
-            if t["id"] in ids:
-                t["content"] = f"\x00hibana-unmatched-{secrets.token_hex(16)}\x00"
+        for t in spec["added_tokens"]:  # keep each entry: dropping one renumbers the added tokens after it
+            t["content"] = content(t)
         out = SnapshotTokenizer.__new__(SnapshotTokenizer)
         out._tok = Tokenizer.from_str(json.dumps(spec))
         return out

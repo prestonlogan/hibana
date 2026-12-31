@@ -73,6 +73,31 @@ def test_cancelled_request_with_output_is_recorded(tmp_path):
     assert doc["reason"] == "cancelled" and doc["output_ids"] == req.output_ids
 
 
+def test_reason_is_the_one_the_client_gets(tmp_path):
+    # A reply holding the tool-call token records tool_calls; a cancel records why: a stop string ends with "stop", a
+    # client that went away with "disconnected", and the first reason given holds.
+    ex = FakeExecutor(pages=1000, slots=4)
+    sched = Scheduler(ex)
+    sink = sched.sink = TraceSink(tmp_path, tool_call_id=1002)  # the third output token
+    called, plain = (sched.submit([1, 2], SamplingParams(max_new_tokens=8)) for _ in range(2))
+    stopped, gone = (sched.submit([1, 2], SamplingParams(max_new_tokens=8)) for _ in range(2))
+    ex.eos_after.update({called.request_id: 3})
+    sched.step()
+    while len(stopped.output_ids) < 2:
+        sched.step()
+    sched.cancel(stopped, "stop")
+    sched.cancel(stopped, "disconnected")
+    sched.cancel(gone, "disconnected")
+    plain.cancel("cancelled")
+    sched.run_until_idle()
+    _drain(sink, 4)
+    reasons = {doc["id"]: doc["reason"] for doc in iter_records(tmp_path)}
+    assert reasons == {called.request_id: "tool_calls", plain.request_id: "cancelled",
+                       stopped.request_id: "stop", gone.request_id: "disconnected"}
+    assert called.finish_reason == "stop"  # the engine's own reason is unchanged
+    assert (sched.metrics.finished, sched.metrics.cancelled) == (2, 2)
+
+
 @pytest.mark.parametrize("accepted", [0, 1, 3])
 def test_speculative_rounds_record_proposals_and_targets(accepted):
     pool = SimpleNamespace(ssm_all=torch.zeros((1, 2, 1)), conv_all=torch.zeros((1, 2, 1)), num_slots=2)

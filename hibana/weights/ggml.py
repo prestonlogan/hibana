@@ -1,6 +1,6 @@
 # Copyright (c) 2023-2026 The ggml authors
 # SPDX-License-Identifier: MIT
-"""Reference readers for GGML blocks stored in Bolt's safetensors weights.
+"""Reference readers for GGML blocks stored in safetensors weights.
 
 Q8_0 is [rows, K/32, 34] bytes; IQ2_XS/XXS use [rows, K/256, 74/66]. These
 are GGML encodings even though the enclosing file is not GGUF. Decoding

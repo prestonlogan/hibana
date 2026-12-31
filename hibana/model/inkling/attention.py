@@ -66,13 +66,15 @@ def padded_linear(weight: torch.Tensor, precision: str) -> TrunkLinear:
 def project(linear: TrunkLinear, x: torch.Tensor) -> torch.Tensor:
     """`linear(x)` for decode-sized calls: a BF16 or FP8 matrix times up to `kernels.GEMV_ROWS` rows runs
     `kernels.gemv` (BF16 at one row: 232-245 GB/s against 160 through cuBLAS's GEMV; FP8 keeps the activations in
-    BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3). A BF16 matrix's 12-bit copy (`linear.nf12`) is what
-    those calls and `qkv`'s read, the same bits out; wider calls keep the BF16 matrix."""
-    weight = linear.weight if linear.nf12 is None else linear.nf12
-    if linear.w3 is None and x.dim() == 2 and x.shape[0] <= kernels.GEMV_ROWS:
-        return kernels.gemv(x.contiguous(), weight, scales=None if linear.scale is None else linear.scale.reshape(1))
-    if linear.w3 is None and linear.scale is None and x.dim() == 2 and x.shape[0] <= kernels.QKV_ROWS and linear.in_features % 256 == 0:
-        return kernels.qkv(x.contiguous(), weight)  # a BF16 matrix past `gemv`'s rows: still at the read's cost
+    BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3). A BF16 matrix's 12-bit copy (`linear.nf12`) runs
+    `nf12.nf12_linear` up to `kernels.QKV_ROWS` rows, the same bits out; wider calls keep the BF16 matrix."""
+    if linear.w3 is None and x.dim() == 2:
+        if linear.nf12 is not None and x.shape[0] <= kernels.QKV_ROWS:
+            return nf12.nf12_linear(x.contiguous(), linear.nf12)
+        if x.shape[0] <= kernels.GEMV_ROWS:
+            return kernels.gemv(x.contiguous(), linear.weight, scales=None if linear.scale is None else linear.scale.reshape(1))
+        if linear.scale is None and x.shape[0] <= kernels.QKV_ROWS and linear.in_features % 256 == 0:
+            return kernels.qkv(x.contiguous(), linear.weight)  # a BF16 matrix past `gemv`'s rows: still at the read's cost
     return linear(x)
 
 
@@ -343,8 +345,11 @@ class Attention:
         if w3:
             pq, pk, pv = self._decode_w3(x)
         elif t <= kernels.QKV_ROWS:  # one launch, past `gemv`'s rows on the tensor cores: the stacked BF16 or E4M3 matrix, or the BF16 one's copy
-            stacked = (self.qkv12,) if self.qkv12 is not None else (self.qkv, nq, nq + nk, self.qkv_scales)
-            p = (kernels.gemv if t <= kernels.GEMV_ROWS else kernels.qkv)(x if sets == 3 else x[0], *stacked)
+            inp = x if sets == 3 else x[0]
+            if self.qkv12 is not None:
+                p = nf12.nf12_linear(inp, self.qkv12)
+            else:
+                p = (kernels.gemv if t <= kernels.GEMV_ROWS else kernels.qkv)(inp, self.qkv, nq, nq + nk, self.qkv_scales)
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         else:
             pq, pk, pv = project(self.query, x[0]), project(self.wk, x[sets // 2]), project(self.wv, x[-1])
