@@ -23,6 +23,29 @@ def fourbit_enabled(prefix: str, family: str) -> bool:
     return family in fams
 
 
+_REQUANTIZED: dict[str, object] = {}
+
+
+def requantized(kind: str, name: str, device: torch.device) -> dict[str, torch.Tensor] | None:
+    """Error-minimizing (GPTQ) low-bit copies of one matrix, made ahead of time from the published weights.
+
+    HIBANA_NEMOCHONK_REQUANT_DIR holds gdp5.safetensors ({layer}.p5, .sz5) and mxfp6.safetensors ({prefix}.p6, .p6_exp).
+    Unset, or a matrix that is not in the file: None, and the caller rounds the published weights itself."""
+    root = os.environ.get("HIBANA_NEMOCHONK_REQUANT_DIR", "")
+    if not root:
+        return None
+    path = os.path.join(root, f"{kind}.safetensors")
+    if path not in _REQUANTIZED:
+        from safetensors import safe_open
+        f = safe_open(path, framework="pt", device="cpu")
+        _REQUANTIZED[path] = (f, frozenset(f.keys()))
+    f, keys = _REQUANTIZED[path]
+    fields = ("p5", "sz5") if kind == "gdp5" else ("p6", "p6_exp")
+    if f"{name}.{fields[0]}" not in keys:
+        return None
+    return {k: f.get_tensor(f"{name}.{k}").to(device).contiguous() for k in fields}
+
+
 def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     """Convert FP32 power-of-two block scales to UE8M0 uint8 exponents."""
     if scale.dtype == torch.uint8:
@@ -230,23 +253,13 @@ class MxFp8Linear:
                     "ffn" if ".ffn.ffn." in _p0 else
                     "attn" if (".attention." in _p0 or ".indexer." in _p0) else "")
             if _fam in _p6_fams:
-                _use_m6g = os.environ.get("HIBANA_NEMOCHONK_MXFP6_GPTQ", "1") == "1"
-                _m6g_hit = False
-                if _use_m6g:
-                    _m6g_path = os.environ.get("HIBANA_NEMOCHONK_MXFP6_GPTQ_PATH") or os.path.expanduser("~/experiments/nemochonk-prose-goal/caches/shared_ffn_all_mxfp6_gptq_16k.pt")
-                    if not hasattr(MxFp8Linear, "_m6g_cache"):
-                        MxFp8Linear._m6g_cache = torch.load(_m6g_path, map_location="cpu", weights_only=False)
-                    if _p0 in MxFp8Linear._m6g_cache:
-                        _e = MxFp8Linear._m6g_cache[_p0]
-                        obj.p6 = _e["p6"].to(device=device, non_blocking=True).contiguous()
-                        obj.p6_exp = _e["p6_exp"].to(device=device, non_blocking=True).contiguous()
-                        obj._p6_family = _fam
-                        _m6g_hit = True
-                if not _m6g_hit:
-                    _codes, _psb = _sim6_codes(obj.qweight, obj.scale)
+                packed6 = requantized("mxfp6", _p0, device)
+                if packed6 is not None:
+                    obj.p6, obj.p6_exp = packed6["p6"], packed6["p6_exp"]
+                else:
+                    _codes, obj.p6_exp = _sim6_codes(obj.qweight, obj.scale)
                     obj.p6 = _pack6_dense_bytes(_codes)
-                    obj.p6_exp = _psb
-                    obj._p6_family = _fam
+                obj._p6_family = _fam
         return obj
 
     @property
@@ -351,7 +364,7 @@ class Bf16Linear:
 
     def __init__(self, weight: torch.Tensor, *, parts: tuple[int, ...] | None = None, use_nf12: bool = False,
                  use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, q8asym_4bit: bool = False,
-                 q8asym_had_block: int = 0, shard: Shard = REPLICATED):
+                 shard: Shard = REPLICATED):
         self.weight = weight.contiguous()
         self.scale = None
         self.shard = shard
@@ -371,7 +384,7 @@ class Bf16Linear:
                 _obj.sz7 = _sz7
                 self.q8asym = _obj
             else:
-                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail, bits4=q8asym_4bit, had_block=q8asym_had_block)
+                self.q8asym = q8asym_mod.pack(self.weight, tail_rows=q8asym_tail, bits4=q8asym_4bit)
             self.nf11 = None
             self.nf12 = None
         else:
@@ -388,12 +401,12 @@ class Bf16Linear:
     @classmethod
     def load(cls, w, names: list[str], device: torch.device, *, use_nf12: bool = False,
              use_q8asym: bool = False, q8asym_tail: int = 0, q8asym_bits: int = 0, q8asym_4bit: bool = False,
-             q8asym_had_block: int = 0, shard: Shard = REPLICATED) -> "Bf16Linear":
+             shard: Shard = REPLICATED) -> "Bf16Linear":
         tensors = [w.get(n).to(device) for n in names]
         parts = tuple(t.shape[0] for t in tensors) if len(tensors) > 1 and len(tensors) <= 3 else None
         weight = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
         return cls(shard(weight), parts=parts, use_nf12=use_nf12, use_q8asym=use_q8asym, q8asym_tail=q8asym_tail, q8asym_bits=q8asym_bits,
-                   q8asym_4bit=q8asym_4bit, q8asym_had_block=q8asym_had_block, shard=shard)
+                   q8asym_4bit=q8asym_4bit, shard=shard)
 
     @property
     def out_features(self) -> int:

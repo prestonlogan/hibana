@@ -163,8 +163,6 @@ class Q8G32Asym:
     sz4: torch.Tensor | None = None   # float16 [N_main, K // 32, 2] for p4 codes
     p5: torch.Tensor | None = None    # packed-5 bytes [N_main, K*5/8] (GPTQ 5-bit GDP)
     sz5: torch.Tensor | None = None   # float16 [N_main, K // 32, 2] for p5 codes
-    w_tail_p4: torch.Tensor | None = None  # Hadamard-rotated BF16 tail for M<=8 p4 path (leaves w_tail intact for M>8)
-    had_b: int = 0                    # Block-Hadamard size (0 = disabled)
 
     @property
     def out_features(self) -> int:
@@ -185,28 +183,10 @@ class Q8G32Asym:
             b += self.p4.numel() + self.sz4.numel() * 2
         if self.p5 is not None:
             b += self.p5.numel() + self.sz5.numel() * 2
-        if self.w_tail_p4 is not None:
-            b += self.w_tail_p4.numel() * 2
         return b
 
 
-_HAD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
-
-
-def _hadamard_matrix(b: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-    key = (b, str(device), dtype)
-    h = _HAD_CACHE.get(key)
-    if h is None:
-        import math
-        m = torch.tensor([[1.0]], dtype=torch.float32, device=device)
-        while m.shape[0] < b:
-            m = torch.cat([torch.cat([m, m], dim=1), torch.cat([m, -m], dim=1)], dim=0)
-        h = (m / math.sqrt(b)).to(dtype).contiguous()
-        _HAD_CACHE[key] = h
-    return h
-
-
-def pack(weight: torch.Tensor, tail_rows: int = 0, bits4: bool = False, had_block: int = 0) -> Q8G32Asym:
+def pack(weight: torch.Tensor, tail_rows: int = 0, bits4: bool = False) -> Q8G32Asym:
     n, k = weight.shape
     if not weight.is_cuda or weight.dtype != torch.bfloat16 or k % GROUP != 0:
         raise ValueError("Q8G32Asym requires CUDA BF16 [N, K] with K % 32 == 0")
@@ -220,16 +200,7 @@ def pack(weight: torch.Tensor, tail_rows: int = 0, bits4: bool = False, had_bloc
     obj = Q8G32Asym(q, sz, w_tail, k)
     if bits4:
         # 4-bit layers keep the 8-bit copy for M>8 but skip the 6-bit copy to save memory.
-        if had_block > 0 and k % had_block == 0:
-            hf = _hadamard_matrix(had_block, weight.device, torch.float32)
-            w_rot = (w_main.float().view(w_main.shape[0], k // had_block, had_block) @ hf).to(torch.bfloat16).reshape_as(w_main).contiguous()
-            obj.p4, obj.sz4 = pack4(w_rot)
-            if w_tail is not None:
-                obj.w_tail_p4 = (w_tail.float().view(w_tail.shape[0], k // had_block, had_block) @ hf).to(torch.bfloat16).reshape_as(w_tail).contiguous()
-            obj.had_b = had_block
-            del w_rot
-        else:
-            obj.p4, obj.sz4 = pack4(w_main)
+        obj.p4, obj.sz4 = pack4(w_main)
     elif (os.environ.get("HIBANA_NEMOCHONK_Q8_6BIT", "0") == "1"
           and n >= int(os.environ.get("HIBANA_NEMOCHONK_Q8_6BIT_MIN_ROWS", "8192") or 0)):
         codes6, sz6 = module().pack_q8g32_asym6(w_main)
@@ -255,17 +226,9 @@ def gemv4_relu2(x: torch.Tensor, p4: torch.Tensor, sz4: torch.Tensor, clamp_scal
 def gemv(x: torch.Tensor, q8: Q8G32Asym) -> torch.Tensor:
     xc = x.contiguous()
     if q8.p4 is not None and 1 <= xc.shape[0] <= 8:
-        if q8.had_b > 0:
-            b = q8.had_b
-            hb = _hadamard_matrix(b, xc.device, xc.dtype)
-            xc_in = (xc.view(xc.shape[0], xc.shape[1] // b, b) @ hb).reshape_as(xc).contiguous()
-            wt = q8.w_tail_p4 if q8.w_tail_p4 is not None else q8.w_tail
-        else:
-            xc_in = xc
-            wt = q8.w_tail
-        if wt is not None:
-            return module().q8g32_packed4_gemv_with_bf16_tail(xc_in, q8.p4, q8.sz4, wt)
-        return module().q8g32_packed4_gemv(xc_in, q8.p4, q8.sz4)
+        if q8.w_tail is not None:
+            return module().q8g32_packed4_gemv_with_bf16_tail(xc, q8.p4, q8.sz4, q8.w_tail)
+        return module().q8g32_packed4_gemv(xc, q8.p4, q8.sz4)
     if q8.p5 is not None and 1 <= xc.shape[0] <= 8:
         if q8.w_tail is not None:
             return module().q8g32_packed5_gemv_with_bf16_tail(xc, q8.p5, q8.sz5, q8.w_tail)
