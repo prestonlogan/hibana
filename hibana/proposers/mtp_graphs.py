@@ -38,6 +38,44 @@ class _ZeroPlanMqaWrapper:
         )
 
 
+class AcceptedKvGraphs:
+    """Replay target-conditioned feedback at the exact eager projection row count."""
+
+    def __init__(self, head, max_rows: int):
+        self._graphs = {}
+        key, value = head.kv.cache(0)
+        sizes = tuple(n for n in (1, 2, 3, 4, 6, 8) if n <= min(max_rows, key.shape[0]))
+        if not sizes:
+            return
+        pool = torch.cuda.graph_pool_handle()
+        # Warmup writes unique pages. Restore the rows if the pool has too few spare pages.
+        start = key.shape[0] - sizes[-1]
+        saved = (key[start:].clone(), value[start:].clone())
+        try:
+            for n in sizes:
+                tokens = torch.zeros(n, dtype=torch.int64, device=head.device)
+                hidden = torch.zeros((n, head.hidden_width), dtype=torch.bfloat16, device=head.device)
+                positions = torch.zeros_like(tokens)
+                pages = torch.arange(start, start + n, dtype=torch.int32, device=head.device)
+                graph = graph_set.capture(pool, lambda: head.write_kv(tokens, hidden, positions, pages))
+                self._graphs[n] = (graph, tokens, hidden, positions, pages)
+        finally:
+            key[start:].copy_(saved[0])
+            value[start:].copy_(saved[1])
+
+    def __contains__(self, rows: int) -> bool:
+        return rows in self._graphs
+
+    def run(self, tokens, hidden, positions, pages, upload_done):
+        graph, tok_buf, hid_buf, pos_buf, page_buf = self._graphs[tokens.numel()]
+        tok_buf.copy_(tokens, non_blocking=True)
+        upload_done.record()
+        torch.cat(hidden, out=hid_buf)
+        torch.cat(positions, out=pos_buf)
+        torch.cat(pages, out=page_buf)
+        graph.replay()
+
+
 class DraftGraphs:
     """One-row-per-request graphs for every step, including the pending input."""
 

@@ -304,6 +304,11 @@ draft temperatures 0.8-1.3, so drafts use the request's own); +16-19% tok/s at 4
 On one Spark (Flash-Next `fast`, sampled with thinking on, 4 requests) sampled drafts decode 183 tok/s exact and 216 at
 the profile's s = 0.5. Greedy requests are unchanged (argmax drafts and `HIBANA_ACCEPT_DEFAULT`).
 
+### NemoChonk MTP overlap and KV feedback
+
+`HIBANA_NEMOCHONK_MTP_FAST_EXACT=1` overlaps the drafter’s routed experts with attention and shared experts.
+It replays KV feedback graphs for 1, 2, 3, 4, 6 and 8 rows when captured. Default 0.
+
 ## Request traces
 
 Traces are off unless asked for (`hibana serve --traces`, or `HIBANA_TRACES` naming a directory). Each finished

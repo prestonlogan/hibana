@@ -91,6 +91,7 @@ class MtpProposer:
                                                  capabilities=Capabilities(device_feedback=True, draft_head=getattr(head, "DRAFT_HEADS", False),
                                                                            short_drafts=True, stored_payload=True))
         self.graphs = None
+        self.accepted_kv_graphs = None
         # The draft's confidence per step for the trace round records (HIBANA_TRACE_CONFIDENCE); read once
         # here, the draft graphs capture the extra output.
         self.with_confidence = current().trace_confidence
@@ -337,7 +338,12 @@ class MtpProposer:
                 state.pending_token = None if req.finished else int(tokens[-1])
                 state.pending_hidden = None if req.finished else features.norm[row, count - 1:count]
                 state.draft_pos = req.committed_len
-            if offset > 0:
+            if offset > 0 and self.accepted_kv_graphs is not None and offset in self.accepted_kv_graphs:
+                self.accepted_kv_graphs.run(
+                    self._host_tokens[:offset], h_list, pos_list, pg_list, self._upload_done,
+                )
+                self._upload_pending = True
+            elif offset > 0:
                 device_tokens = self._host_tokens[:offset].to(self.context.device, non_blocking=True)
                 if self._upload_done is not None:
                     self._upload_done.record()
@@ -446,3 +452,6 @@ class MtpProposer:
         from hibana.proposers.mtp_graphs import DraftGraphs
         self.graphs = DraftGraphs(self)
         self.graphs.capture(log=log)
+        if getattr(self.head, "fast_exact", False):
+            from hibana.proposers.mtp_graphs import AcceptedKvGraphs
+            self.accepted_kv_graphs = AcceptedKvGraphs(self.head, self.context.max_batch * self.k)

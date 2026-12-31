@@ -12,6 +12,7 @@ import flashinfer
 import torch
 
 from hibana.cache.kv_pool import KvPool
+from hibana.engine.config import current
 from hibana.kernels import ops
 from hibana.model.mtp_layer import MtpLayer
 from hibana.model.nemochonk.linear import MxFp8Linear
@@ -52,6 +53,8 @@ class NemochonkMtpHead(MtpLayer):
     def __init__(self, w, device: torch.device, model, num_pages: int, padding_rows: int = 0):
         t = self.target = getattr(model, "full_target", model.target)
         self.device = device
+        self.fast_exact = device.type == "cuda" and current().nemochonk_mtp_fast_exact
+        self.overlap = torch.cuda.Stream(device) if self.fast_exact else None
         self.rope = None
         self.embed = model.embed
         self.lm_head = model.lm_head
@@ -132,9 +135,21 @@ class NemochonkMtpHead(MtpLayer):
 
     def _layer(self, u: torch.Tensor, positions: torch.Tensor, write_pages: torch.Tensor, wrapper) -> torch.Tensor:
         shortcut_in = self.shortcut_norm(u)
+        main = routed_out = None
+        if self.overlap is not None and 0 < u.shape[0] <= 16:
+            main = torch.cuda.current_stream(u.device)
+            self.overlap.wait_stream(main)
+            with torch.cuda.stream(self.overlap):
+                routed_out = self.moe.routed(shortcut_in)
         a = self._attention(self._attention_input(u), positions, write_pages, wrapper)
         x, resid = self.moe_norm.fused_add(a, u)
-        routed_out, shared_out = self.moe.forward(x, shortcut_in)
+        if routed_out is None:
+            routed_out, shared_out = self.moe.forward(x, shortcut_in)
+        else:
+            shared_out = self.moe.shared(x)
+            main.wait_stream(self.overlap)
+            if not torch.cuda.is_current_stream_capturing():
+                routed_out.record_stream(main)
         return self.final_norm(routed_out + shared_out + resid)
 
     @torch.inference_mode()
