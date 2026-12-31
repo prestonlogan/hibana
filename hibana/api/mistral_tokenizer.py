@@ -76,6 +76,7 @@ class MistralChatTemplate:
     def __init__(self, snap: Path):
         self.snap = snap
         self._mt = MistralTokenizer.from_file(str(snap / "tekken.json"))
+        self.tool_call_token = self._mt.instruct_tokenizer.tokenizer.get_special_token("[TOOL_CALLS]")
 
     def _convert_messages(self, messages: list[dict]):
         out = []

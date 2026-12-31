@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hibana.engine.grammar import GrammarState, Grammars, apply_bitmask, host_bitmask, sample_masks
+from hibana.engine.grammar import GrammarState, Grammars, TokenBan, apply_bitmask, host_bitmask, sample_masks, verify_masks
 from hibana.engine.request import Request
 from hibana.engine.sampler import Sampler, SamplingParams
 from hibana.engine.spec import SpecDecoder
@@ -217,3 +217,16 @@ def test_latin1_characters_followed_by_hex_digits_are_not_merged():
     tool_state = GrammarState(gm.tool_call(q_tools, "výdavkové", armed=True))
     tool_payload = b"<tool_call>\n<function=v\xc3\xbddavkov\xc3\xa9>\n<parameter=caf\xc3\xa90>\nhi\n</parameter>\n</function>\n</tool_call>"
     assert all(tool_state.accept(b) for b in tool_payload) and tool_state.accept(0) and tool_state.matcher.is_terminated()
+
+
+def test_a_banned_token_is_masked_in_every_row_and_nothing_else_is():
+    for banned in (9, 31):  # 31: the sign bit of a mask word
+        req = Request(prompt_ids=[1], params=SamplingParams(constraint=TokenBan((banned,)), stop_token_ids=(2,)))
+        free = Request(prompt_ids=[1], params=SamplingParams())
+        masks = verify_masks([req, free], [[banned, 3], [banned, 3]], 64)
+        logits = torch.zeros(6, 64)
+        apply_bitmask(logits, masks)
+        assert (logits[:3] == float('-inf')).nonzero().tolist() == [[row, banned] for row in range(3)]
+        assert (logits[3:] == 0).all() and (sample_masks([req], 64) == masks[:1]).all()
+        req.push(5)
+        assert not req.finished

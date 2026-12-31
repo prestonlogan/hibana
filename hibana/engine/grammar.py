@@ -101,6 +101,25 @@ class GrammarState:
         self.armed = armed
 
 
+@dataclass(frozen=True)
+class TokenBan:
+    """Tokens a request may never emit, with everything else allowed. It has no position to track, so the request uses
+    the constraint itself where others keep a GrammarState."""
+    tokens: tuple[int, ...]
+
+    def accept(self, token: int) -> bool:
+        return token not in self.tokens
+
+    def fill(self, bitmask: torch.Tensor, row: int) -> None:
+        self.fill_draft([], bitmask, row)
+
+    def fill_draft(self, drafted: list[int], bitmask: torch.Tensor, row: int) -> None:
+        rows = bitmask[row:row + len(drafted) + 1]
+        rows.fill_(-1)
+        for t in self.tokens:
+            rows[:, t // 32] &= ~torch.tensor(1 << t % 32).to(torch.int32)
+
+
 def host_bitmask(rows: int, vocab: int) -> torch.Tensor:
     """An all-allowed host bitmask for `rows` rows, in pinned memory when there is a GPU: a copy from pageable memory
     waits for all queued GPU work (the verify graph) before the host can queue the masking and acceptance."""
