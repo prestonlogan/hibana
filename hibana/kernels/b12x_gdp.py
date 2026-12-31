@@ -14,12 +14,13 @@ from hibana.kernels.gdp_state import _store_gdp_state
 
 _CACHE: dict[tuple, dict] = {}
 MIN_TOKENS = 256
+MIN_SEQS = 16  # a plan covers at least this many sequences
 
 
 def _get_prepared(device: torch.device, num_heads: int, num_h: int, max_tokens: int, max_seqs: int, num_slots: int) -> dict:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     cap_t = max(4096, ((max_tokens + 4095) // 4096) * 4096)
-    cap_s = max(16, max_seqs)
+    cap_s = max(MIN_SEQS, max_seqs)
     key = (dev_idx, num_heads, num_h, cap_t, cap_s, num_slots)
     entry = _CACHE.get(key)
     if entry is not None:
@@ -114,7 +115,9 @@ def gdp_prefill_with_plan(
     if fp16:
         # b12x uses a single FP32 buffer for prefix, final and checkpoint slots.
         # Stage only live rows so the scratch cost is independent of pool capacity.
-        work = torch.empty((2 * num_seqs, *ssm_state.shape[1:]), device=q.device, dtype=torch.float32)
+        # Its row count belongs to the plan, and a plan can only be made on the thread that made the
+        # first one, so every batch up to MIN_SEQS uses the same size as the warm-up.
+        work = torch.empty((2 * max(MIN_SEQS, num_seqs), *ssm_state.shape[1:]), device=q.device, dtype=torch.float32)
         n = work[0].numel()
         _stage_state[(triton.cdiv(n, 256), num_seqs)](
             ssm_state, work, init, final, checkpoint, layer, n, num_seqs, 256, False)
