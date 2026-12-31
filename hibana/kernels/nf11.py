@@ -57,4 +57,5 @@ def gemv(x: torch.Tensor, nf11: Nf11) -> torch.Tensor:
 
 
 def route_down(x: torch.Tensor, nf_fused: Nf11, bias: torch.Tensor, n_route: int = 512):
+    """Fused NF11 router and down projection for 1 to 12 input rows."""
     return module().nf11_route512_down(x.contiguous(), nf_fused.packed, nf_fused.esc, nf_fused.seg_esc, bias.contiguous(), int(n_route), nf_fused.in_features, nf_fused.e_base)

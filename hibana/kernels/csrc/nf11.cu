@@ -578,30 +578,57 @@ __global__ __launch_bounds__(SPLIT * RPB * 32) void nf11_route512_down_kernel(
 
 #pragma unroll
     for (int ch = 0; ch < 4; ++ch) {
-      const int col_base = seg * SEG_VALS + (ch << 8) + (lane << 3);
-      if (col_base >= K) break;
+      const int chunk_base = seg * SEG_VALS + (ch << 8);
+      const int col_base = chunk_base + (lane << 3);
+      if constexpr (M > 4) {
+        // NF11 packs whole chunks. Keep every lane in the escape ballots.
+        if (chunk_base >= K) break;
+      } else {
+        if (col_base >= K) break;
+      }
       const uint32_t ec = e24[ch];
       uint4 xv[M];
+      if constexpr (M <= 4) {
 #pragma unroll
-      for (int m = 0; m < M; ++m) {
-        xv[m] = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K + col_base));
+        for (int m = 0; m < M; ++m) {
+          xv[m] = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K + col_base));
+        }
       }
+
+      float w8[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const uint32_t c = (ec >> (3 * j)) & 7u;
         const uint32_t mask = __ballot_sync(0xffffffffu, c == 7u);
         uint32_t exp8 = e_base + c;
-        if (mask) {
+        if constexpr (M > 4) {
+          if (c == 7u) exp8 = __ldg(esc_p + __popc(mask & lane_mask));
+          esc_p += __popc(mask);
+        } else if (mask) {
           if (c == 7u) exp8 = __ldg(esc_p + __popc(mask & lane_mask));
           esc_p += __popc(mask);
         }
         const uint32_t sw = sm_w[ch * 2 + (j >> 2)];
         const uint32_t sm_j = (sw >> (8 * (j & 3))) & 0xFFu;
         const float wj = bf16_bits_to_float(((sm_j & 0x80u) << 8) | (exp8 << 7) | (sm_j & 0x7Fu));
+        if constexpr (M > 4) {
+          w8[j] = wj;
+        } else {
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv[m]);
+            acc[m] = fmaf(wj, bf16_bits_to_float(xh[j]), acc[m]);
+          }
+        }
+      }
+      if constexpr (M > 4) {
+        // Keep only one activation vector live while reusing this chunk's weights.
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-          const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv[m]);
-          acc[m] = fmaf(wj, bf16_bits_to_float(xh[j]), acc[m]);
+          const uint4 v = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K + col_base));
+          const uint16_t* xh = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[m] = fmaf(w8[j], bf16_bits_to_float(xh[j]), acc[m]);
         }
       }
     }
@@ -641,7 +668,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> nf11_route512_down(
   const int N_r = static_cast<int>(n_route);
   const int N_dn = N_tot - N_r;
   const int n_segs = (K + SEG_VALS - 1) / SEG_VALS;
-  TORCH_CHECK(M >= 1 && M <= 4, "nf11_route512_down supports M <= 4");
+  TORCH_CHECK(M >= 1 && M <= 12, "nf11_route512_down supports 1 <= M <= 12");
+  TORCH_CHECK(M <= 4 || K % 256 == 0, "NF11 multi requires K divisible by 256");
   auto biased = torch::empty({M, N_r}, x.options().dtype(torch::kFloat32));
   auto raw_sig = torch::empty({M, N_r}, x.options().dtype(torch::kFloat32));
   auto latent = torch::empty({M, N_dn}, x.options());
@@ -649,16 +677,24 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> nf11_route512_down(
   const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr<at::BFloat16>());
   auto* lp = reinterpret_cast<uint16_t*>(latent.data_ptr<at::BFloat16>());
   const uint32_t eb = static_cast<uint32_t>(e_base);
-  dim3 grid((N_tot + 1) / 2);
-#define LR(MM) nf11_route512_down_kernel<MM, 3, 2><<<grid, 3 * 2 * 32, 0, stream>>>( \
+  // Keep the three-way reduction for every batch size.
+#define LR(MM, RPB) nf11_route512_down_kernel<MM, 3, RPB><<<dim3((N_tot + RPB - 1) / RPB), 3 * RPB * 32, 0, stream>>>( \
     xp, packed.data_ptr<uint8_t>(), esc.data_ptr<uint8_t>(), \
     reinterpret_cast<const uint32_t*>(seg_esc.data_ptr<int32_t>()), bias.data_ptr<float>(), \
     biased.data_ptr<float>(), raw_sig.data_ptr<float>(), lp, N_r, N_tot, K, n_segs, eb)
   switch (M) {
-    case 1: LR(1); break;
-    case 2: LR(2); break;
-    case 3: LR(3); break;
-    case 4: LR(4); break;
+    case 1: LR(1, 2); break;
+    case 2: LR(2, 2); break;
+    case 3: LR(3, 2); break;
+    case 4: LR(4, 2); break;
+    case 5: LR(5, 1); break;
+    case 6: LR(6, 1); break;
+    case 7: LR(7, 1); break;
+    case 8: LR(8, 1); break;
+    case 9: LR(9, 1); break;
+    case 10: LR(10, 1); break;
+    case 11: LR(11, 1); break;
+    case 12: LR(12, 1); break;
   }
 #undef LR
   C10_CUDA_KERNEL_LAUNCH_CHECK();

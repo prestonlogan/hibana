@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice as tldevice
 
+from hibana.engine.config import current
 from hibana.model.nemochonk.linear import Bf16Linear, MxFp8Linear, fourbit_enabled
 from hibana.model.nemotron.norm import RMSNorm
 
@@ -889,6 +890,7 @@ class NemochonkMoe:
             w.get(f"{prefix}.shortcut_moe_reader.read_logit").to(device=device, dtype=torch.float32).contiguous()
             if has_wide_reader else None
         )
+        self._nf11_route_max_rows = 12 if current().nemochonk_nf11_multi else 4
         self._nf11_route_down = None
         if (os.environ.get("HIBANA_NEMOCHONK_FUSE_ROUTE_DOWN", "1") == "1"
                 and getattr(self.down_proj, "nf11", None) is not None
@@ -921,7 +923,7 @@ class NemochonkMoe:
     def routed(self, shortcut_in: torch.Tensor) -> torch.Tensor:
         """The routed experts alone: they read the pre-attention shortcut, so they do not depend on the mixer."""
         if (self._nf11_route_down is not None and shortcut_in.is_cuda and shortcut_in.dtype == torch.bfloat16
-                and 0 < shortcut_in.shape[0] <= 4 and self.topk <= 16):
+                and 0 < shortcut_in.shape[0] <= self._nf11_route_max_rows and self.topk <= 16):
             from hibana.kernels import mxfp4_moe, nf11 as _nf11
             biased, raw_sig, latent = _nf11.route_down(shortcut_in, self._nf11_route_down, self.router_biases, 512)
             topk_weights, topk_ids = mxfp4_moe.topk_512(biased, raw_sig, self.topk, self.routed_scale)
