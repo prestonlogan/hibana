@@ -174,6 +174,7 @@ def nvfp4_dynamic_scale(x: torch.Tensor, inv_gs_w: torch.Tensor) -> tuple[torch.
     """Dynamic per-tensor NVFP4 activation global scale and GEMM alpha (1-element FP32 GPU tensors, graph-safe)."""
     n = x.numel()
     if n <= 65536:
+        x = x.contiguous()
         gs_x = torch.empty((1,), dtype=torch.float32, device=x.device)
         alpha = torch.empty((1,), dtype=torch.float32, device=x.device)
         _nvfp4_dynamic_scale_kernel[(1,)](x, inv_gs_w, gs_x, alpha, n, BLOCK=2048, num_warps=8)
