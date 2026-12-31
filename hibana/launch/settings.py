@@ -422,6 +422,14 @@ def target_name(name: str | None) -> str:
         raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, inkling, qwen4, nemochonk, glm54 or muse)") from None
 
 
+def checkpoint(s: "Settings") -> tuple[str, str]:
+    """The (repository, revision) served."""
+    c = model_config(s.target)
+    if s.get("HIBANA_NEMOCHONK_UNCENSORED") == "1":
+        return c.UNCENSORED_ID, c.UNCENSORED_REVISION
+    return c.MODEL_ID, c.MODEL_REVISION
+
+
 def model_config(name: str):
     """The target's pinned-checkpoint module (MODEL_ID, MODEL_REVISION, DRAFT_PINS when it has drafters); torch-free."""
     if name == "flashnext":
@@ -652,6 +660,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     values.update({k: v for k, v in TARGET_SETTINGS[name].items() if k.startswith(("HIBANA_", "GLM54_"))})
     engine = {**user, **(overrides or {})}.get("HIBANA_ENGINE") or "stock"
     v1 = registry.serves(name, engine)
+    _check(name == "nemochonk" or "HIBANA_NEMOCHONK_UNCENSORED" not in (overrides or {}), "--uncensored is NemoChonk's: hibana serve nemochonk --uncensored")
     _check(engine == "stock" or (engine == "v1" and v1), "HIBANA_ENGINE must be stock, or v1 for " + ", ".join(registry.OPTIONAL))
     if v1:
         values.update({k: v for k, v in registry.settings(name).DEFAULTS.items() if k.startswith(("HIBANA_", "GLM54_"))})
@@ -765,6 +774,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
                "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
     if name == "nemochonk":
+        _check(v1 or values.get("HIBANA_NEMOCHONK_UNCENSORED", "0") == "0",
+               "the uncensored checkpoint runs on the v1 engine: hibana serve nemochonk --uncensored, or set HIBANA_ENGINE=v1 too")
         _check(spec == 0 or proposer == "mtp", "NemoChonk drafts with its in-checkpoint MTP head (HIBANA_PROPOSER=mtp) or HIBANA_SPEC=0")
         _check(values.get("HIBANA_DRAFT_VOCAB", "0") == "0",
                "NemoChonk has no reduced draft vocabulary (HIBANA_DRAFT_VOCAB): its snapshot has no tokenizer.json to rank the ids by")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import json
+import os
 import random
 import subprocess
 import sys
@@ -12,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hibana import cli, target
+from hibana.engine import config
 from hibana.engine.sampler import SamplingParams
 from hibana.launch import settings
 from hibana.v1 import contract, registry
@@ -55,6 +59,33 @@ def test_the_engine_is_opt_in_and_refuses_what_it_does_not_serve(tmp_path):
         settings.resolve("nemochonk", profile="matched", env={k: v for k, v in V1.items() if k != "HIBANA_ENGINE"})
     with pytest.raises(ValueError, match="HIBANA_ENGINE"):
         settings.resolve("qwen4", env=V1)
+
+
+def test_the_uncensored_checkpoint_is_one_flag_and_takes_its_own_copies(tmp_path, monkeypatch):
+    from hibana.launch.run import settings_for
+    from hibana.model.nemochonk.config import MODEL_ID, UNCENSORED_ID
+    env = {k: v for k, v in V1.items() if k != "HIBANA_ENGINE"}
+    for name in [k for k in os.environ if k.startswith("HIBANA_")]:
+        monkeypatch.delenv(name)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    chosen = settings_for(cli.build_parser().parse_args(["serve", "nemochonk", "--uncensored"]))
+    assert settings.checkpoint(chosen)[0] == UNCENSORED_ID and chosen.values["HIBANA_ENGINE"] == "v1"
+    assert settings.checkpoint(settings.resolve("nemochonk", env=V1))[0] == MODEL_ID
+    with config.using(config.EngineConfig(nemochonk_uncensored=True)):
+        assert target.get("nemochonk").model_id == UNCENSORED_ID and target.get("qwen4").model_id != UNCENSORED_ID
+    with pytest.raises(ValueError, match="NemoChonk's"):
+        settings_for(cli.build_parser().parse_args(["serve", "glm54", "--uncensored"]))
+    with pytest.raises(ValueError, match="v1 engine"):
+        settings.resolve("nemochonk", env={**env, "HIBANA_NEMOCHONK_UNCENSORED": "1"})
+    for uncensored in (False, True):
+        header = json.dumps({"__metadata__": {"uncensored_model": UNCENSORED_ID} if uncensored else {}}).encode()
+        for name in ("gdp5", "mxfp6"):
+            (tmp_path / f"{name}.safetensors").write_bytes(len(header).to_bytes(8, "little") + header)
+        env = {**V1, "HIBANA_NEMOCHONK_REQUANT_DIR": str(tmp_path)}
+        settings.resolve("nemochonk", env={**env, "HIBANA_NEMOCHONK_UNCENSORED": str(int(uncensored))})
+        with pytest.raises(ValueError, match="other checkpoint"):
+            settings.resolve("nemochonk", env={**env, "HIBANA_NEMOCHONK_UNCENSORED": str(int(not uncensored))})
 
 
 def test_the_registry_finds_the_engine():

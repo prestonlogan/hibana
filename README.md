@@ -141,6 +141,7 @@ Mistral's 95B hybrid mixture-of-experts model (7B active, Gated Delta Product + 
 
 ```bash
 uv run hibana serve nemochonk           # http://127.0.0.1:30009 (auto-downloads model + 3-bit copy)
+uv run hibana serve nemochonk --uncensored  # the same model edited to seldom refuse, on its v1 engine
 uv run hibana fetch nemochonk --w3-only # optional: pre-download & import the 3-bit copy ahead of time
 ```
 

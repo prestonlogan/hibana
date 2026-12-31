@@ -212,6 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_mutually_exclusive_group()
     for name in PROFILE_HELP:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
+    p.add_argument("--uncensored", action="store_true", help="NemoChonk only: its checkpoint edited to seldom refuse, on the v1 engine (docs/nemochonk.md#the-uncensored-checkpoint)")
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
     p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
     p.add_argument("--dp", type=int, default=1, help="N: data parallel, a copy on each of N DGX Sparks behind one endpoint (docs/data-parallel.md)")
@@ -235,6 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("fetch", help="download a model's pinned checkpoint and calibrated 3-bit copy without serving")
     add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B), glm54 (GLM-5.4-NVFP4) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
+    p.add_argument("--uncensored", action="store_true", help="NemoChonk only: its checkpoint edited to seldom refuse, on the v1 engine (docs/nemochonk.md#the-uncensored-checkpoint)")
     fg = p.add_mutually_exclusive_group()
     for name in PROFILE_HELP:
         fg.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])

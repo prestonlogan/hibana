@@ -585,10 +585,14 @@ DEFAULT_TARGET = QWEN38
 def get(name: str | None) -> Target:
     if name is None:
         return DEFAULT_TARGET
-    try:
-        return TARGETS[name]
-    except KeyError:
-        raise ValueError(f"unknown target {name!r}; choose from {sorted(TARGETS)}") from None
+    if name not in TARGETS:
+        raise ValueError(f"unknown target {name!r}; choose from {sorted(TARGETS)}")
+    from hibana.engine.config import current
+    if name == "nemochonk" and current().nemochonk_uncensored:
+        from hibana.model.nemochonk import config as c
+        return replace(NEMOCHONK, model_id=c.UNCENSORED_ID, model_revision=c.UNCENSORED_REVISION,
+                       model_cache_key="models--" + c.UNCENSORED_ID.replace("/", "--"))
+    return TARGETS[name]
 
 
 def load_model(target: Target, snap: Path, **kwargs):

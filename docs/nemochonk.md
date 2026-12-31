@@ -129,9 +129,15 @@ profile, `matched`, and refuses the shared engine's trunk, 3-bit, expert-sharing
 - **Smaller copies (optional).** `HIBANA_NEMOCHONK_REQUANT_DIR` names a directory with `gdp5.safetensors` (5-bit GPTQ
   recurrent projections) and `mxfp6.safetensors` (6-bit GPTQ feed-forward and, in newer files, attention projections). The
   steps of up to 16 and 8 rows read them in place of the 8-bit ones; a matrix a file has no copy of keeps its 8-bit one.
-  Both files are assets of the
-  [v1.5.0 release](https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark/releases/tag/v1.5.0), under the
-  model's license.
+  They are published under the model's license, 2.3 GB together:
+
+  ```bash
+  R=https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark/releases/download
+  mkdir -p ~/nemochonk-copies
+  curl -L -o ~/nemochonk-copies/gdp5.safetensors $R/v1.4.0/gdp5.safetensors
+  curl -L -o ~/nemochonk-copies/mxfp6.safetensors $R/v1.5.0/mxfp6.safetensors
+  HIBANA_ENGINE=v1 HIBANA_NEMOCHONK_REQUANT_DIR=~/nemochonk-copies hibana serve nemochonk
+  ```
 - **Recurrent state.** A slot's state is FP16 (`HIBANA_SSM_STATE=fp16_sr`), each store rounded up or down at random in
   proportion so small updates survive on average; equal states round alike, so a repeated prompt leaves the same one.
   Prompts compute in FP32. A round verifies from the committed state and then replays the accepted rows
@@ -139,6 +145,29 @@ profile, `matched`, and refuses the shared engine's trunk, 3-bit, expert-sharing
 - **Drafts.** The MTP layer drafts 3 tokens for one request and 1 for more, at most 2 once a request
   passes 8,192 tokens; a single sampled request stops earlier when its drafts' joint probability falls. A single request that repeats its own text gets 8
   copied tokens instead. `HIBANA_SPEC_DEPTHS` replaces the depths; every draft is accepted by the exact rule.
+
+### The uncensored checkpoint
+
+```bash
+hibana serve nemochonk --uncensored   # downloads its own 63 GB on first launch
+```
+
+This serves [synthetic0x/NemoChonk-Nano-95B-A7B-Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic),
+the published model with 73 of its tensors edited so it seldom refuses a request. The edit is synthetic0x's, not
+Mistral's, and stays under Mistral's license (`LICENSE.md` in both repositories). It runs on the v1 engine with the
+same settings, port and API; `/v1/models` names the repository served. `HIBANA_NEMOCHONK_UNCENSORED=1` with
+`HIBANA_ENGINE=v1` is the same choice for a config file, and `hibana fetch nemochonk --uncensored` only downloads.
+
+The optional [smaller copies](#the-v1-engine) work here too, with this checkpoint's own 6-bit file (the launcher refuses
+the other one's):
+
+```bash
+R=https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark/releases/download
+mkdir -p ~/nemochonk-uncensored-copies
+curl -L -o ~/nemochonk-uncensored-copies/gdp5.safetensors $R/v1.4.0/gdp5.safetensors
+curl -L -o ~/nemochonk-uncensored-copies/mxfp6.safetensors $R/v1.5.0/mxfp6-uncensored.safetensors
+HIBANA_NEMOCHONK_REQUANT_DIR=~/nemochonk-uncensored-copies hibana serve nemochonk --uncensored
+```
 
 ## Tokenizer, chat format, and vision
 

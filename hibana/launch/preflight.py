@@ -15,7 +15,7 @@ from pathlib import Path
 
 from hibana.hardware.gb10 import GPUS, supported
 from hibana.launch import guard
-from hibana.launch.settings import TARGET_SETTINGS, Settings, model_config, soft_gate
+from hibana.launch.settings import TARGET_SETTINGS, Settings, checkpoint, model_config, soft_gate
 from hibana.v1 import registry
 
 HEADROOM = 10 * 2**30  # left free after a download: logs, JIT caches, stored prefixes
@@ -114,7 +114,7 @@ def download(cache: Path, repo: str, revision: str, log=print) -> None:
 def pinned_snapshots(s: Settings) -> list[tuple[Path, str, str]]:
     """(cache, repo, revision) of the target's checkpoint and, for a parallel draft served from the pinned snapshot, its draft."""
     c = model_config(s.target)
-    out = [(s.model_cache, c.MODEL_ID, c.MODEL_REVISION)]
+    out = [(s.model_cache, *checkpoint(s))]
     if s.parallel_draft and s.draft_dir is None:
         out.append((s.hf_cache, *c.DRAFT_PINS[s.proposer]))  # the target's own drafter
     return out

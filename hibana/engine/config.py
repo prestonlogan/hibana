@@ -150,6 +150,7 @@ class EngineConfig:
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     nemochonk_lm_head: str = "bf16"           # HIBANA_NEMOCHONK_LM_HEAD: bf16 (exact FP32 logits) | fp8 (MXFP8) | w3 (MXFP8 prefill + 3-bit decode)
+    nemochonk_uncensored: bool = False        # HIBANA_NEMOCHONK_UNCENSORED: the v1 engine serves the checkpoint edited to seldom refuse (model/nemochonk/config.py)
     nemochonk_requant_dir: str | None = None  # HIBANA_NEMOCHONK_REQUANT_DIR: gdp5.safetensors and mxfp6.safetensors, the v1 engine's 5- and 6-bit copies (unset: its 8-bit ones)
     nemochonk_trunk: str = "nf12"             # HIBANA_NEMOCHONK_TRUNK: nf12 (lossless 12-bit GDP decode/verify) | fp8 | bf16
     w3_read_ahead_gib: float = 6.0            # HIBANA_W3_READ_AHEAD_GIB: NemoChonk's 3-bit copies are read and checked on the read pool from the start of the load, in attach order, at most this many GiB ahead of the attach (0: each read when attached)
@@ -281,6 +282,7 @@ class EngineConfig:
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             nemochonk_lm_head=_str(e, "HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
+            nemochonk_uncensored=_flag(e, "HIBANA_NEMOCHONK_UNCENSORED"),
             nemochonk_requant_dir=_str(e, "HIBANA_NEMOCHONK_REQUANT_DIR"),
             nemochonk_trunk=_str(e, "HIBANA_NEMOCHONK_TRUNK", "nf12"),
             w3_read_ahead_gib=float(_str(e, "HIBANA_W3_READ_AHEAD_GIB") or 6.0),

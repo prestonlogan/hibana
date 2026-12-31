@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from hibana.v1.models.nemochonk.target import config
@@ -41,3 +42,12 @@ def problems(values: dict[str, str], tp: int = 1):
     root = values.get("HIBANA_NEMOCHONK_REQUANT_DIR")
     if root and (missing := [name for name in REQUANTIZED if not (Path(root).expanduser() / name).is_file()]):
         yield f"HIBANA_NEMOCHONK_REQUANT_DIR={root} has no {' or '.join(missing)}"
+    elif root and _made_from_uncensored(Path(root).expanduser() / "mxfp6.safetensors") != (values.get("HIBANA_NEMOCHONK_UNCENSORED", "0") == "1"):
+        yield (f"{root}/mxfp6.safetensors holds copies of the other checkpoint's weights: --uncensored takes "
+               "mxfp6-uncensored.safetensors under that name, and the published model takes mxfp6.safetensors")
+
+
+def _made_from_uncensored(path: Path) -> bool:
+    with open(path, "rb") as f:
+        header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+    return "uncensored_model" in header.get("__metadata__", {})

@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from hibana.launch.settings import SERVE_HINT, Settings, former, model_config
+from hibana.launch.settings import SERVE_HINT, Settings, checkpoint, former
 
 
 def _open(req_or_url, timeout: float, *, ca_certs: str | Path | None = None, insecure: bool = False):
@@ -280,7 +280,7 @@ def cmd_chat(args, s: Settings) -> int:
 
 def verify(url: str, s: Settings) -> int:
     """A running server: health, the pinned model and context, the model list, and a short exact answer."""
-    c = model_config(s.target)
+    model, revision = checkpoint(s)
     if url == s.url:
         probed = server_info(str(s.port))
         if probed:
@@ -295,15 +295,15 @@ def verify(url: str, s: Settings) -> int:
         get("/health")
         info = get("/get_server_info")
         expected_kv = "bfloat16" if s.target == "glm54" else "float8_e4m3fn"
-        expected = {"engine": "hibana", "model_path": c.MODEL_ID, "revision": c.MODEL_REVISION,
+        expected = {"engine": "hibana", "model_path": model, "revision": revision,
                     "kv_cache_dtype": expected_kv}
         wrong = {k: (info.get(k), v) for k, v in expected.items() if info.get(k) != v}
         if wrong:
             sys.exit(f"hibana verify: {url} serves something else: {wrong}")
         models = get("/v1/models")["data"]
-        if [m["id"] for m in models] != [c.MODEL_ID]:
+        if [m["id"] for m in models] != [model]:
             sys.exit(f"hibana verify: model list is {models}")
-        body = {"model": c.MODEL_ID, "messages": [{"role": "user", "content": "Reply with exactly HIBANA_OK and nothing else."}],
+        body = {"model": model, "messages": [{"role": "user", "content": "Reply with exactly HIBANA_OK and nothing else."}],
                 "max_tokens": 16, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}, "trace": False}
         request = urllib.request.Request(f"{url}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with _open(request, timeout=120, ca_certs=ca, insecure=insecure) as r:
@@ -312,5 +312,5 @@ def verify(url: str, s: Settings) -> int:
         sys.exit(f"hibana verify: {url}: {exc}")
     if answer != "HIBANA_OK":
         sys.exit(f"hibana verify: the canary answered {answer!r}")
-    print(f"Hibana READY at {url} ({c.MODEL_ID}, context {info.get('context_length')}, {info.get('tp_size', 1)} Spark(s))")
+    print(f"Hibana READY at {url} ({model}, context {info.get('context_length')}, {info.get('tp_size', 1)} Spark(s))")
     return 0

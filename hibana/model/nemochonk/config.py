@@ -14,6 +14,9 @@ from pathlib import Path
 MODEL_ID = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 MODEL_REVISION = "b1522905ab5a177935eb6477c5c1be2e5473badd"
 MODEL_CACHE_KEY = "models--mistralai--NemoChonk-Nano-95B-A7B-Preview"
+# The same checkpoint with 73 tensors edited so it seldom refuses (HIBANA_NEMOCHONK_UNCENSORED, by synthetic0x)
+UNCENSORED_ID = "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic"
+UNCENSORED_REVISION = "10de1c683c072e9aa50965cd629faad8e1e76a1c"
 MODEL_ARCHITECTURE = "MistralLarge5ForConditionalGeneration"
 W3_REPO = "shadowpa0327/NemoChonk-Nano-95B-A7B-W3-GPTQ"
 W3_REVISION = "04150d4b3e32aea675ce1ae85e7c25a083b72c81"  # GPTQ W3: 40 mixers + 28 MoE layers (14,336 experts) + LM head

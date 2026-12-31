@@ -47,6 +47,8 @@ def serve_overrides(args) -> dict[str, str]:
             o[key] = str(value)
     if getattr(args, "https", False):
         o["HIBANA_HTTPS"] = "1"
+    if getattr(args, "uncensored", False):  # NemoChonk's v1 engine alone serves it
+        o["HIBANA_NEMOCHONK_UNCENSORED"], o["HIBANA_ENGINE"] = "1", "v1"
     for flag, key in (("ssl_certfile", "HIBANA_SSL_CERTFILE"), ("ssl_keyfile", "HIBANA_SSL_KEYFILE"),
                       ("ssl_ca_certs", "HIBANA_SSL_CA_CERTS")):
         value = getattr(args, flag, None)
@@ -132,7 +134,7 @@ def fetch(args) -> int:
     """Download the pinned model snapshots and/or calibrated 3-bit copy without starting a server."""
     if not args.target and not (os.environ.get("HIBANA_TARGET") or read_config_file(config_file()).get("HIBANA_TARGET")):
         sys.exit("hibana fetch: name a model: 27b, flashnext, nemotron, inkling, qwen4, nemochonk, glm54 or muse (or set HIBANA_TARGET)")
-    overrides = {"HIBANA_W3_DECODE": "1"} if args.w3_only else {}
+    overrides = {**serve_overrides(args), **({"HIBANA_W3_DECODE": "1"} if args.w3_only else {})}
     try:
         s = resolve(getattr(args, "target", None), getattr(args, "profile", None), overrides)
     except ValueError as exc:
