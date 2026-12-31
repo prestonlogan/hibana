@@ -22,8 +22,7 @@ quantize them to FP8, so a row's trunk arithmetic depends on its call's row coun
 every call). The routed
 experts are 3-bit too when those copies are on and the W3 checkpoint carries them,
 as the pinned one does: GPTQ-calibrated on routed activations, read by `kernels/w3_moe.py`
-in decode and prefill, and the only resident expert copy (46.1 GiB instead of 63.3; 53 GiB of weights in all). Expert calls with up to
-16 rows use two-warp CUDA blocks, which keep more blocks in flight. On two
+in decode and prefill, and the only resident expert copy (46.1 GiB instead of 63.3; 53 GiB of weights in all). On two
 Sparks each rank holds half of them, whole experts ([tensor parallel](tensor-parallel.md#flash-next)). In `exact` (no
 3-bit copies), without a W3 checkpoint or its expert entries, or with `HIBANA_FLASHNEXT_EXPERTS=nvfp4`, the experts
 are the checkpoint's NVFP4 through FlashInfer's `cutlass_fused_moe` ([calibration](w3-calibration.md)). `fast` and
