@@ -118,7 +118,7 @@ The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/laun
 
 `HIBANA_ENGINE=v1 hibana serve nemochonk` runs the model's own engine
 ([hibana/v1/models/nemochonk](../hibana/v1/models/nemochonk/PORTS.md)) instead of the shared one described above. It serves one
-profile, `exact`, and refuses the shared engine's trunk, 3-bit, expert-sharing and relaxed-acceptance settings.
+profile, `matched`, and refuses the shared engine's trunk, 3-bit, expert-sharing and relaxed-acceptance settings.
 
 - **Weights.** Prompt chunks read the published formats. Steps of up to 8 rows a layer read smaller copies made at load:
   lossless ones, 8-bit groups with their own range for the recurrent projections, and a 2-bit first pass of the output

@@ -3,7 +3,7 @@
 | Path inside this folder | Responsibility |
 |---|---|
 | `engine.py`, `round.py`, `graphs.py`, `depth.py` | v1 contract, speculative round, graph capture and drafts per round |
-| `settings.py`, `profiles.py`, `chat.py` | Launch defaults and refusals, the exact profile and chat metadata |
+| `settings.py`, `profiles.py`, `chat.py` | Launch defaults and refusals, the `matched` profile and chat metadata |
 | `draft/` | The MTP layer's drafting loop, its 2-bit shortlist head and drafts copied from the request's own text |
 | `target/` | Checkpoint reading, layers, wide residual, page-table side inputs, vision tower and the MTP layer |
 | `target/kernels/` | This model's kernels, with CUDA sources in `csrc/` |

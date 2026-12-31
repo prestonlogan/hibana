@@ -96,8 +96,8 @@ else used the GPU keeps that noise). The server reads the resolved settings once
 | Setting | Launcher default | Override |
 |---|---|---|
 | Target | the one named on `serve` (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4`, `nemochonk`, `glm54` or `muse`) | `HIBANA_TARGET`; Flash-Next reads its model from `HIBANA_FLASHNEXT_CACHE` and takes `HIBANA_FLASHNEXT_TRUNK=fp8\|bf16` (Qwen4 too); Inkling takes `HIBANA_INKLING_TRUNK=bf16\|nf12\|fp8\|w3` (nf12: the BF16 trunk, decode reading its lossless 12-bit copies, the same outputs; w3: the 3-bit checkpoint's attention copies in decode, with `HIBANA_W3_DECODE=1`; [Inkling](inkling.md#3-bit-checkpoint)); NemoChonk takes `HIBANA_NEMOCHONK_TRUNK=nf12\|fp8\|bf16` (`nf12` in `exact`, `fp8` with calibrated `HIBANA_W3_DECODE=1` W3-GPTQ mixers + MoE experts in `fast` and `throughput`; `bf16` option) and `HIBANA_NEMOCHONK_LM_HEAD=bf16\|fp8\|w3` (`bf16` in `exact`, `w3` 3-bit decode + MXFP8 prefill in `fast` and `throughput`, `fp8` MXFP8 option; [NemoChonk](nemochonk.md)) |
-| Engine | the shared one | `HIBANA_ENGINE=v1`: NemoChonk with its own engine under `hibana/v1/models` ([exact only](nemochonk.md#the-v1-engine)) |
-| Serving profile | `exact` for GLM-5.4 and the v1 engines, `fast` for other models | `hibana serve --exact\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
+| Engine | the shared one | `HIBANA_ENGINE=v1`: NemoChonk with its own engine under `hibana/v1/models` ([`matched` only](nemochonk.md#the-v1-engine)) |
+| Serving profile | `exact` for GLM-5.4, `matched` for NemoChonk's v1 engine, `fast` for other models | `hibana serve --exact\|--matched\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
 | Proposer / draft proposals | 27B: DFlash2, 15 (16 verify rows); Flash-Next: MTP, 4 (`fast`: up to 8, adaptive, below), or with `HIBANA_PROPOSER=dflash2` (one Spark) DFlash2, 9 (`exact`: 7, `throughput`: 4); Inkling: DFlash2, 7 (`HIBANA_PROPOSER=dspark`: its bundled DSpark, 7, of which 3 are verified); Muse Glimmer: DFlash2, 15; NemoChonk: MTP, 3 in `exact` (`fast`/`throughput`: up to 6, adaptive, 2-bit draft head `HIBANA_DRAFT_HEAD=w2` with top-16 rescore) | `HIBANA_PROPOSER`, `HIBANA_SPEC` (0 = plain decode; with adaptive depth, the cap) |
 | Draft precision | 27B: FP8; Flash-Next: BF16 (MTP), FP8 (DFlash2) | `HIBANA_DRAFT_PRECISION=bf16` for the 27B publisher's precision |
 | Draft checkpoint | the publisher's pinned draft | `hibana serve --draft DIR` or `HIBANA_DRAFT=/dir`: a DFlash2 checkpoint of the same architecture, trained on the served target's features |
@@ -250,6 +250,10 @@ Ranks 2 and 3 split the DFlash2 projections (`GLM54_DRAFT_TP=2`). Rank 3 release
 redundant draft weights (`GLM54_DRAFT_COMPACT=1`). The launcher keeps the full weights when a draft
 path needs them. Prefill processes up to 4,096 rows at a time (`GLM54_PREFILL_GROUP=4096`), leaving
 room for the cached verification graphs without shortening the 17,408-token context.
+
+**`matched` is NemoChonk's v1 engine only** (`HIBANA_ENGINE=v1 hibana serve nemochonk --matched`). Every draft is accepted
+exactly, as in `exact`, but decode and verification read [smaller lossy copies](nemochonk.md#the-v1-engine) of some
+weights, so the output is close to the published model's and not equal to it.
 
 The following table covers the other models.
 

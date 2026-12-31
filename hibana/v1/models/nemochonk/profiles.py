@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-PROFILES = ("exact",)
+PROFILES = ("matched",)
 
 
 def profile(name: str, **how) -> dict[str, str]:
     if name not in PROFILES:
-        raise ValueError(f"the v1 nemochonk engine serves only the 'exact' profile, got {name!r}")
+        raise ValueError(f"the v1 nemochonk engine serves only the 'matched' profile, got {name!r}")
     return {
         # every draft is tested against the target's own law, so drafting never changes the output's distribution
         "HIBANA_ACCEPT_DEFAULT": "off",

@@ -9,7 +9,7 @@ from hibana.v1.models.nemochonk.target import config
 DEFAULTS = {
     "HIBANA_SERVICE": "hibana-nemochonk",
     "HIBANA_PORT": "30009",
-    "HIBANA_PROFILE": "exact",
+    "HIBANA_PROFILE": "matched",
     "HIBANA_PROPOSER": "mtp",
     "HIBANA_VERIFY_STATE": "snapshots",
     "HIBANA_DRAFT_HEAD": "w2",

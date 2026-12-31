@@ -33,7 +33,7 @@ def test_the_folder_imports_no_other_model():
 def test_the_launcher_resolves_the_engine_without_torch():
     code = ("import sys; from hibana.launch import settings; "
             f"s = settings.resolve('nemochonk', env={V1!r}); "
-            "assert s.profile == 'exact' and s.values['HIBANA_SPEC'] == '8' and s.values['HIBANA_VERIFY_STATE'] == 'snapshots'; "
+            "assert s.profile == 'matched' and s.values['HIBANA_SPEC'] == '8' and s.values['HIBANA_VERIFY_STATE'] == 'snapshots'; "
             "assert 'torch' not in sys.modules")
     done = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
@@ -43,10 +43,12 @@ def test_the_engine_is_opt_in_and_refuses_what_it_does_not_serve(tmp_path):
     stock = settings.resolve("nemochonk", env={k: v for k, v in V1.items() if k != "HIBANA_ENGINE"})
     assert stock.profile == "fast" and stock.values["HIBANA_VERIFY_STATE"] == "reconstruct"
     for extra, message in (({"HIBANA_SPEC": "3"}, "HIBANA_SPEC=8"), ({"HIBANA_MOE_KEEP": "6"}, "expert sharing"),
-                           ({"HIBANA_ACCEPT_SOFT": "0.5"}, "accepts exactly"), ({"HIBANA_PROFILE": "fast"}, "only the 'exact'"),
+                           ({"HIBANA_ACCEPT_SOFT": "0.5"}, "accepts exactly"), ({"HIBANA_PROFILE": "exact"}, "only the 'matched'"),
                            ({"HIBANA_NEMOCHONK_REQUANT_DIR": str(tmp_path)}, "gdp5.safetensors")):
         with pytest.raises(ValueError, match=message):
             settings.resolve("nemochonk", env={**V1, **extra})
+    with pytest.raises(ValueError, match="matched"):  # the shared engines do not serve it
+        settings.resolve("nemochonk", profile="matched", env={k: v for k, v in V1.items() if k != "HIBANA_ENGINE"})
     with pytest.raises(ValueError, match="HIBANA_ENGINE"):
         settings.resolve("qwen4", env=V1)
 

@@ -30,9 +30,10 @@ import sys
 from pathlib import Path
 
 from hibana.engine.config import FORMER_NAMES
-from hibana.launch.settings import LEGACY_PREFIX, PROFILE_NAMES, TARGET_CHOICES, legacy_names
+from hibana.launch.settings import LEGACY_PREFIX, TARGET_CHOICES, legacy_names
 
 PROFILE_HELP = {"exact": "exact acceptance, no lossy weight copies (the only profile for GLM-5.4)",
+                "matched": "exact acceptance, smaller lossy weight copies held close to the published model (only NemoChonk with HIBANA_ENGINE=v1)",
                 "fast": "default except on GLM-5.4, includes lossy speed options (docs/operations.md#serving-profiles)",
                 "throughput": "fast with more requests at once (27B 16, Flash-Next 128, Nemotron Super 16, Inkling 64, NemoChonk 16), unavailable on GLM-5.4"}
 
@@ -209,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="serve a model (in the foreground; --detach for a background service)")
     add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B), glm54 (GLM-5.4-NVFP4, --tp 4) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
     g = p.add_mutually_exclusive_group()
-    for name in PROFILE_NAMES:
+    for name in PROFILE_HELP:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     p.add_argument("-d", "--detach", action="store_true", help="run as a user systemd service (hibana stop | status | logs)")
     p.add_argument("--tp", type=int, choices=(1, 2, 4), default=1, help="2 or 4: tensor-parallel on 2 or 4 DGX Sparks (docs/tensor-parallel.md)")
@@ -235,7 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("fetch", help="download a model's pinned checkpoint and calibrated 3-bit copy without serving")
     add_target(p, "27b, flashnext, nemotron (Super), inkling (Inkling-2-Mini), qwen4 (Qwen4-35B-A3B), nemochonk (NemoChonk-Nano-95B), glm54 (GLM-5.4-NVFP4) or muse (Muse-Glimmer-1.5-30B); default: HIBANA_TARGET")
     fg = p.add_mutually_exclusive_group()
-    for name in PROFILE_NAMES:
+    for name in PROFILE_HELP:
         fg.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])
     fg.add_argument("--w3-only", action="store_true", help="only download/import the published calibrated 3-bit copy")
 
