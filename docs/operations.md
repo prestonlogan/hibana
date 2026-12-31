@@ -121,6 +121,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
 | `HIBANA_EXIT_ON_FAILURE` | off | `1` ends the process when the engine fails (a CUDA error, say), so a supervisor (Docker's restart policy, systemd's `Restart=`) can start it again; off, the server stays up and `/health` answers 503 until restarted by hand. On two Sparks a failure always ends it |
+| `HIBANA_NEMOCHONK_MOE_DOWN_SMEM_REDUCE` | `0` | `1` reduces sparse MXFP4 down-projection splits per expert pair in shared memory for 1–16 rows. This takes precedence over `HIBANA_NEMOCHONK_MOE_DOWN_SMEM` on supported shapes and can change BF16 rounding. |
 | `HIBANA_NEMOCHONK_MXFP6_MULTI` | `0` | `1` enables NemoChonk scalar dense MXFP6 decode for 9–12 rows on layers with packed-6 copies. |
 | `HIBANA_CUDA_ARCH` | `12.1a` | The architecture the CUDA kernels built on first use target |
 | `HIBANA_CLAUDE_MODEL` | `claude-hibana-<model>`, e.g. `claude-hibana-nemotron-3.5-super` | The model id `hibana launch claude` gives Claude Code (it accepts only ids containing "claude") |

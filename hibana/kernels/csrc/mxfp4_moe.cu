@@ -1057,7 +1057,7 @@ __global__ __launch_bounds__(32) void mxfp4_down_inline_sparse_kernel(
 
 // Both schedules keep the baseline's eight logical splits. Each CTA owns
 // one expert pair and one 256-column tile.
-template <int WARPS>
+template <int WARPS, bool REDUCE_SPLITS = false>
 __global__ __launch_bounds__(WARPS * 32) void mxfp4_down_inline_sparse_pair_smem_kernel(
     const int32_t* __restrict__ ids, const float* __restrict__ weights,
     const __nv_bfloat16* __restrict__ inter, const uint8_t* __restrict__ w2_col,
@@ -1084,15 +1084,29 @@ __global__ __launch_bounds__(WARPS * 32) void mxfp4_down_inline_sparse_pair_smem
   }
   __syncthreads();
 
-  // Transpose into coalesced stores, using distinct banks on both accesses.
+  if constexpr (REDUCE_SPLITS) {
+    // Pair-local accumulation reassociates the FP32 sum across expert pairs.
+    float* dst = out + static_cast<int64_t>(p) * N + blockIdx.x * TILE;
 #pragma unroll
-  for (int sk = warp; sk < SPLIT_K; sk += WARPS) {
-    float* dst = out + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + blockIdx.x * TILE;
-#pragma unroll
-    for (int j = 0; j < COLS; ++j) {
-      const int c = j * 32 + lane;
+    for (int c = threadIdx.x; c < TILE; c += WARPS * 32) {
       const int i = c % COLS;
-      dst[c] = partial[sk][i][(c / COLS + 4 * i) & 31];
+      const int bank = (c / COLS + 4 * i) & 31;
+      float sum = 0.f;
+#pragma unroll
+      for (int sk = 0; sk < SPLIT_K; ++sk) sum += partial[sk][i][bank];
+      dst[c] = sum;
+    }
+  } else {
+    // Transpose into coalesced stores, using distinct banks on both accesses.
+#pragma unroll
+    for (int sk = warp; sk < SPLIT_K; sk += WARPS) {
+      float* dst = out + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + blockIdx.x * TILE;
+#pragma unroll
+      for (int j = 0; j < COLS; ++j) {
+        const int c = j * 32 + lane;
+        const int i = c % COLS;
+        dst[c] = partial[sk][i][(c / COLS + 4 * i) & 31];
+      }
     }
   }
 }
@@ -1130,57 +1144,80 @@ std::tuple<torch::Tensor, torch::Tensor> transpose_w2_col(torch::Tensor w2, torc
   return {w2_col, s2_col};
 }
 
+bool can_reduce_sparse_down_splits(int M, int I, int L) {
+  return M >= 1 && M <= 16 && I == 4096 && L == 768;
+}
+
+torch::Tensor sparse_down_scratch(
+    const torch::Tensor& out, int pairs, int split_k, int L, bool use_smem_reduce) {
+  const auto opts = out.options().dtype(torch::kFloat32);
+  if (use_smem_reduce) return torch::empty({pairs, L}, opts);
+  return torch::empty({pairs, split_k, L}, opts);
+}
+
 void launch_mxfp4_down_sparse(
     const int32_t* ids, const float* weights, const __nv_bfloat16* inter,
-    const uint8_t* w2_col, const uint8_t* s2_col, __nv_bfloat16* out, torch::Tensor& pair_split,
-    int M, int K, int I, int L, int split_k, bool use_smem, cudaStream_t stream) {
+    const uint8_t* w2_col, const uint8_t* s2_col, __nv_bfloat16* out, const torch::Tensor& pair_scratch,
+    int M, int K, int I, int L, int split_k, bool use_smem, bool use_smem_reduce, cudaStream_t stream) {
   const int pairs = M * K;
-  if (use_smem && M >= 5 && M <= 16 && I == 4096 && L == 768) {
+  if (use_smem_reduce) {
+    const dim3 grid(L / 256, pairs);
+    if (M <= 8) {
+      mxfp4_down_inline_sparse_pair_smem_kernel<8, true><<<grid, 256, 0, stream>>>(
+          ids, weights, inter, w2_col, s2_col, pair_scratch.data_ptr<float>(), I, L);
+    } else {
+      mxfp4_down_inline_sparse_pair_smem_kernel<4, true><<<grid, 128, 0, stream>>>(
+          ids, weights, inter, w2_col, s2_col, pair_scratch.data_ptr<float>(), I, L);
+    }
+    reduce_pairs_kernel<<<dim3(M, L / 256), 256, 0, stream>>>(
+        pair_scratch.data_ptr<float>(), ids, out, K, L);
+  } else if (use_smem && M >= 5 && can_reduce_sparse_down_splits(M, I, L)) {
     const dim3 grid(L / 256, pairs);
     if (M <= 8) {
       mxfp4_down_inline_sparse_pair_smem_kernel<8><<<grid, 256, 0, stream>>>(
-          ids, weights, inter, w2_col, s2_col, pair_split.data_ptr<float>(), I, L);
+          ids, weights, inter, w2_col, s2_col, pair_scratch.data_ptr<float>(), I, L);
     } else {
       mxfp4_down_inline_sparse_pair_smem_kernel<4><<<grid, 128, 0, stream>>>(
-          ids, weights, inter, w2_col, s2_col, pair_split.data_ptr<float>(), I, L);
+          ids, weights, inter, w2_col, s2_col, pair_scratch.data_ptr<float>(), I, L);
     }
     reduce_pairs_split_kernel<8><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), ids, out, K, L);
+        pair_scratch.data_ptr<float>(), ids, out, K, L);
   } else if (split_k == 8) {
     mxfp4_down_inline_sparse_kernel<8><<<dim3((L + 255) / 256, 8, pairs), 32, 0, stream>>>(
         ids, weights,
         inter,
         w2_col, s2_col,
-        pair_split.data_ptr<float>(), pairs, I, L);
+        pair_scratch.data_ptr<float>(), pairs, I, L);
     reduce_pairs_split_kernel<8><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), ids,
+        pair_scratch.data_ptr<float>(), ids,
         out, K, L);
   } else {
     mxfp4_down_inline_sparse_kernel<4><<<dim3((L + 255) / 256, 4, pairs), 32, 0, stream>>>(
         ids, weights,
         inter,
         w2_col, s2_col,
-        pair_split.data_ptr<float>(), pairs, I, L);
+        pair_scratch.data_ptr<float>(), pairs, I, L);
     reduce_pairs_split_kernel<4><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), ids,
+        pair_scratch.data_ptr<float>(), ids,
         out, K, L);
   }
 }
 
 torch::Tensor mxfp4_down_sparse(
     torch::Tensor ids, torch::Tensor weights, torch::Tensor inter,
-    torch::Tensor w2_col, torch::Tensor s2_col, bool use_smem) {
+    torch::Tensor w2_col, torch::Tensor s2_col, bool use_smem, bool use_smem_reduce) {
   const int M = ids.size(0), K = ids.size(1), I = inter.size(1), L = s2_col.size(2);
   auto out = torch::empty({M, L}, inter.options());
   if (M == 0) return out;
   const int split_k = M <= 16 ? 8 : 4;
-  auto pair_split = torch::empty({M * K, split_k, L}, out.options().dtype(torch::kFloat32));
+  use_smem_reduce = use_smem_reduce && can_reduce_sparse_down_splits(M, I, L);
+  auto pair_scratch = sparse_down_scratch(out, M * K, split_k, L, use_smem_reduce);
   launch_mxfp4_down_sparse(
       ids.data_ptr<int32_t>(), weights.data_ptr<float>(),
       reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), pair_split,
-      M, K, I, L, split_k, use_smem, at::cuda::getCurrentCUDAStream());
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), pair_scratch,
+      M, K, I, L, split_k, use_smem, use_smem_reduce, at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1193,7 +1230,7 @@ torch::Tensor mxfp4_moe_small_sparse(
     torch::Tensor s1,
     torch::Tensor w2_col,
     torch::Tensor s2_col,
-    double clamp_scale, bool use_smem) {
+    double clamp_scale, bool use_smem, bool use_smem_reduce) {
   const int M = x.size(0);
   const int L = x.size(1);
   const int K = topk_ids.size(1);
@@ -1208,7 +1245,8 @@ torch::Tensor mxfp4_moe_small_sparse(
   auto uniq_pairs = torch::empty({pairs, MAX_PAIRS_PER_EXPERT}, i32_opts);
   auto inter = torch::empty({pairs, I}, x.options());
   const int split_k = (M <= 16) ? 8 : 4;
-  auto pair_split = torch::empty({pairs, split_k, L}, x.options().dtype(torch::kFloat32));
+  use_smem_reduce = use_smem_reduce && can_reduce_sparse_down_splits(M, I, L);
+  auto pair_scratch = sparse_down_scratch(out, pairs, split_k, L, use_smem_reduce);
 
   auto stream = at::cuda::getCurrentCUDAStream();
   group_experts_kernel<<<1, 128, 0, stream>>>(
@@ -1234,8 +1272,8 @@ torch::Tensor mxfp4_moe_small_sparse(
       topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
       reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), pair_split,
-      M, K, I, L, split_k, use_smem, stream);
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), pair_scratch,
+      M, K, I, L, split_k, use_smem, use_smem_reduce, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1266,6 +1304,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp4_moe_small_sparse", &mxfp4_moe_small_sparse,
         pybind11::arg("x"), pybind11::arg("topk_ids"), pybind11::arg("topk_weights"),
         pybind11::arg("w1"), pybind11::arg("s1"), pybind11::arg("w2_col"), pybind11::arg("s2_col"),
-        pybind11::arg("clamp_scale"), pybind11::arg("use_smem") = false);
-  m.def("mxfp4_down_sparse", &mxfp4_down_sparse);
+        pybind11::arg("clamp_scale"), pybind11::arg("use_smem") = false,
+        pybind11::arg("use_smem_reduce") = false);
+  m.def("mxfp4_down_sparse", &mxfp4_down_sparse,
+        pybind11::arg("ids"), pybind11::arg("weights"), pybind11::arg("inter"),
+        pybind11::arg("w2_col"), pybind11::arg("s2_col"), pybind11::arg("use_smem"),
+        pybind11::arg("use_smem_reduce") = false);
 }
