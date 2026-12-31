@@ -126,14 +126,14 @@ class EngineConfig:
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot/ring RDMA collective for tensor-parallel ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
-    nemochonk_nf11_multi: bool = False        # HIBANA_NEMOCHONK_NF11_MULTI: NemoChonk fused NF11 router and down projection for 5–12 rows
+    nemochonk_nf11_multi: bool = True        # HIBANA_NEMOCHONK_NF11_MULTI: NemoChonk fused NF11 router and down projection for 5–12 rows
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
     w3_warning: str | None = None             # HIBANA_W3_WARNING: why the launcher serves without the profile's calibrated copies
-    nemochonk_cuda_verify_conv: bool = False   # HIBANA_NEMOCHONK_CUDA_VERIFY_CONV: native CUDA convolution for uniform GDP verification
+    nemochonk_cuda_verify_conv: bool = True   # HIBANA_NEMOCHONK_CUDA_VERIFY_CONV: native CUDA convolution for uniform GDP verification
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
     gdn_prefill: str = "auto"                 # HIBANA_GDN_PREFILL: auto (CuTe on SM12x), cute, triton
-    nemochonk_gdp_no_inter_ssm: bool = False  # HIBANA_NEMOCHONK_GDP_NO_INTER_SSM: save compact GDP inputs and replay accepted steps
+    nemochonk_gdp_no_inter_ssm: bool = True  # HIBANA_NEMOCHONK_GDP_NO_INTER_SSM: save compact GDP inputs and replay accepted steps
     ssm_state: str = "fp32"                   # HIBANA_SSM_STATE: fp32 | int8, int4 (per-window, lossy) | fp16_sr (Mamba-2); cache/ssm_format.py
     ssm_window: int = 16                      # HIBANA_SSM_WINDOW: committed tokens per requantization (8, 16, 32)
     ssm_compensators: int | None = None       # HIBANA_SSM_COMPENSATORS: FP16 rank-one outlier terms kept beside the quantized state (0-16; unset: 4, or 8 for int4)
@@ -170,7 +170,7 @@ class EngineConfig:
     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
     draft_head_rescore: int = 8               # HIBANA_DRAFT_HEAD_RESCORE (default 8, 16 for w2)
     device_accept: bool = False               # HIBANA_DEVICE_ACCEPT
-    nemochonk_mtp_fast_exact: bool = False    # HIBANA_NEMOCHONK_MTP_FAST_EXACT: overlap routed draft experts and replay exact-size KV feedback graphs
+    nemochonk_mtp_fast_exact: bool = True    # HIBANA_NEMOCHONK_MTP_FAST_EXACT: overlap routed draft experts and replay exact-size KV feedback graphs
     mtp_sample: bool = False                  # HIBANA_MTP_SAMPLE: sampled requests draft from the MTP head's law on its rescored candidates instead of its argmax, verified against that law
     accept_default: str = "off"               # HIBANA_ACCEPT_DEFAULT: K:M for greedy requests that set neither field (off: exact)
     accept_soft: float = 0.0                  # HIBANA_ACCEPT_SOFT: accept_soft s for sampled requests that do not set it (0: exact)
@@ -245,14 +245,14 @@ class EngineConfig:
             reasoning_effort=_str(e, "HIBANA_REASONING_EFFORT", "").lower(),
             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
-            nemochonk_nf11_multi=_flag(e, "HIBANA_NEMOCHONK_NF11_MULTI"),
+            nemochonk_nf11_multi=_flag(e, "HIBANA_NEMOCHONK_NF11_MULTI", True),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
             w3_warning=_str(e, "HIBANA_W3_WARNING"),
-            nemochonk_cuda_verify_conv=_flag(e, "HIBANA_NEMOCHONK_CUDA_VERIFY_CONV"),
+            nemochonk_cuda_verify_conv=_flag(e, "HIBANA_NEMOCHONK_CUDA_VERIFY_CONV", True),
             stable_numerics=_flag(e, "HIBANA_STABLE_NUMERICS"),
             gdn_prefill=_str(e, "HIBANA_GDN_PREFILL", "auto"),
-            nemochonk_gdp_no_inter_ssm=_flag(e, "HIBANA_NEMOCHONK_GDP_NO_INTER_SSM"),
+            nemochonk_gdp_no_inter_ssm=_flag(e, "HIBANA_NEMOCHONK_GDP_NO_INTER_SSM", True),
             ssm_state=_str(e, "HIBANA_SSM_STATE", "fp32"),
             ssm_window=_int(e, "HIBANA_SSM_WINDOW", 16),
             ssm_compensators=_int(e, "HIBANA_SSM_COMPENSATORS", None),
@@ -288,7 +288,7 @@ class EngineConfig:
             draft_head=_str(e, "HIBANA_DRAFT_HEAD", "fp8"),
             draft_head_rescore=_int(e, "HIBANA_DRAFT_HEAD_RESCORE", 16 if e.get("HIBANA_DRAFT_HEAD") == "w2" else 8),
             device_accept=_flag(e, "HIBANA_DEVICE_ACCEPT"),
-            nemochonk_mtp_fast_exact=_flag(e, "HIBANA_NEMOCHONK_MTP_FAST_EXACT"),
+            nemochonk_mtp_fast_exact=_flag(e, "HIBANA_NEMOCHONK_MTP_FAST_EXACT", True),
             mtp_sample=_flag(e, "HIBANA_MTP_SAMPLE"),
             accept_default=e.get("HIBANA_ACCEPT_DEFAULT", "off"),
             accept_soft=_accept_soft(e),

@@ -43,7 +43,7 @@ def _verify_attention(ex, st: dict, b: int, rows: int):
 
 
 def compact_head_verify_enabled() -> bool:
-    return os.environ.get("HIBANA_NEMOCHONK_COMPACT_HEAD_VERIFY", "0") == "1"
+    return os.environ.get("HIBANA_NEMOCHONK_COMPACT_HEAD_VERIFY", "1") == "1"
 
 
 class VerifyGraphs:
