@@ -153,7 +153,14 @@ class SpecDecoder:
         quantized = getattr(executor.state_pool, "window", None) is not None
         if quantized and state_strategy != "reconstruct":
             raise ValueError("a quantized recurrent state (HIBANA_SSM_STATE=int8/int4) commits through the verify ring: use --verify-state reconstruct")
-        if state_strategy == "reconstruct":
+        gdp_recompute = (executor.target.recurrence == "gdp" and self.device.type == "cuda"
+                         and current().nemochonk_gdp_no_inter_ssm)
+        if gdp_recompute:
+            from hibana.kernels.gdp_verify import AcceptedState
+            self.state_strategy = "reconstruct"
+            self.replay = AcceptedState(executor.state_pool, n, self.steps, executor.target)
+            self.inter_ssm_all, self.inter_ssm = None, {}
+        elif state_strategy == "reconstruct":
             if quantized:  # one record per verified token; the commit appends or folds them
                 from hibana.kernels.ssm_window import WindowState
                 self.replay = WindowState(executor.state_pool, n, self.steps, executor.target.linear_num_key_heads)

@@ -371,6 +371,12 @@ PyTorch's allocated and reserved bytes, now and at their peak, and the process's
 [CONTRIBUTING](../CONTRIBUTING.md#run-checks). Reserve an exclusive GPU window (`flock $HIBANA_RESULTS/.gpu.lock ...`)
 before loading a model; `uv run hibana dev --help` lists the in-process diagnostics.
 
+### NemoChonk GDP state reconstruction
+
+`HIBANA_NEMOCHONK_GDP_NO_INTER_SSM=1` keeps the committed GDP state intact during speculative verification.
+The GPU saves BF16 key, value, decay and beta rows and recomputes the accepted prefix across all GDP layers at
+commit. The option works with host or device acceptance and defaults to 0.
+
 ## Numerical limits
 
 The target's arithmetic depends on execution shape even with unchanged weights: prefill features of a fixed

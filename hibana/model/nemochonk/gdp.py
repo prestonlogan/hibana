@@ -295,12 +295,19 @@ class NemochonkGDP:
             use_cuda=self.cuda_verify_conv,
         )
         q, k, v = self._split_qkv(mixed_qkv)
-        core = gdp_verify.recurrent(
-            q, k, v, decay, beta, self.A_log, self.dt_bias,
-            ssm_states, ctx.seq_slots, cu_seqlens=ctx.cu_seqlens,
-            inter_ssm=ctx.inter_ssm[self.layer_id], inter_indices=ctx.verify_scratch,
-            inplace_state=False,
-        )
+        replay = ctx.verify_replay.get(self.layer_id)
+        if replay is not None:
+            core = gdp_verify.verify_no_inter(
+                q, k, v, decay, beta, self.A_log, self.dt_bias,
+                ssm_states, ctx.seq_slots, ctx.cu_seqlens, ctx.verify_scratch, replay,
+            )
+        else:
+            core = gdp_verify.recurrent(
+                q, k, v, decay, beta, self.A_log, self.dt_bias,
+                ssm_states, ctx.seq_slots, cu_seqlens=ctx.cu_seqlens,
+                inter_ssm=ctx.inter_ssm[self.layer_id], inter_indices=ctx.verify_scratch,
+                inplace_state=False,
+            )
         return self._finish(core, gate)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext | None = None) -> torch.Tensor:

@@ -71,7 +71,7 @@ class ForwardContext:
     prefix_attention: tuple | None = None
     inter_ssm: dict = field(default_factory=dict)  # layer -> [num_scratch, steps, HV, V, K] fp32
     verify_conv_windows: dict = field(default_factory=dict)  # layer -> [max_batch, steps, dim, 3] bf16 buffer the layer fills
-    verify_replay: dict = field(default_factory=dict)  # optional compact GDN recurrence inputs
+    verify_replay: dict = field(default_factory=dict)  # optional compact recurrent inputs
 
     @property
     def batched(self) -> bool:

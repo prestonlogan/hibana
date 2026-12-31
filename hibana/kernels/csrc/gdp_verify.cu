@@ -107,6 +107,32 @@ __device__ __forceinline__ float dot_coal(const float (&h)[16], const float* __r
   return reduce8(a);
 }
 
+__device__ __forceinline__ void load_gates(
+    const __nv_bfloat16* decay, const __nv_bfloat16* beta,
+    float neg_exp_a, float bias_h, float& s_eg, float (&s_beta)[H]) {
+  const float x = __bfloat162float(*decay) + bias_h;
+  const float sp = (x <= 20.f) ? log1pf(expf(x)) : x;
+  s_eg = expf(neg_exp_a * sp);
+#pragma unroll
+  for (int u = 0; u < H; ++u) {
+    const float bval = __bfloat162float(beta[u]);
+    s_beta[u] = 1.f / (1.f + expf(-bval));
+  }
+}
+
+__device__ __forceinline__ void update_state(
+    float (&h)[16], const float (&sk)[H][K], int sl, float eg,
+    const float (&beta)[H], const __nv_bfloat16* values) {
+  const float v0 = __bfloat162float(values[0]);
+  const float v1 = __bfloat162float(values[V]);
+  const float v2 = __bfloat162float(values[2 * V]);
+
+  step_decay_coal(h, sk[0], sl, eg, v0, beta[0]);
+  step_unit_coal(h, sk[1], sl, v1, beta[1]);
+  step_unit_coal(h, sk[2], sl, v2, beta[2]);
+}
+
+template<bool SAVE_INPUTS>
 __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
@@ -122,7 +148,8 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
     const int32_t* __restrict__ inter_indices,
     __nv_bfloat16* __restrict__ out,
     int heads, int inter_steps, float q_scale, bool inplace_state,
-    int64_t sq_t, int64_t sk_t, int64_t sv_t, int64_t sd_t, int64_t sb_t) {
+    int64_t sq_t, int64_t sk_t, int64_t sv_t, int64_t sd_t, int64_t sb_t,
+    __nv_bfloat16* replay_inputs, float* replay_params, int replay_steps, int replay_width) {
   const int seq = blockIdx.x;
   const int head = blockIdx.y;
   const int v_blk = blockIdx.z;  // 0..3
@@ -149,7 +176,13 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
 
   const float neg_exp_a = -expf(A_log[head]);
   const float bias_h = dt_bias[head];
-  const int scratch = (inter_ssm && inter_indices) ? inter_indices[seq] : -1;
+  const int scratch = ((SAVE_INPUTS || inter_ssm) && inter_indices) ? inter_indices[seq] : -1;
+  if constexpr (SAVE_INPUTS) {
+    if (seq == 0 && v_blk == 0 && tid == 0) {
+      replay_params[head] = A_log[head];
+      replay_params[heads + head] = bias_h;
+    }
+  }
 
   for (int t = t0; t < t1; ++t) {
     // 4 warps normalize q, k[0], k[1], k[2] ALL IN PARALLEL!
@@ -160,34 +193,31 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
     else if (warp == 2) load_norm_vec(sk[1], kt + K, lane, 1.f);
     else load_norm_vec(sk[2], kt + 2 * K, lane, 1.f);
 
-    if (tid == 0) {
-      const float x = __bfloat162float(decay[t * sd_t + head]) + bias_h;
-      const float sp = (x <= 20.f) ? log1pf(expf(x)) : x;
-      s_eg = expf(neg_exp_a * sp);
-      const __nv_bfloat16* bt = beta + t * sb_t + head * H;
-#pragma unroll
-      for (int u = 0; u < H; ++u) {
-        const float bval = __bfloat162float(bt[u]);
-        s_beta[u] = 1.f / (1.f + expf(-bval));
-      }
-    }
+    if (tid == 0)
+      load_gates(decay + t * sd_t + head, beta + t * sb_t + head * H,
+                 neg_exp_a, bias_h, s_eg, s_beta);
     __syncthreads();
 
-    const __nv_bfloat16* vt = v + t * sv_t + head * (H * V);
-    const float v0 = __bfloat162float(vt[v_idx]);
-    const float v1 = __bfloat162float(vt[V + v_idx]);
-    const float v2 = __bfloat162float(vt[2 * V + v_idx]);
-
-    step_decay_coal(h, sk[0], sl, s_eg, v0, s_beta[0]);
-    step_unit_coal(h, sk[1], sl, v1, s_beta[1]);
-    step_unit_coal(h, sk[2], sl, v2, s_beta[2]);
+    const auto* vt = v + t * sv_t + head * (H * V);
+    update_state(h, sk, sl, s_eg, s_beta, vt + v_idx);
+    if constexpr (SAVE_INPUTS) {
+      if (v_blk == 0 && scratch >= 0) {
+        auto* saved = replay_inputs + ((int64_t)scratch * replay_steps + t - t0) * replay_width;
+        for (int i = tid; i < H * K; i += THREADS) saved[head * H * K + i] = kt[i];
+        auto* values = saved + heads * H * K;
+        for (int i = tid; i < H * V; i += THREADS) values[head * H * V + i] = vt[i];
+        auto* gates = values + heads * H * V;
+        if (tid == 0) gates[head] = decay[t * sd_t + head];
+        if (tid < H) gates[heads + head * H + tid] = beta[t * sb_t + head * H + tid];
+      }
+    }
 
     const float o = dot_coal(h, sq, sl);
     if (sl == 0) {
       out[(t * (int64_t)heads + head) * V + v_idx] = __float2bfloat16(o);
     }
 
-    if (inter_ssm && scratch >= 0) {
+    if (!SAVE_INPUTS && inter_ssm && scratch >= 0) {
       if (t + 1 < t1) {
         const int step_idx = t - t0;
         const int64_t irow = ((((int64_t)scratch * inter_steps + step_idx) * heads) + head) * V + v_idx;
@@ -205,6 +235,68 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
   }
 }
 
+__global__ __launch_bounds__(THREADS) void gdp_commit_recompute_kernel(
+    const __nv_bfloat16* __restrict__ inputs, const float* __restrict__ params,
+    float* __restrict__ state, const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ counts, int batch, int capacity, int steps, int width,
+    int num_slots, int heads) {
+  const int layer = blockIdx.x / batch;
+  const int seq = blockIdx.x % batch;
+  const int slot = slots[seq], count = counts[seq];
+  if (count <= 0 || count > steps || slot < 0 || slot >= num_slots) return;  // padded graph rows may share the dummy slot
+
+  const int head = blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sl = tid & 7;
+  const int v_idx = blockIdx.z * V_PER_BLK + (tid >> 3);
+  const int64_t state_row = (((int64_t)layer * num_slots + slot) * heads + head) * V + v_idx;
+  auto* dst = state + state_row * K;
+  float h[16];
+  load_row_coal(h, dst, sl);
+
+  __shared__ float sk[H][K];
+  __shared__ float s_eg;
+  __shared__ float s_beta[H];
+  const auto* layer_params = params + (int64_t)layer * 2 * heads;
+  const float neg_exp_a = -expf(layer_params[head]);
+  const float bias_h = layer_params[heads + head];
+  const auto* first = inputs + ((int64_t)layer * capacity + seq) * steps * width;
+  for (int t = 0; t < count; ++t) {
+    const auto* saved = first + t * width;
+    const auto* kt = saved + head * H * K;
+    if (warp == 1) load_norm_vec(sk[0], kt, lane, 1.f);
+    else if (warp == 2) load_norm_vec(sk[1], kt + K, lane, 1.f);
+    else if (warp == 3) load_norm_vec(sk[2], kt + 2 * K, lane, 1.f);
+
+    const auto* values = saved + heads * H * K;
+    const auto* gates = values + heads * H * V;
+    if (tid == 0)
+      load_gates(gates + head, gates + heads + head * H, neg_exp_a, bias_h, s_eg, s_beta);
+    __syncthreads();
+    update_state(h, sk, sl, s_eg, s_beta, values + head * H * V + v_idx);
+    __syncthreads();
+  }
+  store_row_coal(dst, h, sl);
+}
+
+void gdp_commit_recompute(torch::Tensor inputs, torch::Tensor params, torch::Tensor state,
+                          torch::Tensor slots, torch::Tensor counts) {
+  const int batch = slots.numel(), layers = state.size(0), heads = state.size(2);
+  if (!batch || !layers) return;
+  TORCH_CHECK(inputs.is_contiguous() && params.is_contiguous() && state.is_contiguous()
+              && slots.is_contiguous() && counts.is_contiguous() && counts.numel() == batch
+              && inputs.size(0) == layers && inputs.size(1) >= batch
+              && inputs.size(3) == heads * (H * (K + V) + 1 + H)
+              && params.size(0) == layers && params.size(1) == 2 && params.size(2) == heads
+              && state.size(3) == V && state.size(4) == K, "invalid GDP recompute geometry");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  gdp_commit_recompute_kernel<<<dim3(batch * layers, heads, V_SPLITS), THREADS, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(inputs.data_ptr<at::BFloat16>()), params.data_ptr<float>(),
+      state.data_ptr<float>(), slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), batch,
+      inputs.size(1), inputs.size(2), inputs.size(3), state.size(1), heads);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template<bool SAVE_INPUTS>
 torch::Tensor gdp_recurrent(
     torch::Tensor q, torch::Tensor k, torch::Tensor v,
     torch::Tensor decay, torch::Tensor beta,
@@ -213,7 +305,8 @@ torch::Tensor gdp_recurrent(
     c10::optional<torch::Tensor> cu_seqlens,
     c10::optional<torch::Tensor> inter_ssm,
     c10::optional<torch::Tensor> inter_indices,
-    bool inplace_state) {
+    bool inplace_state, c10::optional<torch::Tensor> replay_inputs = std::nullopt,
+    c10::optional<torch::Tensor> replay_params = std::nullopt) {
   const int T = q.size(0);
   const int heads = q.size(1);
   const int N = cu_seqlens.has_value() ? (cu_seqlens->size(0) - 1) : state_indices.size(0);
@@ -223,7 +316,14 @@ torch::Tensor gdp_recurrent(
   dim3 grid(N, heads, V_SPLITS);
   dim3 block(THREADS);
   auto stream = at::cuda::getCurrentCUDAStream();
-  gdp_recurrent_kernel<<<grid, block, 0, stream>>>(
+  if constexpr (SAVE_INPUTS) {
+    TORCH_CHECK(replay_inputs && replay_params && inter_indices && cu_seqlens && !inplace_state
+                && replay_inputs->is_contiguous() && replay_inputs->size(0) >= N
+                && replay_inputs->size(2) == heads * (H * (K + V) + 1 + H)
+                && replay_params->is_contiguous() && replay_params->numel() == 2 * heads,
+                "invalid GDP verify replay buffers");
+  }
+  gdp_recurrent_kernel<SAVE_INPUTS><<<grid, block, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>()),
@@ -238,7 +338,10 @@ torch::Tensor gdp_recurrent(
       inter_indices.has_value() ? inter_indices->data_ptr<int32_t>() : nullptr,
       reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
       heads, inter_steps, 1.f / sqrtf((float)K), inplace_state,
-      q.stride(0), k.stride(0), v.stride(0), decay.stride(0), beta.stride(0));
+      q.stride(0), k.stride(0), v.stride(0), decay.stride(0), beta.stride(0),
+      replay_inputs ? reinterpret_cast<__nv_bfloat16*>(replay_inputs->data_ptr<at::BFloat16>()) : nullptr,
+      replay_params ? replay_params->data_ptr<float>() : nullptr,
+      replay_inputs ? replay_inputs->size(1) : 0, replay_inputs ? replay_inputs->size(2) : 0);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -246,5 +349,21 @@ torch::Tensor gdp_recurrent(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("gdp_recurrent", &gdp_recurrent, "Coalesced zero-spill GDP decode/verify recurrence (K=128, V=64, H=3)");
+  m.def("gdp_recurrent", [](torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                            torch::Tensor decay, torch::Tensor beta, torch::Tensor A_log,
+                            torch::Tensor dt_bias, torch::Tensor state, torch::Tensor slots,
+                            c10::optional<torch::Tensor> cu_seqlens, c10::optional<torch::Tensor> inter_ssm,
+                            c10::optional<torch::Tensor> inter_indices, bool inplace_state) {
+    return gdp_recurrent<false>(q, k, v, decay, beta, A_log, dt_bias, state, slots, cu_seqlens,
+                                inter_ssm, inter_indices, inplace_state);
+  });
+  m.def("gdp_verify_no_inter", [](torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                                 torch::Tensor decay, torch::Tensor beta, torch::Tensor A_log,
+                                 torch::Tensor dt_bias, torch::Tensor state, torch::Tensor slots,
+                                 torch::Tensor cu_seqlens, torch::Tensor scratch,
+                                 torch::Tensor inputs, torch::Tensor params) {
+    return gdp_recurrent<true>(q, k, v, decay, beta, A_log, dt_bias, state, slots, cu_seqlens,
+                               std::nullopt, scratch, false, inputs, params);
+  });
+  m.def("gdp_commit_recompute", &gdp_commit_recompute);
 }
