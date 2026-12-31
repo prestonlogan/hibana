@@ -21,7 +21,7 @@ from pathlib import Path
 
 import torch
 
-from hibana.distributed import get_tp_info
+from hibana.distributed import all_gather, all_reduce, get_tp_info
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext, scratch_prefill_context
 from hibana.engine.contracts import ForwardResult
@@ -36,6 +36,7 @@ from hibana.target import NEMOTRON, Target
 from hibana.weights import files
 from hibana.weights.modelopt import load_fp8_linear
 from hibana.weights.safetensors import SnapshotWeights
+from hibana.weights.sharding import REPLICATED, ColumnParallel
 
 BACKBONE = f"{PREFIX}.backbone"
 EXPERTS_AHEAD = 2  # MoE blocks whose expert files the read pool reads ahead of the one loading (Flash-Next's)
@@ -46,14 +47,19 @@ def latent_expert_names(block: str) -> list[str]:
     return [f"{block}.experts.w1", f"{block}.experts.w2"]
 
 
-def load_latent_experts(calibrated, block: str, target: Target, device):
+def load_latent_experts(calibrated, block: str, target: Target, device, parallel: bool = True):
     """A block's 3-bit experts from the W3 checkpoint (`CalibratedWeights`): fc1 = up [E x inter, latent] in the
-    checkpoint's row order and fc2 = down [E x latent, inter], stacked over all experts (one Spark: no expert
-    parallelism); each matrix with its own codebook."""
+    checkpoint's row order and fc2 = down [E x latent, inter], stacked over every expert, or under tensor parallel
+    (`parallel`) this rank's range of them (`sharding.ExpertParallel`); each matrix with its own codebook. `target`:
+    the whole geometry."""
     from hibana.kernels.w3_moe import W3Experts
+    from hibana.weights.sharding import REPLICATED, ExpertParallel, expert_range
     e, inter, latent = target.num_experts, target.moe_intermediate_size, target.moe_latent_size
+    lo, hi = expert_range(e) if parallel else (0, e)
+    up, down = (ExpertParallel(e, inter), ExpertParallel(e, latent)) if parallel else (REPLICATED, REPLICATED)
     w1, w2 = latent_expert_names(block)
-    return W3Experts.from_stacked(calibrated._load(w1, e * inter, latent, device), calibrated._load(w2, e * latent, inter, device), e)
+    return W3Experts.from_stacked(calibrated._load(w1, (hi - lo) * inter, latent, device, up),
+                                  calibrated._load(w2, (hi - lo) * latent, inter, device, down), hi - lo, base=lo)
 
 
 def drop_page_cache(snap: Path) -> None:
@@ -71,7 +77,9 @@ def drop_page_cache(snap: Path) -> None:
 class Block:
     """norm -> mixer -> residual add (folded into the next block's norm)."""
 
-    def __init__(self, w, index: int, kind: str, device: torch.device, ragged, target: Target, experts3=None):
+    def __init__(self, w, index: int, kind: str, device: torch.device, ragged, target: Target, experts3=None,
+                 whole: Target | None = None):
+        """`target`: this rank's share (`Target.shard`); `whole`: the whole geometry, which the MoE block splits itself."""
         p = f"{BACKBONE}.layers.{index}"
         self.index, self.kind = index, kind
         self.norm = RMSNorm(w.get(f"{p}.norm.weight").to(device), target.rms_norm_eps)
@@ -80,7 +88,7 @@ class Block:
         elif kind == "full_attention":
             self.mixer = NemotronAttention(w, f"{p}.mixer", index, device, ragged, target)
         else:
-            self.mixer = NemotronMoe(w, f"{p}.mixer", device, target, w3=experts3)
+            self.mixer = NemotronMoe(w, f"{p}.mixer", device, whole or target, w3=experts3)
 
     @property
     def bytes(self) -> int:
@@ -91,7 +99,8 @@ class Block:
         consume = inplace and ctx.mode == "prefill"
         scale = getattr(self.mixer, "input_scale", None)  # the FP8 input of the mixer's first projection, when it has one
         hidden, hidden_q, residual = self.norm.fused_add_quant(hidden, residual, scale, inplace=inplace, consume_input=consume)
-        return self.mixer.forward(hidden, ctx, hidden_q), residual
+        # tensor parallel: every mixer's last projection is row-parallel (the MoE's a partial sum over its experts)
+        return all_reduce(self.mixer.forward(hidden, ctx, hidden_q)), residual
 
 
 def w3_expert_blocks(calibrated, kinds) -> set[int]:
@@ -119,8 +128,13 @@ def w3_expert_saving(target: Target, blocks: int) -> int:
 class Nemotron:
     def __init__(self, snap: Path, device: torch.device | str = "cuda", log=print, target: Target = NEMOTRON, **_ignored):
         from hibana.cache.ledger import check_load_headroom
-        if get_tp_info().size != 1:
-            raise ValueError("Nemotron serves on one Spark")
+        tp = get_tp_info()
+        if tp.size > 1 and not current().w3_decode:
+            raise ValueError("Nemotron serves tensor-parallel with its 3-bit experts (fast, throughput); exact serves on one Spark")
+        # This rank's share (`Target.shard`) for the Mamba and attention blocks and the pools; the MoE blocks and the MTP
+        # head take the whole geometry and split (or not) themselves.
+        self.full_target = target
+        target = target.shard(tp.size)
         # Calibrated only: nearest rounding's output error on held-out activations is two to four times GPTQ's
         # (docs/w3-calibration.md, Nemotron), so there is no nearest-rounded fallback.
         calibrated = None
@@ -133,7 +147,7 @@ class Nemotron:
         cfg = target.load_model_config(snap)
         expert_blocks = w3_expert_blocks(calibrated, target.layer_types_of(cfg))
         vision = current().vision
-        check_load_headroom(target.weight_load_peak_bytes - (w3_expert_saving(target, len(expert_blocks)) if expert_blocks else 0)
+        check_load_headroom(target.weight_load_peak_bytes - (w3_expert_saving(self.full_target, len(expert_blocks)) if expert_blocks else 0)
                             + (VISION_BYTES if vision else 0))
         self.target = target
         self.eos = cfg["llm_config"]["eos_token_id"]
@@ -141,6 +155,7 @@ class Nemotron:
         w = SnapshotWeights(snap)
         self.embed = w.get(f"{BACKBONE}.embeddings.weight").to(self.device)
         self.ragged = ops.RaggedAttention(self.device, target.num_attention_heads, target.num_kv_heads, target.head_dim)
+        whole = self.full_target
         self.layers: list[Block] = []
         kinds = target.layer_types_of(cfg)
         moe = [i for i, kind in enumerate(kinds) if kind == "moe"]
@@ -151,7 +166,7 @@ class Nemotron:
                 if expert_blocks:
                     calibrated.ahead(latent_expert_names(f"layers.{moe[k]}"))
                 else:
-                    w.ahead(expert_names(f"{BACKBONE}.layers.{moe[k]}.mixer", target.num_experts))
+                    w.ahead(expert_names(f"{BACKBONE}.layers.{moe[k]}.mixer", whole.num_experts))
 
         try:
             for k in range(EXPERTS_AHEAD):
@@ -159,8 +174,8 @@ class Nemotron:
             for i, kind in enumerate(kinds):
                 if kind == "moe":
                     ahead(moe.index(i) + EXPERTS_AHEAD)
-                experts3 = load_latent_experts(calibrated, f"layers.{i}", target, self.device) if i in expert_blocks else None
-                self.layers.append(Block(w, i, kind, self.device, self.ragged, target, experts3))
+                experts3 = load_latent_experts(calibrated, f"layers.{i}", whole, self.device) if i in expert_blocks else None
+                self.layers.append(Block(w, i, kind, self.device, self.ragged, target, experts3, whole))
                 w.close()  # GB10 counts source maps and allocations against one pool: reopen shards per block
                 if log and (i + 1) % 11 == 0:
                     log(f"  loaded {i + 1}/{target.num_layers} blocks ({time.perf_counter() - started:.0f}s, "
@@ -169,7 +184,9 @@ class Nemotron:
             files.discard()
             raise
         self.final_norm = RMSNorm(w.get(f"{BACKBONE}.norm_f.weight").to(self.device), target.rms_norm_eps)
-        self.lm_head = load_fp8_linear(w, [f"{PREFIX}.lm_head"], self.device)
+        # vocabulary-parallel: each rank its rows, the logits all-gathered (`logits`)
+        self.lm_head = load_fp8_linear(w, [f"{PREFIX}.lm_head"], self.device,
+                                       ColumnParallel((whole.vocab_size // tp.size,)) if tp.size > 1 else REPLICATED)
         self.vision = self.load_vision(w, log) if vision else None
         w.close()
         # the W3 checkpoint serving the experts: `NemotronMtpHead` loads the MTP head's from it when it carries them
@@ -180,7 +197,7 @@ class Nemotron:
         # Bytes one decode token streams: every block but the experts, the head, one embedding row and its routed experts
         # (a projection with a 3-bit copy counts the copy's bytes, which decode reads instead).
         moes = [layer.mixer for layer in self.layers if layer.kind == "moe"]
-        routed = sum(m.expert_bytes for m in moes) * target.experts_per_token // target.num_experts
+        routed = sum(m.expert_bytes for m in moes) * whole.experts_per_token // whole.num_experts
         self.stream_bytes = (sum(layer.bytes for layer in self.layers) - sum(m.expert_bytes for m in moes) + routed
                              + self.lm_head.bytes + self.embed.shape[1] * self.embed.element_size())
         if log and expert_blocks:
@@ -223,7 +240,8 @@ class Nemotron:
         from hibana.kernels import w3
         for (_, lin, _), copy in zip(loads, calibrated.load_many(loads)):
             # the narrow kernel's 64 rows, as measured (the wide kernel's table is the 27B's, as for Flash-Next's trunk)
-            lin.w3, lin.w3_rows = copy, w3.NARROW_ROWS
+            # a tensor-parallel share's rows need not fill the kernel's 128-row blocks (Mamba in_proj: 4640 at TP=4)
+            lin.w3, lin.w3_rows = w3.pad_rows(copy), w3.NARROW_ROWS
         torch.cuda.synchronize()
         if log:
             fp8 = [name for name in linears if name not in calibrated.weights]
@@ -275,6 +293,6 @@ class Nemotron:
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        return ops.fp8_linear(hidden, self.lm_head)
+        return all_gather(ops.fp8_linear(hidden, self.lm_head))  # the whole vocabulary on every rank
 
     head_logits = logits

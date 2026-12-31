@@ -17,8 +17,8 @@ def runtime(qwen38):
     gc.collect()  # the previous module's executor
     torch.cuda.empty_cache()
     from hibana.engine import config as engine_config
-    # the draft rings these tests read directly (tests/gpu/test_draft_far_pages.py serves device acceptance on far pages)
-    with torch.inference_mode(), engine_config.using(engine_config.current().replace(draft_pages=False)):
+    # the draft rings these tests read directly (tests/gpu/test_hidraft.py serves device acceptance with HiDraft)
+    with torch.inference_mode(), engine_config.using(engine_config.current().replace(hidraft=False)):
         ex = Executor(qwen38, num_pages=35000, num_slots=12)
         ex.enable_spec(15, proposer='dflash2', state_strategy='reconstruct', draft_precision='fp8')
         ex.capture_graphs(log=print)

@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from hibana.hardware.gb10 import sm120
 from hibana.kernels.flashnext_fused import _or
 from triton.language.extra import libdevice
 
@@ -357,15 +358,20 @@ class NemotronMoe:
     # against b12x's 3591; `kernels/csrc/nemotron_moe.cu`)
     SMALL_ROWS = 16
 
-    def __init__(self, w, prefix: str, device: torch.device, target, w3=None):
+    def __init__(self, w, prefix: str, device: torch.device, target, w3=None, parallel: bool = True):
         """`prefix`: the block's mixer ("language_model.backbone.layers.1.mixer", or the MTP head's
-        "language_model.mtp.layers.1.mixer"); `target`: geometry (hidden_size, num_experts, experts_per_token,
+        "language_model.mtp.layers.1.mixer"); `target`: the whole geometry (hidden_size, num_experts, experts_per_token,
         moe_intermediate_size, shared_expert_intermediate_size), the latent width and routed scaling from config.
         `w3`: this block's 3-bit experts (kernels/w3_moe.W3Experts from the W3 checkpoint); the NVFP4 experts are then
-        not read."""
+        not read. Tensor parallel (`parallel`, more than one rank): `w3` holds this rank's range of the experts
+        (`sharding.expert_range`) and the shared expert this rank's 128-column chunks of its intermediate
+        (`sharding.chunk_range`), so the block's output is a partial sum the caller all-reduces; the router and the
+        latent projections stay whole. `parallel=False` (the MTP head, computed whole on every rank): every expert."""
+        from hibana.distributed import get_tp_info
         from hibana.engine.config import current
         from hibana.model.flashnext.moe import swizzle_block_scales_batched
         from hibana.weights.modelopt import load_nvfp4_linear
+        from hibana.weights.sharding import REPLICATED, ChunkColumnParallel, ChunkRowParallel, expert_range
 
         self.device = device
         self.hidden, self.experts, self.topk = target.hidden_size, target.num_experts, target.experts_per_token
@@ -376,18 +382,25 @@ class NemotronMoe:
         self.gate_fc1 = torch.cat([router, fc1]).contiguous()  # [E + L, H]: one GEMM for both readers of x
         self.bias = w.get(f"{prefix}.gate.e_score_correction_bias").to(device).float().contiguous()  # [E]
         self.fc2 = w.get(f"{prefix}.fc2_latent_proj.weight").to(device).contiguous()  # [H, L] bf16
-        self.shared_up = load_nvfp4_linear(w, [f"{prefix}.shared_experts.up_proj"], device)
-        self.shared_down = load_nvfp4_linear(w, [f"{prefix}.shared_experts.down_proj"], device)
+        split = parallel and get_tp_info().size > 1
+        shared = target.shared_expert_intermediate_size
+        up, down = (ChunkColumnParallel(shared, 128), ChunkRowParallel(shared, 128)) if split else (REPLICATED, REPLICATED)
+        self.shared_up = load_nvfp4_linear(w, [f"{prefix}.shared_experts.up_proj"], device, up)
+        self.shared_down = load_nvfp4_linear(w, [f"{prefix}.shared_experts.down_proj"], device, down)
+        self.expert_range = expert_range(self.experts) if split else (0, self.experts)
 
         cfg = current()
         self.keep = cfg.moe_keep if cfg.moe_keep < self.topk else 0  # each token's floor (0: every token's top 22)
         self.budget = cfg.moe_budget if self.keep else 0
         self.per_request = cfg.moe_budget_per_request
 
+        # the small-call kernels (`small`) use SM120's block-scaled MMA: on Thor every call takes `route` and `routed`
+        self.small_rows = self.SMALL_ROWS if sm120(device.index) else 0
         self.w3 = w3
         if w3 is not None:
             import dataclasses
-            if (w3.base, w3.experts) != (0, self.experts) or w3.row13.shape[1] != self.inter or w3.row2.shape[1] != self.latent:
+            lo, hi = self.expert_range
+            if (w3.base, w3.experts) != (lo, hi - lo) or w3.row13.shape[1] != self.inter or w3.row2.shape[1] != self.latent:
                 raise ValueError(f"{prefix}: 3-bit experts of the wrong geometry")
             # routed_scaling_factor in fc2's row scales (a scaled copy: the loaded experts stay as stored), as NVFP4's
             # alpha carries it
@@ -400,8 +413,11 @@ class NemotronMoe:
             su, sd = self.shared_up, self.shared_down
             self.small_scales = [one(0.0), one(0.0), one(0.0), one(0.0), one(su.alpha), one(sd.alpha),
                                  one(su.input_scale_inv), one(sd.input_scale_inv)]
-            self._small = self._small_weights()
+            self._small = self._small_weights() if self.small_rows else None
             return
+        if split:
+            raise ValueError("Nemotron's NVFP4 experts serve on one Spark: tensor parallel serves the 3-bit experts "
+                             "(fast, throughput)")
         nv = load_experts(w, prefix, self.experts, device)
         self.w1, self.w2 = nv["w1"], nv["w2"]  # [E, I, L/2], [E, L, I/2] uint8
         self.s1, self.s2 = swizzle_block_scales_batched(nv["s1"]), swizzle_block_scales_batched(nv["s2"])
@@ -418,10 +434,13 @@ class NemotronMoe:
         self.small_scales = [self.quant_scales[2].float().contiguous(), self.quant_scales[5].float().contiguous(),
                              one(self.quant_scales[0]), one(self.quant_scales[3]), one(su.alpha), one(sd.alpha),
                              one(su.input_scale_inv), one(sd.input_scale_inv)]
-        # calls past SMALL_ROWS rows: FlashInfer's b12x MoE on the same tensors
-        from hibana.kernels.b12x_moe import B12xExperts
-        self.b12x = B12xExperts(self.w1, self.s1, nv["g1"], in1, self.w2, self.s2, nv["g2"], in2, self.routed_scaling)
-        self._small = self._small_weights()
+        # calls past SMALL_ROWS rows: FlashInfer's b12x MoE on the same tensors on GB10; b12x is SM120 CuTe, so Thor
+        # runs its CUTLASS MoE (`routed`) on them
+        self.b12x = None
+        if sm120(device.index):
+            from hibana.kernels.b12x_moe import B12xExperts
+            self.b12x = B12xExperts(self.w1, self.s1, nv["g1"], in1, self.w2, self.s2, nv["g2"], in2, self.routed_scaling)
+        self._small = self._small_weights() if self.small_rows else None
 
     def small_weights(self) -> list[torch.Tensor]:
         """The tensors `kernels/nemotron_moe.py` reads, in its order."""
@@ -484,7 +503,15 @@ class NemotronMoe:
         if self.w3 is not None:
             from hibana.kernels.w3_moe import w3_moe
             return w3_moe(self.w3, latent, ids, weights)
-        return self.b12x(latent, ids, weights)
+        if self.b12x is not None:
+            return self.b12x(latent, ids, weights)
+        from flashinfer.fused_moe import ActivationType, cutlass_fused_moe
+        routed = cutlass_fused_moe(
+            input=latent, token_selected_experts=ids, token_final_scales=weights,
+            fc1_expert_weights=self.w1.view(torch.long), fc2_expert_weights=self.w2.view(torch.long),
+            output_dtype=torch.bfloat16, quant_scales=self.quant_scales, activation_type=ActivationType.Relu2,
+            use_fused_finalize=False)  # the fused finalize's atomics are run-to-run nondeterministic
+        return routed[0] if isinstance(routed, (list, tuple)) else routed
 
     def small(self, x: torch.Tensor, ctx) -> torch.Tensor:
         """The block through `kernels/nemotron_moe.py` (at most SMALL_ROWS rows): the router kernel also routes and
@@ -514,7 +541,7 @@ class NemotronMoe:
         """Post-norm rows x [M, H] BF16 -> the block's mixer output [M, H] BF16 (the residual add is the caller's).
         `x_q`: the mixers' common signature; this block reads BF16 x."""
         x = x.contiguous()
-        if x.shape[0] <= self.SMALL_ROWS:
+        if x.shape[0] <= self.small_rows:
             return self.small(x, ctx)
         fused = torch.mm(x, self.gate_fc1.T, out_dtype=torch.float32)  # [M, E + L]
         ids, weights, latent = self.route(fused, ctx)

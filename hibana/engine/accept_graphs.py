@@ -38,6 +38,7 @@ import torch
 
 from hibana.engine import graph_set
 from hibana.engine.accept import MAX_STOPS, accept_block
+from hibana.engine.sampler import request_logprobs
 from hibana.engine.rejection import gate_slots
 
 def enabled() -> bool:
@@ -49,13 +50,13 @@ SAMPLED_CANDIDATES, SAMPLED_TOP_K = 128, 64  # sampled rows: the vocabulary top-
 
 
 class AcceptGraphs:
-    def __init__(self, spec, verify_graphs):
+    def __init__(self, spec, verify_graphs, *, pool=None):
         self.spec, self.vg = spec, verify_graphs
         self.ex = spec.ex
         self.device = spec.device
         self.s = verify_graphs.s_len
         self.k = self.s - 1
-        self._pool = torch.cuda.graph_pool_handle()
+        self._pool = pool if pool is not None else torch.cuda.graph_pool_handle()
         self._st: dict[int, dict] = {}
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._decide: dict[int, torch.cuda.CUDAGraph] = {}  # sampled batches: the decision, then the commit graph
@@ -82,7 +83,9 @@ class AcceptGraphs:
         else:
             law = proposal.probabilities is None and proposal.support is None
         return (self.sampled and law
-                and all(not r.params.greedy and 0 < r.params.top_k <= SAMPLED_TOP_K and r.params.constraint is None
+                and all(not r.params.greedy
+                        and ((0 < r.params.top_k <= SAMPLED_TOP_K) or (r.params.top_k <= 0 and r.params.min_p > 0))
+                        and r.params.constraint is None
                         and (r.params.ignore_eos or len(r.params.stop_token_ids) <= MAX_STOPS) for r in requests))
 
     def _static(self, b: int) -> dict:
@@ -160,13 +163,20 @@ class AcceptGraphs:
         pool = self.ex.state_pool
         slots = vst["slots"][:b]
         self.spec.replay.run(pool, slots, counts.to(torch.int32))
-        rows = torch.arange(b, device=self.device)
-        # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
-        # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
-        # per-tensor activation scale carries the padded rows into the real ones)
-        live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
-        conv = self.spec.conv_windows_all[:, rows, last]
-        pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
+        if ((commit_conv := getattr(self.spec.replay, "commit_conv", None)) is not None
+                and commit_conv(pool, self.spec.conv_windows_all, slots, counts)):
+            rows = torch.arange(b, device=self.device) if self.spec.aux_windows else None
+            live = (counts > 0) if self.spec.aux_windows else None
+            last = (counts - 1).clamp(min=0) if self.spec.aux_windows else None
+            at = slots.long() if self.spec.aux_windows else None
+        else:
+            rows = torch.arange(b, device=self.device)
+            # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
+            # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
+            # per-tensor activation scale carries the padded rows into the real ones)
+            live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
+            conv = self.spec.conv_windows_all[:, rows, last]
+            pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
         for name, win in self.spec.aux_windows.items():
             aux = win[rows, last]
             pool.aux[name][at] = torch.where(live.view(b, *[1] * (aux.dim() - 1)), aux, pool.aux[name][at])
@@ -175,7 +185,7 @@ class AcceptGraphs:
                                            norm=vst["norm"][:n], tokens=vst["tokens"][:n], pages=vst["pages"][:n])
 
     def capture(self, log=None) -> None:
-        for b in self.vg.sizes:
+        for b in reversed(self.vg.sizes):
             st = self._static(b)
             self._st[b] = st
             self._graphs[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st))
@@ -206,7 +216,8 @@ class AcceptGraphs:
             hr.zero_()
             for i, (r, o) in enumerate(zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))):
                 p = r.params
-                hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k), p.top_p
+                hp[i, 0], hp[i, 1], hp[i, 2] = max(p.temperature, 1e-6), float(p.top_k if p.top_k > 0 else 0), p.top_p
+                hp[i, 7] = float(p.min_p)
                 if p.relaxed:
                     hp[i, 3] = 1.0
                     hp[i, 4], hp[i, 5], hp[i, 6], hp[i, 7] = gate_slots(p)
@@ -274,12 +285,16 @@ class AcceptGraphs:
             ex.state.poison(reqs, exc)
         conf = spec._confidence_rows(reqs, batch.proposal.confidence)
         outputs = []
+        for row in packet:  # the drafts accepted, then the target's token, cut to the count the decision allowed
+            a, count = row[k + s], row[k + s + 1]
+            outputs.append((row[:a] + [row[k + a]])[:count])
+        # the verify graph's logits still hold this round's rows (the next replay overwrites them)
+        logprobs = request_logprobs(reqs, self.vg._st[size]["logits"], outputs, s)
         for i, r in enumerate(reqs):
             row = packet[i]
             y_l, z_l, a, count, flags = row[:k], row[k:k + s], row[k + s], row[k + s + 1], row[k + s + 2:]
-            emitted = (y_l[:a] + [z_l[a]])[:count]
+            emitted = outputs[i]
             assert len(emitted) == count and not r.finished
-            outputs.append(emitted)
             if r.trace_rounds is not None:
                 record = {"a": a, "y": y_l, "z": z_l, "c": z_l[a]}
                 used = sum(flags)
@@ -289,8 +304,8 @@ class AcceptGraphs:
                     record["p1"] = [round(c[0], 5) for c in conf[i]]
                     record["m"] = [round(c[1], 5) for c in conf[i]]
                 r.trace_rounds.append(record)
-            for tok in emitted:
-                r.push(int(tok))
+            for j, tok in enumerate(emitted):
+                r.push(int(tok), logprobs[i][j] if logprobs[i] else None)
             spec.proposed += k
             spec.accepted += a
             spec.emitted += count

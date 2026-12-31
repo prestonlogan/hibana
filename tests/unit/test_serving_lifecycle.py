@@ -11,10 +11,12 @@ import pytest
 import torch
 import httpx
 
-from hibana.engine.loop import EngineLoop, EngineUnavailable
+from hibana.api.server import _persist_prefixes
+from hibana.engine import config
+from hibana.engine.loop import DRAIN_RELEASE_S, EngineLoop, EngineUnavailable
 from hibana.api.validation import _sampling_from
 from hibana.engine.sampler import SamplingParams
-from hibana.engine.scheduler import Scheduler
+from hibana.engine.scheduler import Scheduler, SchedulerConfig
 from hibana.engine.contracts import ProposerContext
 from hibana.proposers.mtp import MtpProposer
 from tests.unit.test_runtime_safety import tiny_executor
@@ -148,16 +150,277 @@ def test_drain_finishes_accepted_work_or_bounds_it(monkeypatch, deadline):
                     break
             await asyncio.to_thread(engine.thread.join, 2)
             assert not engine.thread.is_alive() and engine.sched.active == 0
-            assert len(ex.kv_pool._free) == 1024
+            assert len(ex.kv_pool._free) == 1024 and engine.failure is None
             if deadline:
-                assert len(tokens) == 8 and reason == 'length' and engine.failure is None
-            else:
-                assert reason == 'error' and 'deadline' in engine.failure
+                assert len(tokens) == 8 and reason == 'length'
+            else:  # the passed deadline cancels it as the server, and it stays cacheable
+                assert reason == 'cancelled' and len(tokens) < 8 and ticket.req.cacheable
         finally:
             proceed.set()
             engine.stop = True
             await asyncio.to_thread(engine.thread.join, 2)
     asyncio.run(scenario())
+
+
+PROMPT = list(range(1, 71))
+
+
+def _draining_engine(monkeypatch, exit_on_failure: bool):
+    """An engine on the CPU executor with a prefix cache, a slowed decode and one request running at a time;
+    `os._exit` and the SSD tier's persist recorded instead of run."""
+    ex = tiny_executor(monkeypatch, cache=True)
+    decode = ex.decode_step
+    def slow(reqs):
+        time.sleep(.02)
+        return decode(reqs)
+    ex.decode_step = slow
+    exits, persisted = [], []
+    monkeypatch.setattr('hibana.engine.loop.os._exit', exits.append)
+    with config.using(config.current().replace(exit_on_failure=exit_on_failure)):
+        engine = EngineLoop(Scheduler(ex, SchedulerConfig(max_running=1)))
+    ex.persist_prefixes = lambda log=None: persisted.append(engine.thread.is_alive()) or 0
+    return ex, engine, exits, persisted
+
+
+async def _finish_reason(ticket, tokens: int = 0):
+    """The finish reason, or with `tokens` None once that many tokens have streamed (before the end)."""
+    got = 0
+    while True:
+        new, done, reason = await asyncio.wait_for(ticket.queue.get(), 5)
+        got += len(new)
+        if done:
+            return reason
+        if tokens and got >= tokens:
+            return None
+
+
+@pytest.mark.parametrize('exit_on_failure', [True, False])
+@pytest.mark.parametrize('release_raises', [False, True])
+def test_a_passed_drain_deadline_cancels_and_caches_what_is_left(monkeypatch, exit_on_failure, release_raises):
+    """Requests nobody cancelled over HTTP (a force-exited server) are cancelled at the drain deadline and cached as any
+    cancelled request, the engine stops cleanly and the persist runs, with HIBANA_EXIT_ON_FAILURE on or off. A release
+    that raises still fails the engine: not cacheable, and the process ends when asked."""
+    async def scenario():
+        ex, engine, exits, persisted = _draining_engine(monkeypatch, exit_on_failure)
+        if release_raises:
+            release = ex.release
+            def broken(req):
+                if req.cancel_requested:
+                    raise RuntimeError('injected release failure')
+                return release(req)
+            ex.release = broken
+        engine.start()
+        try:
+            running = await engine.submit(PROMPT, SamplingParams(max_new_tokens=400))  # 8 s of decode
+            queued = await engine.submit(PROMPT[:40] + [99] * 10, SamplingParams(max_new_tokens=400))  # behind it
+            assert await _finish_reason(running, tokens=3) is None
+            engine.drain(.2)
+            reasons = (await _finish_reason(running), await _finish_reason(queued))
+            await asyncio.to_thread(engine.thread.join, 5)
+            assert not engine.thread.is_alive() and engine.sched.active == 0
+            if release_raises:
+                assert reasons[0] == 'error' and 'injected release failure' in engine.failure
+                assert not running.req.cacheable and exits == ([1] if exit_on_failure else [])
+                return
+            assert reasons == ('cancelled', 'cancelled') and engine.failure is None and exits == []
+            req = running.req
+            seq = req.prompt_ids + req.output_ids[:-1]
+            assert req.cacheable and 3 <= len(req.output_ids) < 400
+            assert ex.cache.match(seq, touch=False).length == len(seq)  # its prompt and partial reply, in the tree
+            assert queued.req.released and ex.kv_pool.free_count + ex.cache.cached_tokens == 1024
+            _persist_prefixes(ex, engine, print)
+            assert persisted == [False]  # it ran, with the engine stopped
+        finally:
+            engine.stop = True
+            await asyncio.to_thread(engine.thread.join, 2)
+    asyncio.run(scenario())
+
+
+def test_a_step_past_the_drain_deadline_still_skips_the_persist_then_caches_its_request(monkeypatch):
+    """A step that outlasts the deadline keeps the engine thread alive, so the persist is skipped meanwhile; once it
+    returns, the request is cancelled and cached (the release allowance counts from the cancel, not the deadline)."""
+    async def scenario():
+        ex, engine, exits, persisted = _draining_engine(monkeypatch, exit_on_failure=True)
+        decode = ex.decode_step
+        wedged, proceed = threading.Event(), threading.Event()
+        def hang(reqs):
+            if engine.drain_deadline is not None:
+                wedged.set()
+                assert proceed.wait(10)
+            return decode(reqs)
+        ex.decode_step = hang
+        engine.start()
+        try:
+            ticket = await engine.submit(PROMPT, SamplingParams(max_new_tokens=400))
+            assert await _finish_reason(ticket, tokens=3) is None
+            engine.drain(.1)
+            assert await asyncio.to_thread(wedged.wait, 5)
+            await asyncio.to_thread(engine.thread.join, .5 + DRAIN_RELEASE_S)  # past the deadline and the allowance
+            assert engine.thread.is_alive()
+            _persist_prefixes(ex, engine, print)
+            assert persisted == []
+            proceed.set()
+            assert await _finish_reason(ticket) == 'cancelled'
+            await asyncio.to_thread(engine.thread.join, 5)
+            assert engine.failure is None and exits == [] and ticket.req.cacheable
+            seq = ticket.req.prompt_ids + ticket.req.output_ids[:-1]
+            assert ex.cache.match(seq, touch=False).length == len(seq)
+        finally:
+            proceed.set()
+            engine.stop = True
+            await asyncio.to_thread(engine.thread.join, 2)
+    asyncio.run(scenario())
+
+
+def test_drain_deadline_cancels_a_submit_still_in_inbox_and_fails_a_stuck_release(monkeypatch):
+    """A submit still in `inbox` when `drain(0)` fires is cancelled once admitted (not missed and failed after
+    DRAIN_RELEASE_S). A request that stays active past DRAIN_RELEASE_S after cancellation still fails the engine."""
+    from hibana.engine.loop import Ticket
+
+    async def late_inbox():
+        ex, engine, exits, _ = _draining_engine(monkeypatch, exit_on_failure=True)
+        monkeypatch.setattr('hibana.engine.loop.DRAIN_RELEASE_S', 0.15)
+        loop = asyncio.get_running_loop()
+        ticket = Ticket(queue=asyncio.Queue(), loop=loop, ready=loop.create_future())
+        fired = False
+        idle = engine.sched.idle
+        def enqueue_at_drain():
+            nonlocal fired
+            idle()
+            if not fired:
+                fired = True
+                engine._enqueue(('submit', PROMPT, SamplingParams(max_new_tokens=400), ticket, ()))
+                engine.drain(0.0)
+        engine.sched.idle = enqueue_at_drain
+        engine.start()
+        try:
+            await asyncio.wait_for(ticket.ready, 5)
+            assert await _finish_reason(ticket) == 'cancelled'
+            await asyncio.to_thread(engine.thread.join, 5)
+            assert engine.failure is None and exits == [] and not engine.thread.is_alive()
+        finally:
+            engine.stop = True
+            await asyncio.to_thread(engine.thread.join, 2)
+
+    async def stuck_release():
+        ex, engine, exits, _ = _draining_engine(monkeypatch, exit_on_failure=True)
+        monkeypatch.setattr('hibana.engine.loop.DRAIN_RELEASE_S', 0.15)
+        step = engine.sched.step
+        def ignore_cancel():
+            for r in (*engine.sched.running, *engine.sched.prefilling):
+                if r.cancel_requested:
+                    time.sleep(.02)
+                    return
+            step()
+        engine.sched.step = ignore_cancel
+        engine.start()
+        try:
+            ticket = await engine.submit(PROMPT, SamplingParams(max_new_tokens=400))
+            assert await _finish_reason(ticket, tokens=2) is None
+            engine.drain(0.05)
+            assert await _finish_reason(ticket) == 'error'
+            await asyncio.to_thread(engine.thread.join, 5)
+            assert 'drain deadline exceeded' in (engine.failure or '') and exits == [1]
+        finally:
+            engine.stop = True
+            await asyncio.to_thread(engine.thread.join, 2)
+
+    asyncio.run(late_inbox())
+    asyncio.run(stuck_release())
+
+
+def _graceful_server(pipe, grace: float):
+    """`serve`'s HTTP part as it runs: `_serve_http` under HIBANA_SHUTDOWN_GRACE_S=`grace`, then the engine's drain and
+    `_persist_prefixes`. Reports what the engine released (finish reason, outputs, the sequence's length and how much of
+    it the tree holds) and whether the engine thread was alive when the persist ran, and when."""
+    from hibana.api.server import _serve_http, create_app
+    config.install(config.EngineConfig(shutdown_grace_s=grace))
+    with pytest.MonkeyPatch.context() as patches:
+        ex = tiny_executor(patches, cache=True)
+        decode = ex.decode_step
+        def slow(reqs):
+            time.sleep(.05)
+            return decode(reqs)
+        ex.decode_step = slow
+        released, persisted = [], []
+        release = ex.release
+        def record(req):
+            release(req)
+            seq = req.prompt_ids + req.output_ids[:-1]
+            released.append((req.finish_reason, len(req.output_ids), len(seq), ex.cache.match(seq, touch=False).length))
+        ex.release = record
+        engine = EngineLoop(Scheduler(ex))
+        ex.persist_prefixes = lambda log=None: persisted.append((engine.thread.is_alive(), time.monotonic())) or 0
+        engine.start()
+        tok = SimpleNamespace(encode=lambda text: [1], decode=lambda ids, **kwargs: 'x' * len(ids))
+        app = create_app(engine, tok, None, {})
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        pipe.send(port)
+        http_stopped = None
+        try:
+            _serve_http(app, '127.0.0.1', port)
+            http_stopped = time.monotonic()
+        finally:
+            engine.drain(timeout=5)
+            engine.thread.join(timeout=6)
+            _persist_prefixes(ex, engine, print)
+        pipe.send({'failure': engine.failure, 'released': released, 'persisted': persisted, 'http_stopped': http_stopped,
+                   'pages': ex.kv_pool.free_count + ex.cache.cached_tokens})
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='SIGTERM lifecycle on the serving platform')
+def test_sigterm_past_the_shutdown_grace_cuts_the_stream_and_caches_it_for_the_persist():
+    ctx = multiprocessing.get_context('spawn')
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=_graceful_server, args=(child, 1.0))
+    process.start()
+    error, lines, t_term = None, [], None
+    try:
+        assert parent.poll(30)
+        url = f'http://127.0.0.1:{parent.recv()}'
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            for _ in range(200):
+                try:
+                    if client.get(url + '/health').status_code == 200:
+                        break
+                except httpx.ConnectError:
+                    pass
+                time.sleep(.05)
+            with client.stream('POST', url + '/v1/completions', json={
+                    'prompt': PROMPT, 'max_tokens': 400, 'temperature': 0, 'stream': True}) as response:  # 20 s of decode
+                assert response.status_code == 200
+                try:
+                    for line in response.iter_lines():
+                        lines.append(line)
+                        if t_term is None and line.startswith('data:'):
+                            t_term = time.monotonic()
+                            os.kill(process.pid, signal.SIGTERM)
+                except httpx.HTTPError as exc:
+                    error = type(exc).__name__
+                t_end = time.monotonic()
+        assert parent.poll(30)
+        server = parent.recv()
+        process.join(10)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(5)
+        parent.close()
+        child.close()
+    text = '\n'.join(lines)
+    # the client: cut off at the grace (an incomplete chunked body), never a reply that looks finished
+    assert error == 'RemoteProtocolError' and '[DONE]' not in text and '"finish_reason": "' not in text
+    assert t_term is not None and 1.0 <= t_end - t_term < 6.0
+    # the engine: the cancelled request's prompt and partial reply in the tree; the persist after the HTTP server
+    # stopped, with the engine stopped
+    [(reason, outputs, n, cached)] = server['released']
+    assert reason == 'disconnected' and 1 < outputs < 400 and cached == n == len(PROMPT) + outputs - 1
+    [(alive, at)] = server['persisted']
+    assert server['failure'] is None and not alive and at >= server['http_stopped'] and server['pages'] == 1024
 
 
 def test_mtp_bonus_and_cached_prefix_never_read_unwritten_draft_kv(monkeypatch):

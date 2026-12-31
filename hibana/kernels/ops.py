@@ -65,10 +65,10 @@ def nvfp4_linear(x: torch.Tensor, lin: Nvfp4Linear, prequantized: tuple[torch.Te
         m = x_fp4.shape[0]
         out_dtype = torch.bfloat16
     if (VERIFY_GEMM_ENABLED and FP4_GEMM_BACKEND == "cutlass" and out_dtype == torch.bfloat16
-            and verify_gemm.is_mlp(m, lin.out_features, lin.in_features)):
+            and verify_gemm.is_mlp(m, lin.out_features, lin.in_features, x_fp4.device)):
         return verify_gemm.fp4_mlp(x_fp4, x_sf, lin)
     if FP4_GEMM_BACKEND == "cutlass" and out_dtype == torch.bfloat16:
-        chosen = prefill_gemm.tactic(m, lin.out_features, lin.in_features)
+        chosen = prefill_gemm.tactic(m, lin.out_features, lin.in_features, x_fp4.device)
         if chosen is not None:
             return prefill_gemm.fp4_gemm(x_fp4, x_sf, lin, chosen)
     out = _mm_fp4(
@@ -103,7 +103,10 @@ def fp8_linear(x: torch.Tensor | None, lin: Fp8Linear, x_q: torch.Tensor | None 
         lead = x_q.shape[:-1]
     m = x_q.shape[0]
     if w3_decode(lin, m, lin.w3_rows):
-        return w3.w3_linear(x_q, lin.w3, x_scale=lin.input_scale).view(*lead, lin.out_features)
+        y = w3.w3_linear(x_q, lin.w3, x_scale=lin.input_scale)
+        if y.shape[-1] != lin.out_features:  # a copy padded to whole row blocks (`w3.pad_rows`)
+            y = y[:, :lin.out_features].contiguous()
+        return y.view(*lead, lin.out_features)
     if stable.enabled():
         rows = stable.padded_rows(m, (lin.out_features, lin.weight.shape[1]))
         if rows != m:  # keep cuBLASLt on its wide-M algorithm; the padded rows are discarded

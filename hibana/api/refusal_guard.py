@@ -5,14 +5,14 @@ reports it and stops. Qwen3.8 sometimes retries with small variations instead: 3
 until the client gave up. The conversation comes back whole on every turn, so the server sees the
 refusals without keeping any state:
 
-- a refusal is a tool result marked as an error (Anthropic `is_error`), or one whose text reads like a permission
-  refusal, that repeats exactly for the same tool since the user's last message;
+- a refusal is a short tool result whose text reads like a harness permission denial (not a normal command exit code
+  or `is_error` alone) and repeats word for word for the same tool since the user's last message;
 - from NUDGE such refusals on, a reminder is added after them: the call was refused N times, retrying will be refused
   again, finish without it and tell the user what is needed;
 - from STOP refusals on (the model kept going despite the reminder), the server ends the turn itself with a short
   message instead of generating.
 
-Requests may set `refusal_guard: false` to turn this off.
+Requests may set `refusal_guard: false` (or servers `HIBANA_REFUSAL_GUARD=0`) to turn this off.
 """
 
 from __future__ import annotations
@@ -22,7 +22,22 @@ from dataclasses import dataclass
 
 NUDGE = 3
 STOP = 8
-_REFUSAL = re.compile(r"requires? approval|permission|denied|not allowed|rejected|refused|blocked|not permitted", re.I)
+# A command that ran and returned a non-zero exit status is a command failure, never a harness refusal.
+_EXIT_CODE = re.compile(r"^Exit code\s+\d+\b", re.I)
+# Match harness-level permission/approval denials, not generic OS/SSH/network errors like
+# "Permission denied (publickey)", "Connection refused", or "Operation not permitted".
+_REFUSAL = re.compile(
+    r"requires?\s+approval"
+    r"|approval\s+required"
+    r"|has\s+been\s+(?:denied|rejected|blocked)"
+    r"|permission\s+to\s+use\b"
+    r"|doesn['’]t\s+want\s+to\s+proceed\s+with\s+this\s+tool"
+    r"|\bwas\s+not\s+run\b"
+    r"|(?:denied|rejected|refused|blocked)\s+by\s+(?:the\s+)?(?:user|harness|hook|policy|permission)"
+    r"|(?:user|harness|hook|policy)\s+(?:denied|rejected|refused|blocked)\b"
+    r"|\b(?:tool|command)\s+(?:call\s+|use\s+)?(?:is\s+|was\s+)?(?:not\s+allowed|not\s+permitted|denied|rejected|refused|blocked)\b",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -63,7 +78,7 @@ def refusals(messages: list[dict]) -> Refusals | None:
         if message.get("role") != "tool":
             continue
         text = _text(message.get("content")).strip()
-        if not text or len(text) > 400 or not (message.get("is_error") or _REFUSAL.search(text)):
+        if not text or len(text) > 400 or _EXIT_CODE.match(text) or not _REFUSAL.search(text):
             continue
         key = (names.get(message.get("tool_call_id"), ""), text)
         counts[key] = counts.get(key, 0) + 1
@@ -77,9 +92,10 @@ def reminder(r: Refusals) -> dict:
     """The user-turn reminder added after the refused calls."""
     tool = f"`{r.tool}`" if r.tool else "this tool"
     return {"role": "user", "content": (
-        f"<system-reminder>\nThe last {r.count} calls to {tool} were refused with: \"{r.text[:200]}\". Calling it again "
-        f"will be refused again. Do not call {tool} again. Finish what you can without it, then tell the user what you "
-        f"could not do and what permission or change you need.\n</system-reminder>")}
+        f"<system-reminder>\n[Hibana server refusal guard] The last {r.count} calls to {tool} were refused with: "
+        f"\"{r.text[:200]}\". Calling it again will be refused again. Do not call {tool} again. Finish what you can "
+        f"without it, then tell the user what you could not do and what permission or change you need "
+        f"(note: this reminder was added by the Hibana server, not the client harness).\n</system-reminder>")}
 
 
 def stop_message(r: Refusals) -> str:

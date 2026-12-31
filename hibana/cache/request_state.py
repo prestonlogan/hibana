@@ -381,8 +381,11 @@ class StateManager:
         metadata = metadata.to(conv.device, non_blocking=True)
         try:
             replay.run(self.recurrent, metadata[0, :len(slots)], metadata[1, :len(counts)])
+            commit_conv = getattr(replay, "commit_conv", None)
+            if not (commit_conv is not None and commit_conv(self.recurrent, conv_windows, metadata[0, :len(slots)], metadata[1, :len(counts)])):
+                for row, (req, count) in enumerate(zip(requests, counts)):
+                    conv[:, req.slot].copy_(conv_windows[:, row, count - 1])
             for row, (req, count) in enumerate(zip(requests, counts)):
-                conv[:, req.slot].copy_(conv_windows[:, row, count - 1])
                 for name, win in (aux_windows or {}).items():
                     self.recurrent.aux[name][req.slot].copy_(win[row, count - 1])
             for req, count, retained in zip(requests, counts, pages):

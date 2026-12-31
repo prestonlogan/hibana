@@ -30,12 +30,12 @@ CANDIDATES = 16  # a sampled MTP draft's law lives on the draft head's 16 best t
 
 
 def draft_rows(requests, depth: int, width: int, device):
-    """One round's per-row inputs of `draft_laws` on CUDA, one upload each: params float32 [b, 4] (temperature,
-    top_k within the candidates or 0, top_p, greedy) and Philox rng int64 [depth, b, 2], step j at the request's
+    """One round's per-row inputs of `draft_laws` on CUDA, one upload each: params float32 [b, 5] (temperature,
+    top_k within the candidates or 0, top_p, greedy, min_p) and Philox rng int64 [depth, b, 2], step j at the request's
     (seed, ROUND_STRIDE * round + DRAFT + j) (engine/sampling_rng.py)."""
     from hibana.engine import sampling_rng
     params = sampling_rng.rows("mtp-draft-params", [[max(q.params.temperature, 1e-6), q.params.top_k if 0 < q.params.top_k < width else 0,
-                                                     q.params.top_p, float(q.params.greedy)] for q in requests], torch.float32, device)
+                                                     q.params.top_p, float(q.params.greedy), q.params.min_p] for q in requests], torch.float32, device)
     base = sampling_rng.offsets(requests, sampling_rng.DRAFT)
     rng = sampling_rng.rows("mtp-draft-rng", [[q.rng_seed, o + j] for j in range(depth) for q, o in zip(requests, base)], torch.int64, device)
     return params, rng.view(depth, len(requests), 2)
@@ -118,9 +118,10 @@ class MtpProposer:
         self._upload_done = torch.cuda.Event() if context.device.type == "cuda" else None
         self._upload_pending = False
         # Each drafted column's host copy, behind its step (DraftColumns): Flash-Next reads a draft
-        # token's PLE rows while the next step runs.
-        self._host_drafts = torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
-        self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
+        # token's PLE rows while the next step runs. Sparse MQA heads have no PLE side fill, so skip it.
+        need_columns = context.device.type == "cuda" and not getattr(head, "USES_SPARSE_MQA", False)
+        self._host_drafts = torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=True) if need_columns else None
+        self._draft_events = [torch.cuda.Event() for _ in range(k)] if need_columns else None
         self.target = target
         self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
         self.cache_hits = self.cache_fallbacks = 0
@@ -138,10 +139,11 @@ class MtpProposer:
         return self.cache_identity, export, import_
 
     def stored_pages(self):
-        """The draft layer's KV, indexed by the target's page ids: stored with the target's KV blocks, so a restored
-        prefix keeps the draft's attention history too."""
+        """The draft layer's KV (and any indexer `page_aux`), indexed by the target's page ids: stored with the target's
+        KV blocks, so a restored prefix keeps the draft's attention history too."""
         kv = self.head.kv
-        return [(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
+        return ([(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
+                + [(f"draft.paux.{name}", pool) for name, pool in kv.page_aux.items()])
 
     def _state(self, req) -> MtpState:
         if req.proposer_state is None:
@@ -214,16 +216,24 @@ class MtpProposer:
                 guide = state.qsa_guide_pages.to(req.pages.dtype)
                 # The first target page has no corresponding MTP KV row.
                 guides[i] = torch.where((guide < 0) | (guide == req.pages[0]), req.pages[1], guide)
+        sampled = self.sample and any(not r.params.greedy for r in requests)
+        if graphs and self.graphs is not None and self.graphs.can_run_round(len(requests), depth):
+            hid0 = hids[0] if len(hids) == 1 else torch.cat(hids, dim=0)
+            drafts_t, laws_t, supports_t, conf_t = self.graphs.run_round(
+                inputs.tokens, hid0, inputs.positions, pages, full, requests, depth, sampled,
+            )
+            if sampled:
+                return Proposal(drafts_t, laws_t, supports_t, confidence=conf_t)
+            return Proposal(drafts_t, confidence=conf_t)
         # each step's positions and pages, [depth, batch], so a step's row is a contiguous view and not a launch
         steps = torch.arange(depth, dtype=inputs.positions.dtype, device=inputs.positions.device).unsqueeze(1)
         positions = inputs.positions.unsqueeze(0) + steps
         step_pages = pages[:, :depth].t().contiguous()
-        sampled = self.sample and any(not r.params.greedy for r in requests)
         laws, supports = [], []
         if sampled and self.context.device.type == "cuda":
             self._rows = draft_rows(requests, depth, self.sample_width, self.context.device)
         drafts, confs = [], []
-        hidden, token = torch.cat(hids), inputs.tokens
+        hidden, token = (hids[0] if len(hids) == 1 else torch.cat(hids)), inputs.tokens
         for j in range(1, depth + 1):
             kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
             if guides:
@@ -259,7 +269,7 @@ class MtpProposer:
         """One draft step: (hidden, argmax, confidence, candidates). Candidates (ids, logits) [b, r] only for a sampled
         batch, else None."""
         cand = None
-        if graphs and self.graphs is not None:
+        if graphs and self.graphs is not None and self.graphs._graphs:
             hidden, token, conf = self.graphs.run(tokens, hidden, positions, pages, kv, step=step)
             # graph outputs are borrowed until the next replay: the drafts are kept, the hidden row only feeds the next
             # step, whose run copies it into the graph's input before replaying
@@ -298,6 +308,25 @@ class MtpProposer:
         if self._upload_done is not None:
             self._upload_done.record()
             self._upload_pending = True
+        if getattr(self.head, "BATCH_WRITE_KV", False):
+            hids, page_slices, updates = [], [], []
+            for row, (req, tokens) in enumerate(zip(requests, emitted)):
+                state = self._state(req)
+                count = len(tokens)
+                start, end = req.committed_len - count, req.committed_len
+                norm = features.norm[row, :count]
+                hids.append(state.pending_hidden if count == 1 else torch.cat([state.pending_hidden, norm[:count - 1]]))
+                page_slices.append(req.pages[start:end])
+                updates.append((state, req, tokens, norm, count, row))
+            all_hidden = hids[0] if len(hids) == 1 else torch.cat(hids, dim=0)
+            all_pages = page_slices[0] if len(page_slices) == 1 else torch.cat(page_slices, dim=0)
+            self.head.write_kv(device_tokens, all_hidden, None, all_pages)
+            for state, req, tokens, norm, count, row in updates:
+                state.last_hidden = norm[-1].clone()
+                state.pending_token = None if req.finished else int(tokens[-1])
+                state.pending_hidden = None if req.finished else features.norm[row, count - 1:count]
+                state.draft_pos = req.committed_len
+            return
         offset = 0
         for row, (req, tokens) in enumerate(zip(requests, emitted)):
             self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
@@ -331,11 +360,10 @@ class MtpProposer:
     # ---- device-resident acceptance (engine/accept_graphs.py, HIBANA_DEVICE_ACCEPT=1) ----
     def _feedback_buffers(self) -> dict:
         """Static rows a captured acceptance pass reads and writes: each request's pending hidden (staged
-        by accepted_prepare), its verify rows and the row its accepted block ends on."""
+        by accepted_prepare) and the last accepted hidden row it writes."""
         if self._fb is None:
             b, w, d = self.context.max_batch, self.head.hidden_width, self.context.device
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
-                        "rows": torch.zeros((b, self.k + 1, w), dtype=torch.bfloat16, device=d),
                         "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d)}
             if self.qsa_guide_layer is not None:
                 self._fb["guide"] = torch.zeros((b, self.qsa_guide_width), dtype=torch.int32, device=d)
@@ -369,13 +397,17 @@ class MtpProposer:
         rows = norm[:b * steps].view(b, steps, -1)
         hidden = torch.cat([fb["pending"][:b].unsqueeze(1), rows[:, :steps - 1]], dim=1).reshape(b * steps, -1)
         offsets = torch.arange(steps, device=starts.device)
-        positions = (starts[:, None] + offsets[None, :]).reshape(-1)
         valid = (offsets[None, :] < counts[:, None]).reshape(-1)
-        spare = self.head.kv.padding_pages
-        dummy = spare[:b * steps].to(pages.dtype) if spare.numel() >= b * steps else torch.zeros_like(pages[:b * steps])
-        write = torch.where(valid, pages[:b * steps], dummy)
-        self.head.write_kv(tokens[:b * steps], hidden, positions, write)
-        fb["rows"][:b, :steps].copy_(rows)
+        if getattr(self.head, "USES_SPARSE_MQA", False):
+            # Sparse MQA MTP skips negative write slots directly in write_bf16_kv_cache & fused_k_norm_scatter.
+            write = torch.where(valid, pages[:b * steps], -1)
+            self.head.write_kv(tokens[:b * steps], hidden, None, write)
+        else:
+            positions = (starts[:, None] + offsets[None, :]).reshape(-1)
+            spare = self.head.kv.padding_pages
+            dummy = spare[:b * steps].to(pages.dtype) if spare.numel() >= b * steps else torch.zeros_like(pages[:b * steps])
+            write = torch.where(valid, pages[:b * steps], dummy)
+            self.head.write_kv(tokens[:b * steps], hidden, positions, write)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
         if self.qsa_guide_layer is not None:
             selection = features[self.qsa_guide_layer]
@@ -412,7 +444,7 @@ class MtpProposer:
             snapshot.auxiliary[self.cache_identity] = (snapshot.position, state.last_hidden.clone())
 
     def capture_graphs(self, log=None, depths=None):
-        """One draft step's graphs serve every depth (`depths`, the verify graphs' pairs, needs nothing more)."""
+        """Capture MTP draft graphs (monolithic per-(bucket, depth) round graphs on Sparse MQA, single-step otherwise)."""
         from hibana.proposers.mtp_graphs import DraftGraphs
-        self.graphs = DraftGraphs(self)
+        self.graphs = DraftGraphs(self, depths=depths)
         self.graphs.capture(log=log)

@@ -66,7 +66,7 @@ def _byte_perm(x: int, y: int, s: int) -> int:
 
 
 def _kernel_decode(meta: int, lo0: int, lo1: int) -> list[int]:
-    """`nf12_decode` of csrc/inkling.cu -> the group's eight BF16 bit patterns."""
+    """`nf12_decode` of csrc/nf12_gemm.cu -> the group's eight BF16 bit patterns."""
     odd = (meta & 0x87878787) | 0x38383838
     even = ((meta << 1) & 0x80808080) | ((meta >> 3) & 0x07070707) | 0x38383838
     h03, h47 = _byte_perm(even, odd, 0x1504), _byte_perm(even, odd, 0x3726)

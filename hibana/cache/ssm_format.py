@@ -137,8 +137,8 @@ class SsmFormat:
         """Reject a format the target's recurrence does not store (`Target.recurrence`, `settings.SSM_STATES`)."""
         kinds = SSM_STATES[target.recurrence]
         if self.kind not in kinds:
-            raise ValueError(f"HIBANA_SSM_STATE={self.kind}: {target.name}'s {target.recurrence} state is stored as "
-                             + ", ".join(kinds[:-1]) + f" or {kinds[-1]}")
+            choices = ", ".join(kinds[:-1]) + f" or {kinds[-1]}" if len(kinds) > 1 else kinds[0]
+            raise ValueError(f"HIBANA_SSM_STATE={self.kind}: {target.name}'s {target.recurrence} state is stored as {choices}")
 
     def layout(self, target) -> WindowLayout | None:
         if not self.quantized:

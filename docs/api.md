@@ -2,9 +2,9 @@
 
 The launcher exposes the API at `http://127.0.0.1:30001`; `hibana chat` is a terminal client for it. The supported target
 context is 262,144 tokens as launched (`HIBANA_MAX_CONTEXT`). At most the profile's batch size runs at once
-(`HIBANA_MAX_BATCH`: 4 in `fast` and `exact`; in `throughput` 16 on the 27B and 128 on Flash-Next, 64 with NVFP4
-experts), and at least two batches (and at least 16 requests) can queue. Admission also checks the output budget and
-speculative scratch capacity.
+(`HIBANA_MAX_BATCH`: 4 in `fast` and `exact`, 8 in Qwen4's `fast`, 32 on Inkling; in `throughput` 16 on the 27B, 64 on
+Inkling and 128 on Flash-Next, 64 with NVFP4 experts), and at least two batches (and at least 16 requests) can queue. Admission also checks the output
+budget and speculative scratch capacity.
 
 | Endpoint | Purpose |
 |---|---|
@@ -29,7 +29,7 @@ When `HIBANA_MODEL_ALIAS` is set, chat and text completion responses report the 
 | `messages` | Nonempty conversation rendered with the pinned snapshot template; `image_url` parts on a target serving images ([images](#images)). Earlier assistant turns' `reasoning_content` is rendered on every target (Nemotron's template variable `truncate_history_thinking` defaults to false here; `chat_template_kwargs` can set it), so a new user turn appends to the cached prompt instead of changing it |
 | `stream` | Server-sent events ending with `[DONE]` |
 | `max_tokens` / `max_completion_tokens` | Requested output budget |
-| `temperature`, `top_p`, `top_k`, `seed` | Validated sampling parameters. An omitted `temperature` is OpenAI's 1.0 (with Hibana's defaults top_p 0.95 and top_k 20, kept because the fused sampled verify needs a top_k; not every model's generation config sets them); send `temperature: 0` for greedy. OpenCode sends no sampling fields, and greedy thinking looped until `max_tokens` in its runs. `/v1/completions` and `/generate` keep greedy as their default |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Validated sampling parameters. An omitted `temperature` is OpenAI's 1.0 (with Hibana's defaults top_p 0.95, top_k 20, and min_p 0, kept because the fused sampled verify needs a top_k; not every model's generation config sets them; `min_p` in `[0, 1]` drops tokens with probability below `min_p * max_p`); send `temperature: 0` for greedy. OpenCode sends no sampling fields, and greedy thinking looped until `max_tokens` in its runs. `/v1/completions` and `/generate` keep greedy as their default |
 | `stop` | A nonempty string or list of nonempty stop strings |
 | `n` | 1 to 16 choices (non-streaming). The prompt is prefilled once by a one-token primer and published to the prefix cache; the n samples resume at its last chunk end (at most 64 tokens re-prefilled each) and decode side by side, up to the batch size at a time. With a `seed`, choice i uses seed + i; use a temperature above 0 for distinct choices |
 | `chat_template_kwargs.enable_thinking` | True or false sets thinking on or off, over any effort level. Omitted, the effort decides (below), and with no effort thinking is on |
@@ -41,7 +41,7 @@ When `HIBANA_MODEL_ALIAS` is set, chat and text completion responses report the 
 | `response_format` omitted/null/`{"type":"text"}` | Ordinary text output |
 | `response_format: {"type":"json_object"}` / `{"type":"json_schema","json_schema":{"schema":{...}}}` | Constrained: a JSON object / JSON valid against the schema ([constrained output](#constrained-output)) |
 | `trace` | `false` excludes this request from the opt-in [trace sink](operations.md#request-traces); accepted on every generation route |
-| `accept_top_k`, `accept_margin` | Relaxed speculative acceptance for greedy requests: a drafted token is also accepted when the target ranks it within its top `accept_top_k` and within `accept_margin` logits of the argmax (a log-probability ratio; 1.0 means at least 37% of the top probability). Faster, and no longer the target's exact continuation; the per-request `spec_relaxed_tokens` counts such tokens. **A greedy request that sets neither field gets the server's default**, which the serving profile chooses ([operations](operations.md#serving-profiles); `fast`: top-3 within 2.0, Flash-Next with DFlash2 top-2 within 1.0, Inkling top-2 within 0.5, Bolt off; `exact`: off). Send `accept_top_k: 1` for the exact continuation on one request. On a sampled request with `accept_soft` the two fields are its gate instead: only a draft the request's law ranks within its top `accept_top_k` and within `accept_margin` nats of its top token gets e^s. A sampled request that sets both gets that gate (`1` and `0`: none); one that does not set both gets the server's `--accept-soft-gate` (none unless the server sets one; Inkling's `fast`: 3:2.0), whatever single field it sends. Accepted on every generation route |
+| `accept_top_k`, `accept_margin` | Relaxed speculative acceptance for greedy requests: a drafted token is also accepted when the target ranks it within its top `accept_top_k` and within `accept_margin` logits of the argmax (a log-probability ratio; 1.0 means at least 37% of the top probability). Faster, and no longer the target's exact continuation; the per-request `spec_relaxed_tokens` counts such tokens. **A greedy request that sets neither field gets the server's default**, which the serving profile chooses ([operations](operations.md#serving-profiles); `fast`: top-3 within 2.0, Flash-Next with DFlash2 top-2 within 1.0, Inkling top-2 within 0.5; `exact`: off). Send `accept_top_k: 1` for the exact continuation on one request. On a sampled request with `accept_soft` the two fields are its gate instead: only a draft the request's law ranks within its top `accept_top_k` and within `accept_margin` nats of its top token gets e^s. A sampled request that sets both gets that gate (`1` and `0`: none); one that does not set both gets the server's `--accept-soft-gate` (none unless the server sets one; Inkling's `fast`: 3:2.0), whatever single field it sends. Accepted on every generation route |
 | `accept_soft` | Relaxed speculative acceptance for sampled requests, s ≥ 0: a drafted token y (MTP, DFlash2 or DSpark) keeps its acceptance draw u and is also accepted when u · q(y) < e^s · p(y), q the draft's law and p the request's. No token then comes out more than e^s times as often as the target's law gives it (KL to the target ≤ s); `0` is exact sampling. Unset: the server's `--accept-soft` (`HIBANA_ACCEPT_SOFT`; `fast` 0.5 on Flash-Next and Nemotron, 0.25 on Inkling, gated 3:2.0; 0 elsewhere). With a gate (`accept_top_k` and `accept_margin` above, or the server's `--accept-soft-gate`, `HIBANA_ACCEPT_SOFT_GATE`) a draft outside it takes the exact test, so it never comes out more often than the target gives it. Greedy requests ignore it |
 
 `GET /get_server_info` reports `speculative.draft` (the served draft
@@ -81,13 +81,14 @@ the model sometimes retries it with small variations for minutes instead of repo
 The server guards against it without keeping state, since the conversation comes back on
 every turn ([hibana/api/refusal_guard.py](../hibana/api/refusal_guard.py)):
 
-- A refusal is a tool result marked as an error (Anthropic `is_error`), or reading like a permission refusal, that
-  repeats word for word for the same tool since the user's last message.
-- From 3 such refusals a reminder follows them in the prompt: the call was refused N times, retrying will be refused
-  again, finish without it and tell the user what is needed.
+- A refusal is a short tool result whose text matches a harness permission denial (not a normal command `Exit code N`
+  or `is_error` alone) and repeats word for word for the same tool since the user's last message.
+- From 3 such refusals a server-attributed reminder follows them in the prompt: the call was refused N times, retrying
+  will be refused again, finish without it and tell the user what is needed.
 - From 8 the server ends the turn itself with a short message (`end_turn` / `finish_reason: stop`) instead of
   generating.
-- `/get_server_info` counts both (`refusal_guard`); a request can send `refusal_guard: false` to turn it off.
+- `/get_server_info` counts both (`refusal_guard`), and each firing is logged with the tool name and refusal snippet.
+  Send `refusal_guard: false` per request or set `HIBANA_REFUSAL_GUARD=0` server-wide to turn it off.
 
 ## Constrained output
 
@@ -111,16 +112,17 @@ engine.
   parsed calls come back as `tool_calls` (`tool_use` blocks on Messages).
 - A forced `tool_choice` cannot be combined with a JSON `response_format`; either needs `tools` / a schema.
 - `/get_server_info` counts constrained requests by kind (`constrained`).
-- Inkling 2 Mini rejects constrained requests (a JSON `response_format`, a required or named `tool_choice`) with 400:
-  its turns are framed by tokens the grammar cannot emit.
+- Inkling 2 Mini and Muse Glimmer reject constrained requests (a JSON `response_format`, a required or named
+  `tool_choice`) with 400: their turns are framed by tokens the grammar cannot emit.
 
 ## Images
 
-Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both; `/get_server_info`
-reports `vision`). A chat message's content can then hold images: OpenAI `image_url` parts (or `input_image`) with a
-`data:` URL, and on Messages `image` blocks with a base64 source, in user turns and in `tool_result` content (an agent's
-screenshot is read, not replaced by a note). The server fetches nothing. Images decode as vLLM decodes them, pixel for
-pixel: Pillow's raster formats on vLLM's allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
+Nemotron Super serves its checkpoint's vision encoder (`HIBANA_VISION`, on by default), and the 27B,
+Flash-Next, Qwen4 and NemoChonk theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
+base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
+server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
+allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
 EPS or WMF), upright by their EXIF orientation, transparency composited over white. A 400 names the image that cannot be
 read: an `http(s)` URL, data that is not one of those formats or does not decode, more than 32 MiB encoded or 64
 megapixels, an image so narrow that its short side gets no patch (beyond about 13,000 : 1), or more than 100 images in a request. In a
@@ -141,18 +143,23 @@ are not served (`input_audio`, `file`, `video_url` and Messages `document` block
 result).
 
 The 27B and Flash-Next serve their checkpoints' vision tower with `HIBANA_VISION=1` (off by default; 0.86 GiB of BF16
-weights). An image is resized to multiples of 32 pixels between 65,536 pixels and `HIBANA_VISION_MAX_PIXELS` (default
-16,777,216, the checkpoints' own) as their processor does, and costs one prompt token per 32 x 32 pixels, plus
+weights), and Qwen4 its own tower under the same protocol ([Qwen4](qwen4.md#images)).
+An image is resized to multiples of 32 pixels between 65,536 pixels and `HIBANA_VISION_MAX_PIXELS` (default
+16,777,216, the checkpoints' own) as their processors do, and costs one prompt token per 32 x 32 pixels, plus
 `<|vision_start|>` and `<|vision_end|>`: 64 for a small image, about 2,040 for 1920 x 1080, at most 16,384. The
 template writes `<|vision_start|><|image_pad|><|vision_end|>` for each image part; those strings in a request's own text
 are read as text. Image tokens rotate by their row and column (the checkpoints' M-RoPE), so the text after an image
 continues from its larger side, not its token count; the positions follow from the images' content, so cached prefixes
 and the SSD tier resume them unchanged. An image must be followed by at least 4 prompt tokens (every template's turn
-end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10; a lower
-`HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no cached prefix crosses a change).
+end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10 (Qwen4's
+tower: 0.10, 0.81 and 9.3 s); a lower `HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no
+cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning
 parser does, everything is then content.
+
+NemoChonk serves its checkpoint's Pixtral vision encoder with `HIBANA_VISION=1` (off by default; `patch = 14`,
+`spatial_merge = 2`, `max_image_size = 1540`, row-break tokens; [NemoChonk](nemochonk.md#tokenizer-chat-format-and-vision)).
 
 ## Anthropic Messages
 
@@ -167,8 +174,8 @@ prompt length as `{"input_tokens": N}`.
 | `model` | Any string; the single target serves it and the response echoes it |
 | `max_tokens` | Required; capped at the context left after the prompt, since clients size it for a larger window |
 | `system` | A string or text blocks |
-| `messages` | `user`, `assistant` and `system` turns (see below). Text; in assistant turns `thinking` (rendered as reasoning; signatures are not checked), `redacted_thinking` (dropped) and `tool_use`; in user turns `tool_result` with string or text-block content, in order with the turn's text |
-| `tools` | Custom tools become the chat tool schemas; typed server tools (`web_search_*` and similar) are dropped |
+| `messages` | `user`, `assistant` and `system` turns (see below). Text; in assistant turns `thinking` (rendered as reasoning; signatures are not checked), `redacted_thinking` (dropped) and `tool_use`; in user turns `tool_result` with string or text-block content (a `tool_reference` block becomes the named tool's definition, a `<function>` line in a `<functions>` block), in order with the turn's text |
+| `tools` | Custom tools become the chat tool schemas; typed server tools (`web_search_*` and similar) are dropped. A `defer_loading` tool is callable but left out of the template's tool list (unless every tool is deferred): the model sees it once a `tool_reference` names it, so loading it keeps the cached prefix |
 | `tool_choice` | `auto` or omitted: unconstrained. `none`: as in chat. `any` / `{"type":"tool","name":...}`: constrained, as chat's `required` / named function (one or more calls to any tool / exactly one call to that tool, [constrained output](#constrained-output)); they need `tools`, and the name must be one of them |
 | `thinking` | `enabled` or `adaptive` turn thinking on (`budget_tokens` is not enforced), `disabled` turns it off; omitted, `chat_template_kwargs.enable_thinking` decides, else the effort as in chat (`output_config.effort`, then `HIBANA_REASONING_EFFORT`), for `count_tokens` too |
 | `output_config.effort` | As chat `reasoning_effort` (`none`: thinking off): Claude Code's default `high` is the template's `xhigh`, `/effort low` its `low` (the template's instruction only, not a token budget) |

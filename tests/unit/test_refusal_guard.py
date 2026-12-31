@@ -39,15 +39,42 @@ def test_refusals_count_one_tools_identical_refusals_since_the_users_message():
     assert refusal_guard.refusals(refused_turn(2) + [reminder, call(5), result(5, is_error=True)]).count == 3
 
 
-def test_refusals_are_errors_or_read_like_refusals_and_repeat():
-    plain = [{"role": "user", "content": "go"}]
-    for i in range(4):
-        plain += [call(i), result(i, "FAILED test_calc.py::test_add - AssertionError")]  # a failing test, not a refusal
-    assert refusal_guard.refusals(plain) is None
-    worded = [{"role": "user", "content": "go"}]
-    for i in range(3):
-        worded += [call(i), result(i, "Permission to use Bash has been denied.")]  # OpenAI clients send no is_error
-    assert refusal_guard.refusals(worded).count == 3
+def test_refusals_match_harness_denials_and_ignore_normal_command_errors():
+    # Normal failing commands and OS/network errors must never trip the guard, even with is_error=True.
+    non_refusals = [
+        "FAILED test_calc.py::test_add - AssertionError",
+        "Exit code 1",
+        "Exit code 143",
+        "Exit code 255\nPermission denied (publickey).",
+        "Exit code 255\nssh: connect to host 10.0.0.5 port 22: Connection refused",
+        "Permission denied (publickey).",
+        "curl: (7) Failed to connect to 127.0.0.1 port 8080: Connection refused",
+        "OSError: [Errno 13] Permission denied: '/etc/shadow'",
+        "chmod: changing permissions of 'foo': Operation not permitted",
+        "HTTP 405 Method Not Allowed",
+        "fatal: remote rejected main -> main",
+    ]
+    for text in non_refusals:
+        msgs = [{"role": "user", "content": "go"}]
+        for i in range(4):
+            msgs += [call(i), result(i, text, is_error=True)]
+        assert refusal_guard.refusals(msgs) is None, f"false positive on {text!r}"
+
+    # Real harness permission denials (with or without is_error) must still be caught.
+    harness_denials = [
+        "This command requires approval",
+        "Permission to use Bash has been denied.",
+        "Auto mode is unavailable: destructive command, so Bash was not run",
+        "The user doesn't want to proceed with this tool use.",
+        "Tool call rejected by user",
+        "Command is not allowed in this mode",
+    ]
+    for text in harness_denials:
+        msgs = [{"role": "user", "content": "go"}]
+        for i in range(3):
+            msgs += [call(i), result(i, text)]  # OpenAI clients send no is_error
+        r = refusal_guard.refusals(msgs)
+        assert r is not None and r.count == 3, f"missed real refusal {text!r}"
 
 
 @pytest.mark.parametrize("n,action", [(2, "generate"), (refusal_guard.NUDGE, "nudge"), (refusal_guard.STOP - 1, "nudge"), (refusal_guard.STOP, "stop")])
@@ -65,11 +92,14 @@ def anthropic_turn(n):
             "tools": [{"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}]}
 
 
-def test_messages_nudge_adds_a_reminder_after_the_refusals():
-    response, engine, tmpl = post(anthropic_turn(refusal_guard.NUDGE), "Done.")
+def test_messages_nudge_adds_a_reminder_after_the_refusals(caplog):
+    with caplog.at_level("WARNING", logger="hibana.api.server"):
+        response, engine, tmpl = post(anthropic_turn(refusal_guard.NUDGE), "Done.")
     assert response.status_code == 200
     rendered = tmpl.render.call_args.args[0]
     assert rendered[-1]["role"] == "user" and "were refused with" in rendered[-1]["content"] and "`Bash`" in rendered[-1]["content"]
+    assert "Hibana server" in rendered[-1]["content"]
+    assert any("refusal_guard nudge: tool=Bash count=3" in rec.message for rec in caplog.records)
     engine.submit.assert_awaited_once()
 
 
@@ -102,3 +132,16 @@ def test_chat_stop_and_opt_out(stream):
         assert "refused" in response.json()["choices"][0]["message"]["content"]
     response, engine, _ = post({**body, "refusal_guard": False}, "ok", path="/v1/chat/completions")
     engine.submit.assert_awaited_once()
+
+
+def test_server_wide_refusal_guard_switch():
+    from hibana.engine import config
+
+    assert config.EngineConfig.from_env({}).refusal_guard is True
+    assert config.EngineConfig.from_env({"HIBANA_REFUSAL_GUARD": "0"}).refusal_guard is False
+    with config.using(config.EngineConfig(refusal_guard=False)):
+        response, engine, tmpl = post(anthropic_turn(refusal_guard.STOP), "ok")
+        assert response.status_code == 200
+        engine.submit.assert_awaited_once()
+        rendered = tmpl.render.call_args.args[0]
+        assert "Hibana server refusal guard" not in rendered[-1].get("content", "")

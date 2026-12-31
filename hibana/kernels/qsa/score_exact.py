@@ -12,23 +12,24 @@ from pathlib import Path
 
 import torch
 
-from .compression import CUDA_FLAGS
+from hibana.hardware.gb10 import CAPABILITIES
+from .compression import cuda_flags
 
 TILE = 64  # query rows per score block
 
 
 @lru_cache(maxsize=None)
 def load_exact_scorer():
-    """Compiled for SM121 (`supported`) on the first eager prefill that needs it, never inside a capture."""
+    """Compiled for the current GPU (`supported`) on the first eager prefill that needs it, never inside a capture."""
     import tvm_ffi.cpp
     return tvm_ffi.cpp.load('qsa_score_exact', sources=str(Path(__file__).parent / 'csrc/score_exact.cu'),
-                            extra_cuda_cflags=CUDA_FLAGS)
+                            extra_cuda_cflags=cuda_flags())
 
 
 def supported(q: torch.Tensor, aux: torch.Tensor, ratio: int, budget: int) -> bool:
     return (q.is_cuda and q.dtype == torch.bfloat16 and aux.dtype == torch.bfloat16 and q.ndim == 3
             and q.shape[1:] == (4, 128) and q.stride(2) == 1 and aux.shape[1:] == (2, 128) and aux.is_contiguous()
-            and (ratio, budget) == (4, 2048) and torch.cuda.get_device_capability(q.device) == (12, 1)
+            and (ratio, budget) == (4, 2048) and torch.cuda.get_device_capability(q.device) in CAPABILITIES
             and not torch.cuda.is_current_stream_capturing())
 
 

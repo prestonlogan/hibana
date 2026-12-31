@@ -123,6 +123,7 @@ class ParallelDraftModel:
             raise ValueError(f'unsupported selector softcap mode {mode!r}')
         self.unary_softcap, self.score_softcap = (softcap, None) if mode == 'before_correction' else (None, softcap)
         self.window = cfg['sliding_window']
+        self.eps = cfg.get('rms_norm_eps', 1e-6)
         self.cos, self.sin = frequencies(cfg, max_context + 32, self.device)
         self.weights = {name: weight.to(self.device) for name, weight in self.read_weights(snapshot, cfg).items()}
         if precision == 'fp8':
@@ -172,13 +173,13 @@ class ParallelDraftModel:
         """The target's rows at the draft's taps ({layer: [N, W]}, and its final norm [N, W] when the draft taps it)
         -> the draft's context rows [N, hidden]."""
         joined = torch.cat([features[i] for i in self.features] + ([norm] if self.final_norm else []), dim=-1)
-        return rms(joined @ self.weights['fc.weight'].T, self.weights['hidden_norm.weight'])
+        return rms(self._linear(joined, 'fc.weight'), self.weights['hidden_norm.weight'], self.eps)
 
     def context_kv(self, hidden, positions, caches, pages):
         for layer, (keys, values) in enumerate(caches):
             p = f'layers.{layer}.self_attn.'
-            k, v = (hidden @ self.weights[p + 'kv'].T).chunk(2, dim=-1)
-            k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'k_norm.weight'])
+            k, v = self._linear(hidden, p + 'kv').chunk(2, dim=-1)
+            k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'k_norm.weight'], self.eps)
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, (keys, values), pages)
 
     def _prepare_conv(self, hidden, name):
@@ -204,24 +205,24 @@ class ParallelDraftModel:
         for layer in range(self.layers):
             p = f'layers.{layer}.'
             residual = hidden
-            x = rms(hidden, self.weights[p + 'input_layernorm.weight'])
+            x = rms(hidden, self.weights[p + 'input_layernorm.weight'], self.eps)
             x, coefficients = self._prepare_conv(x, p + 'attention_conv')
             flat = x.view(-1, self.hidden)
-            q = rms(self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim), self.weights[p + 'self_attn.q_norm.weight'])
-            k, v = (flat @ self.weights[p + 'self_attn.kv'].T).chunk(2, dim=-1)
-            k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'self_attn.k_norm.weight'])
+            q = rms(self._linear(flat, p + 'self_attn.q_proj.weight').view(-1, self.heads, self.head_dim), self.weights[p + 'self_attn.q_norm.weight'], self.eps)
+            k, v = self._linear(flat, p + 'self_attn.kv').chunk(2, dim=-1)
+            k = rms(k.view(-1, self.kv_heads, self.head_dim), self.weights[p + 'self_attn.k_norm.weight'], self.eps)
             q = rotate(q, positions, self.cos, self.sin)
             rotate_and_cache(k, v.view(-1, self.kv_heads, self.head_dim), positions, self.cos, self.sin, caches[layer], pages)
             attended = self.attend(q, caches[layer], attention, layer).reshape(batch, steps, self.heads * self.head_dim)
             projected = self._linear(attended, p + 'self_attn.o_proj.weight')
             hidden = residual + self._finish_conv(projected, coefficients, p + 'attention_conv')
             residual = hidden
-            x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'])
+            x = rms(hidden, self.weights[p + 'post_attention_layernorm.weight'], self.eps)
             x, coefficients = self._prepare_conv(x, p + 'mlp_conv')
             gate, up = self._linear(x, p + 'mlp.gate_up').chunk(2, dim=-1)
             x = self._linear(F.silu(gate) * up, p + 'mlp.down_proj.weight')
             hidden = residual + self._finish_conv(x, coefficients, p + 'mlp_conv')
-        return rms(hidden, self.weights['norm.weight'])
+        return rms(hidden, self.weights['norm.weight'], self.eps)
 
     def selector(self, hidden, anchor):
         """DFlash2's sparse conditional lattice, including predecessor effects."""

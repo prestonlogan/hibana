@@ -209,7 +209,7 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
     cu_q = torch.arange(rows + 1, dtype=torch.int32, device=q.device)
     cu_k = torch.zeros(rows + 1, dtype=torch.int32, device=q.device)
     block_n, warps, stages = next(cfg for limit, cfg in _CONFIGS if rows <= limit)
-    if optimized_prefill and rows > 512 and (heads,kv_heads,dim) in ((24,2,256), (12,1,256)):
+    if optimized_prefill and rows > 512 and (heads,kv_heads,dim) in ((24,2,256), (12,1,256), (6,1,256)):
         block_n,warps,stages=16,1,1
     _sparse_gqa_chunk_prefill[(1, rows * kv_heads)](
         q, k_pool, v_pool, out, pages, cu_q, cu_k, counts, scale, pages.shape[-1],

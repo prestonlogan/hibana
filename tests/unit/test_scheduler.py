@@ -329,6 +329,20 @@ def test_a_long_prefill_still_advances_under_a_stream_of_short_prompts():
     assert long.prefill_done, long.prefill_pos
 
 
+def test_a_burst_of_like_prompts_prefills_in_turn():
+    """Waiting behind earlier arrivals is no starvation: each prompt of a burst finishes before the next one takes the
+    budget, instead of the waiting ones cutting in on a prompt that is nearly done."""
+    ex = FakeExecutor()
+    order = []
+    original = ex.prefill_batch
+    ex.prefill_batch = lambda chunks: (order.append([r.request_id for r, _ in chunks]), original(chunks))
+    sched = Scheduler(ex, SchedulerConfig(chunk_size=4096, prefill_budget=4096))
+    burst = [submit(sched, ex, 17_000, 4) for _ in range(4)]  # five steps each: more than prefill_max_waits
+    run(sched, ex)
+    first = [step[0] for step in order]
+    assert first == sorted(first) and set(first) == {r.request_id for r in burst}, first
+
+
 def test_server_queue_depth_takes_largest_of_profile_two_batches_and_setting():
     from hibana.api.server import _queue_depth
     assert _queue_depth(16, 4, 0) == 16

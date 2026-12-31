@@ -67,3 +67,28 @@ def test_ragged_sequences_match_each_sequence_alone(lengths):
         assert torch.equal(got[start:start + n].view(torch.int16), want.view(torch.int16))
         assert torch.equal(windows[i, :n], alone[0, :n]) and bool((windows[i, n:] == -17.).all())
         start += n
+
+
+@pytest.mark.parametrize('ragged', [False, True])
+def test_strided_input_matches_contiguous_bitwise(ragged):
+    """Row-strided view (a split from a fused qkvz projection) matches its contiguous copy bit for bit."""
+    from hibana.kernels.verify_conv import verify_convolve
+    torch.manual_seed(19)
+    dim, extra, batch, steps = 2560, 1536, 4, 8
+    fused = torch.randn(batch * steps, dim + extra, device='cuda', dtype=torch.bfloat16)
+    x_strided = fused[:, :dim]
+    x_contig = x_strided.contiguous()
+    state = torch.randn(8, dim, 3, device='cuda', dtype=torch.bfloat16)
+    weight = torch.randn(dim, 4, device='cuda', dtype=torch.bfloat16)
+    slots = torch.tensor([5, 2, 6, 1], dtype=torch.int32, device='cuda')
+    w_ref = torch.full((4, steps, dim, 3), -17., device='cuda', dtype=torch.bfloat16)
+    w_got = w_ref.clone()
+    kw = {}
+    if ragged:
+        kw = {"rows_seq": torch.arange(batch, dtype=torch.int32, device='cuda').repeat_interleave(steps),
+              "rows_pos": torch.arange(steps, dtype=torch.int32, device='cuda').repeat(batch)}
+    ref = verify_convolve(x_contig, state, weight, slots, w_ref, steps, **kw)
+    got = verify_convolve(x_strided, state, weight, slots, w_got, steps, **kw)
+    assert got.is_contiguous()
+    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(w_got, w_ref)
