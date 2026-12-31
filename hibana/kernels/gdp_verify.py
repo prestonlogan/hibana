@@ -27,10 +27,10 @@ def _row_contig(t):
 
 
 def recurrent(q, k, v, decay, beta, A_log, dt_bias, state, state_indices,
-              cu_seqlens=None, inter_ssm=None, inter_indices=None, inplace_state: bool = True) -> torch.Tensor:
+              cu_seqlens=None, inter_ssm=None, inter_indices=None, inplace_state: bool = True, *, layer: int = 0) -> torch.Tensor:
     return module().gdp_recurrent(
         _row_contig(q), _row_contig(k), _row_contig(v), _row_contig(decay), _row_contig(beta),
-        A_log, dt_bias, state, state_indices, cu_seqlens, inter_ssm, inter_indices, inplace_state,
+        A_log, dt_bias, state, state_indices, cu_seqlens, inter_ssm, inter_indices, inplace_state, layer,
     )
 
 

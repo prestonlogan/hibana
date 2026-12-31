@@ -378,6 +378,10 @@ before loading a model; `uv run hibana dev --help` lists the in-process diagnost
 The GPU saves BF16 key, value, decay and beta rows and recomputes the accepted prefix across all GDP layers at
 commit. The option works with host or device acceptance and defaults to 0.
 
+`HIBANA_NEMOCHONK_GDP_STATE_FP16=1` stores GDP recurrent state and verification snapshots in FP16.
+Updates use FP32 recurrence and deterministic Philox stochastic rounding on store. Prefix checkpoints use the
+same storage format. The switch defaults to 0.
+
 ## Numerical limits
 
 The target's arithmetic depends on execution shape even with unchanged weights: prefill features of a fixed

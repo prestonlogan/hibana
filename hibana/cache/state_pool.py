@@ -5,7 +5,7 @@ speculative verification. Acceptance either copies a retained
 snapshot or reconstructs directly into validated private slots. The tensors are per layer so the
 kernels' `initial_state_indices` address the slot directly.
 
-The recurrent state is FP32 [HV, V, K] per layer and slot (FP16 with a Mamba-2 target's `fp16_sr` format), or,
+The recurrent state is FP32 [HV, V, K] per layer and slot (FP16 with Mamba-2 or GDP's `fp16_sr` format), or,
 with a quantized `SsmFormat` (int8, int4; GDN or Mamba-2), one byte row per layer and slot that holds the
 per-window quantized state (`cache/ssm_format.py`; typed views in `window`).
 """

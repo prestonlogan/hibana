@@ -134,6 +134,7 @@ class EngineConfig:
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
     gdn_prefill: str = "auto"                 # HIBANA_GDN_PREFILL: auto (CuTe on SM12x), cute, triton
     nemochonk_gdp_no_inter_ssm: bool = True  # HIBANA_NEMOCHONK_GDP_NO_INTER_SSM: save compact GDP inputs and replay accepted steps
+    nemochonk_gdp_state_fp16: bool = False  # HIBANA_NEMOCHONK_GDP_STATE_FP16: FP16 GDP state with stochastic rounding
     ssm_state: str = "fp32"                   # HIBANA_SSM_STATE: fp32 | int8, int4 (per-window, lossy) | fp16_sr (Mamba-2); cache/ssm_format.py
     ssm_window: int = 16                      # HIBANA_SSM_WINDOW: committed tokens per requantization (8, 16, 32)
     ssm_compensators: int | None = None       # HIBANA_SSM_COMPENSATORS: FP16 rank-one outlier terms kept beside the quantized state (0-16; unset: 4, or 8 for int4)
@@ -254,6 +255,7 @@ class EngineConfig:
             stable_numerics=_flag(e, "HIBANA_STABLE_NUMERICS"),
             gdn_prefill=_str(e, "HIBANA_GDN_PREFILL", "auto"),
             nemochonk_gdp_no_inter_ssm=_flag(e, "HIBANA_NEMOCHONK_GDP_NO_INTER_SSM", True),
+            nemochonk_gdp_state_fp16=_flag(e, "HIBANA_NEMOCHONK_GDP_STATE_FP16"),
             ssm_state=_str(e, "HIBANA_SSM_STATE", "fp32"),
             ssm_window=_int(e, "HIBANA_SSM_WINDOW", 16),
             ssm_compensators=_int(e, "HIBANA_SSM_COMPENSATORS", None),

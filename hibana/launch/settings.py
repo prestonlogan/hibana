@@ -82,8 +82,8 @@ TARGET_SETTINGS = {
                   "recurrence": "gdp", "fp8_kv_only": True},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
-# formats on both, Mamba-2's FP16 with stochastic rounding.
-SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "gdp": ("fp32",), "mamba2": ("fp32", "fp16_sr", "int8", "int4")}
+# formats on GDN and Mamba-2, and FP16 with stochastic rounding on Mamba-2 and GDP.
+SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "gdp": ("fp32", "fp16_sr"), "mamba2": ("fp32", "fp16_sr", "int8", "int4")}
 
 # The serving profiles: the default of every speed/fidelity knob a setting does not fix.
 #   exact     the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)
@@ -598,7 +598,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
 
     # validation (the engine checks the rest)
     _check(values.get("HIBANA_DRAFT_PRECISION", "bf16") in ("bf16", "fp8"), "HIBANA_DRAFT_PRECISION must be bf16 or fp8")
-    for key in ("HIBANA_W3_DECODE", "HIBANA_DEVICE_ACCEPT", "HIBANA_MTP_SAMPLE"):
+    for key in ("HIBANA_W3_DECODE", "HIBANA_DEVICE_ACCEPT", "HIBANA_MTP_SAMPLE", "HIBANA_NEMOCHONK_GDP_STATE_FP16"):
         _check(values.get(key, "0") in ("0", "1"), f"{key} must be 0 or 1")
     _check(_finite_nonnegative(values.get("HIBANA_ACCEPT_SOFT", "0")), "HIBANA_ACCEPT_SOFT must be a finite number >= 0 (0: exact)")
     _check(soft_gate(values.get("HIBANA_ACCEPT_SOFT_GATE", "off")) is not None,
@@ -617,7 +617,10 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     # (model/qwen4/config.py), and Flash-Next's does not fit beside its experts on one Spark
     _check(values.get("HIBANA_PLE_RESIDENT") != "1" or tp > 1 or name == "qwen4",
            "HIBANA_PLE_RESIDENT=1 holds the whole PLE table on one Spark for Qwen4 only")
-    ssm_states = SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
+    recurrence = TARGET_SETTINGS[name].get("recurrence", "gdn")
+    ssm_states = SSM_STATES[recurrence]
+    if recurrence == "gdp" and values.get("HIBANA_NEMOCHONK_GDP_STATE_FP16") != "1":
+        ssm_states = ("fp32",)
     _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1])
     kv_format = values.get("HIBANA_KV_FORMAT", "fp8")
     _check(kv_format in ("fp8", "nvfp4", "sim-fp4", "sim-k8v4", "sim-bf16"),

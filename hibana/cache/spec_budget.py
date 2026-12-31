@@ -54,7 +54,7 @@ def gdp_replay_width(target):
     return target.conv_dim - query + target.linear_num_value_heads * (1 + target.linear_num_householder)
 
 
-def verify_bytes(batch, steps, strategy, target=None, *, gdp_no_inter_ssm=False):
+def verify_bytes(batch, steps, strategy, target=None, *, gdp_no_inter_ssm=False, gdp_fp16=False):
     t = target or DEFAULT_TARGET
     layers = len(t.gdn_layer_ids)
     ssm = layers * batch * t.linear_num_value_heads * t.linear_value_head_dim * t.linear_key_head_dim * 4
@@ -62,6 +62,8 @@ def verify_bytes(batch, steps, strategy, target=None, *, gdp_no_inter_ssm=False)
     if gdp_no_inter_ssm and t.recurrence == 'gdp':
         params = layers * 2 * t.linear_num_value_heads * 4
         return layers * batch * steps * gdp_replay_width(t) * 2 + params + conv
+    if gdp_fp16 and t.recurrence == 'gdp':
+        return ssm // 2 * steps + conv
     if strategy == 'snapshots':
         return ssm * steps + conv
     if t.recurrence == 'mamba2':  # kernels/mamba2.AcceptedState: x | B | C, dt and exp(dt A), the verified positions
@@ -79,8 +81,10 @@ def budget(spec, batch, *, cache_slots=96, target=None):
     """
     t = target or DEFAULT_TARGET
     from hibana.engine.config import current
+    cfg = current()
     fixed = verify_bytes(batch, spec.depth + 1, spec.state_strategy, t,
-                         gdp_no_inter_ssm=current().nemochonk_gdp_no_inter_ssm)
+                         gdp_no_inter_ssm=cfg.nemochonk_gdp_no_inter_ssm,
+                         gdp_fp16=cfg.nemochonk_gdp_state_fp16)
     page_bytes = 0
     if spec.name == 'mtp':
         weights, largest = tensor_bytes(t.snapshot_dir(), t.mtp_prefix)

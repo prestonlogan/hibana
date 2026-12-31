@@ -890,12 +890,12 @@ torch::Tensor mqa_decode_sk8(torch::Tensor q, torch::Tensor k_cache, torch::Tens
 
 
 // Batched 128-bit coalesced copy of GDP ssm_all & conv_all from verify snapshots for all requests in one launch!
-// ssm_dst: [L, num_slots, S_elems] float32, ssm_src: [L, max_b, steps, S_elems] float32
+// ssm_dst and ssm_src share one dtype (FP32 or FP16). Copy their raw 128-bit vectors.
 // conv_dst: [L, num_slots, C_elems] bf16,   conv_src: [L, max_b, steps, C_elems] bf16
 // meta: [B, 4] int32 = (req_row_i, dst_slot, step_idx, do_ssm)
 __global__ __launch_bounds__(256) void gdp_commit_ssm_kernel(
-    float* __restrict__ ssm_dst, const float* __restrict__ ssm_src,
-    const int32_t* __restrict__ meta, int L, int num_slots, int max_b, int steps, int64_t s_vec4) {
+    uint4* __restrict__ ssm_dst, const uint4* __restrict__ ssm_src,
+    const int32_t* __restrict__ meta, int L, int num_slots, int max_b, int steps, int64_t s_vec) {
   const int l = blockIdx.y;
   const int bi = blockIdx.z;
   const int do_ssm = meta[bi * 4 + 3];
@@ -904,9 +904,9 @@ __global__ __launch_bounds__(256) void gdp_commit_ssm_kernel(
   const int slot = meta[bi * 4 + 1];
   const int step = meta[bi * 4 + 2];
   const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= s_vec4) return;
-  const float4* src = reinterpret_cast<const float4*>(ssm_src + ((((int64_t)l * max_b + row_i) * steps + step) * (s_vec4 * 4)));
-  float4* dst = reinterpret_cast<float4*>(ssm_dst + (((int64_t)l * num_slots + slot) * (s_vec4 * 4)));
+  if (idx >= s_vec) return;
+  const auto* src = ssm_src + (((int64_t)l * max_b + row_i) * steps + step) * s_vec;
+  auto* dst = ssm_dst + ((int64_t)l * num_slots + slot) * s_vec;
   dst[idx] = src[idx];
 }
 
@@ -934,13 +934,17 @@ void gdp_commit_states(torch::Tensor ssm_dst, torch::Tensor ssm_src,
   const int max_b = ssm_src.size(1), steps = ssm_src.size(2);
   const int64_t s_elems = ssm_dst.numel() / ((int64_t)L * num_slots);
   const int64_t c_elems = conv_dst.numel() / ((int64_t)L * num_slots);
-  TORCH_CHECK((s_elems % 4) == 0 && (c_elems % 8) == 0, "gdp_commit_states alignment");
-  const int64_t s_vec4 = s_elems / 4, c_vec8 = c_elems / 8;
+  const int64_t s_bytes = s_elems * ssm_dst.element_size();
+  TORCH_CHECK(s_bytes % sizeof(uint4) == 0 && c_elems % 8 == 0, "gdp_commit_states alignment");
+  const int64_t s_vec = s_bytes / sizeof(uint4), c_vec8 = c_elems / 8;
   auto st = at::cuda::getCurrentCUDAStream();
   if (any_ssm) {
-    gdp_commit_ssm_kernel<<<dim3((s_vec4 + 255) / 256, L, B), 256, 0, st>>>(
-        ssm_dst.data_ptr<float>(), ssm_src.data_ptr<float>(),
-        meta.data_ptr<int32_t>(), L, num_slots, max_b, steps, s_vec4);
+    TORCH_CHECK(ssm_dst.scalar_type() == ssm_src.scalar_type()
+                && (ssm_dst.scalar_type() == at::kFloat || ssm_dst.scalar_type() == at::kHalf),
+                "GDP commit snapshots must match the FP32 or FP16 state dtype");
+    gdp_commit_ssm_kernel<<<dim3((s_vec + 255) / 256, L, B), 256, 0, st>>>(
+        static_cast<uint4*>(ssm_dst.data_ptr()), static_cast<const uint4*>(ssm_src.data_ptr()),
+        meta.data_ptr<int32_t>(), L, num_slots, max_b, steps, s_vec);
   }
   gdp_commit_conv_kernel<<<dim3((c_vec8 + 255) / 256, L, B), 256, 0, st>>>(
       reinterpret_cast<__nv_bfloat16*>(conv_dst.data_ptr<at::BFloat16>()),

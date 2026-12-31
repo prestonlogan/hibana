@@ -5,7 +5,7 @@ layer on the GDN targets, 4 MiB on Nemotron's Mamba layers. `int8` and `int4` ar
 per-window recurrent-state quantization to 8 or 4 bits, on either recurrence (Nemotron: 162 -> 65 MiB a slot at 8
 bits, 53 MiB at 4, against 82 MiB in FP16).
 
-`fp16_sr` (Mamba-2 targets only) stores the same [HV, V, K] tensor in FP16, half the bytes every decode, verify and
+`fp16_sr` (Mamba-2 and GDP targets) stores the same [HV, V, K] tensor in FP16, half the bytes every decode, verify and
 accept step streams and every snapshot, copy and SSD-tier record holds (Nemotron: 162 -> 82 MiB a slot); the kernels
 compute in FP32 and round stochastically on every store (`kernels/mamba2.py`; unbiased: a small update that
 round-to-nearest would drop survives in expectation), as NVIDIA's own vLLM recipe for Nemotron-3.5 on DGX Spark does.
@@ -117,8 +117,14 @@ class SsmFormat:
             raise ValueError("HIBANA_SSM_COMPENSATORS must be in 0..16")
 
     @classmethod
-    def from_config(cls, cfg) -> SsmFormat:
-        return cls(cfg.ssm_state, cfg.ssm_window, cfg.ssm_compensators)
+    def from_config(cls, cfg, target=None) -> SsmFormat:
+        kind = cfg.ssm_state
+        if target is not None and target.recurrence == "gdp":
+            if cfg.nemochonk_gdp_state_fp16:
+                kind = "fp16_sr"
+            elif kind == "fp16_sr":
+                raise ValueError("GDP fp16_sr requires HIBANA_NEMOCHONK_GDP_STATE_FP16=1")
+        return cls(kind, cfg.ssm_window, cfg.ssm_compensators)
 
     @property
     def quantized(self) -> bool:

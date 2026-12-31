@@ -74,7 +74,7 @@ class Executor:
         self.ledger = Ledger(target=self.target)
         self.ledger.record_cuda_allocated("weights")
         from hibana.cache.ssm_format import SsmFormat
-        self.ssm_format = SsmFormat.from_config(current())  # recurrent state storage (HIBANA_SSM_STATE)
+        self.ssm_format = SsmFormat.from_config(current(), self.target)
         state_bytes = self.ssm_format.state_bytes_per_slot(self.target)
         cfg = current()
         # A target's sliding-window layers keep their K/V in a sliding pool (cache/sliding_pool.py): the KV pool's pages hold

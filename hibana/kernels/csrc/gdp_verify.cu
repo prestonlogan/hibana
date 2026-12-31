@@ -3,6 +3,8 @@
 // 100% coalesced 128-byte float4 state loads/stores + 100% SM saturation on GB10 (96 blocks at N=1, 384 at N=4).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <type_traits>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
@@ -58,6 +60,79 @@ __device__ __forceinline__ void store_row_coal(float* __restrict__ dst, const fl
   for (int c = 0; c < 4; ++c) {
     reinterpret_cast<float4*>(dst)[c * 8 + sl] = make_float4(h[4 * c], h[4 * c + 1], h[4 * c + 2], h[4 * c + 3]);
   }
+}
+
+__device__ __forceinline__ void load_row_coal_fp16(float (&h)[16], const __half* src, int sl) {
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const uint2 packed = __ldcs(reinterpret_cast<const uint2*>(src) + c * 8 + sl);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&packed.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&packed.y));
+    h[4 * c] = a.x; h[4 * c + 1] = a.y;
+    h[4 * c + 2] = b.x; h[4 * c + 3] = b.y;
+  }
+}
+
+__device__ __forceinline__ uint4 philox4x32_5(uint4 c, uint2 key) {
+  constexpr uint32_t M0 = 0xD2511F53u, M1 = 0xCD9E8D57u;
+#pragma unroll
+  for (int r = 0; r < 5; ++r) {
+    c = make_uint4(__umulhi(M1, c.z) ^ c.y ^ key.x, M1 * c.z,
+                   __umulhi(M0, c.x) ^ c.w ^ key.y, M0 * c.x);
+    key.x += 0x9E3779B9u;
+    key.y += 0xBB67AE85u;
+  }
+  return c;
+}
+
+__device__ __forceinline__ float f32_to_fp16_sr(float x, uint32_t r) {
+  const uint32_t bits = __float_as_uint(x);
+  const uint32_t magnitude = bits & 0x7fffffffu;
+  // Clear the discarded bits before round-to-nearest conversion of each pair.
+  const uint32_t rounded = (bits + (r & 0x1fffu)) & ~0x1fffu;
+  return magnitude >= 0x38800000u && magnitude < 0x477fe000u
+      ? __uint_as_float(rounded) : x;
+}
+
+__device__ __forceinline__ uint32_t pack_fp16_sr(float a, float b, uint32_t r) {
+  const __half2 packed = __floats2half2_rn(f32_to_fp16_sr(a, r), f32_to_fp16_sr(b, r >> 16));
+  return *reinterpret_cast<const uint32_t*>(&packed);
+}
+
+__device__ __forceinline__ void store_row_coal_fp16_sr(
+    __half* dst, const float (&h)[16], int sl, uint64_t seed) {
+  const uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+  auto* packed = reinterpret_cast<uint2*>(dst);
+#pragma unroll
+  for (int pair = 0; pair < 2; ++pair) {
+    const int i = 8 * pair;
+    // Two independent 13-bit draws fit in each Philox word. Mix the updated
+    // values into the counter so graph replay needs no mutable RNG state.
+    const uint4 rnd = philox4x32_5(make_uint4(pair * 8 + sl, __float_as_uint(h[i + 4]),
+                                             __float_as_uint(h[i]), __float_as_uint(h[i + 1])), key);
+    __stcs(packed + (2 * pair) * 8 + sl,
+           make_uint2(pack_fp16_sr(h[i], h[i + 1], rnd.x), pack_fp16_sr(h[i + 2], h[i + 3], rnd.y)));
+    __stcs(packed + (2 * pair + 1) * 8 + sl,
+           make_uint2(pack_fp16_sr(h[i + 4], h[i + 5], rnd.z), pack_fp16_sr(h[i + 6], h[i + 7], rnd.w)));
+  }
+}
+
+template<bool STATE_FP16>
+using State = std::conditional_t<STATE_FP16, __half, float>;
+
+template<bool STATE_FP16>
+__device__ __forceinline__ void load_state(float (&h)[16], const State<STATE_FP16>* src, int sl) {
+  if constexpr (STATE_FP16) load_row_coal_fp16(h, src, sl);
+  else load_row_coal(h, src, sl);
+}
+
+template<bool STATE_FP16>
+__device__ __forceinline__ void store_state(State<STATE_FP16>* dst, const float (&h)[16], int sl,
+                                           int layer, int64_t row) {
+  if constexpr (STATE_FP16)
+    store_row_coal_fp16_sr(dst, h, sl, (static_cast<uint64_t>(layer) << 32) ^ row);
+  else
+    store_row_coal(dst, h, sl);
 }
 
 __device__ __forceinline__ void step_decay_coal(float (&h)[16], const float* __restrict__ kn, int sl, float eg, float v, float beta) {
@@ -132,7 +207,7 @@ __device__ __forceinline__ void update_state(
   step_unit_coal(h, sk[2], sl, v2, beta[2]);
 }
 
-template<bool SAVE_INPUTS>
+template<bool SAVE_INPUTS, bool STATE_FP16>
 __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
@@ -141,15 +216,15 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
     const __nv_bfloat16* __restrict__ beta,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
-    float* __restrict__ state,
+    State<STATE_FP16>* __restrict__ state,
     const int32_t* __restrict__ state_indices,
     const int32_t* __restrict__ cu_seqlens,
-    float* __restrict__ inter_ssm,
+    State<STATE_FP16>* __restrict__ inter_ssm,
     const int32_t* __restrict__ inter_indices,
     __nv_bfloat16* __restrict__ out,
     int heads, int inter_steps, float q_scale, bool inplace_state,
     int64_t sq_t, int64_t sk_t, int64_t sv_t, int64_t sd_t, int64_t sb_t,
-    __nv_bfloat16* replay_inputs, float* replay_params, int replay_steps, int replay_width) {
+    __nv_bfloat16* replay_inputs, float* replay_params, int replay_steps, int replay_width, int layer) {
   const int seq = blockIdx.x;
   const int head = blockIdx.y;
   const int v_blk = blockIdx.z;  // 0..3
@@ -167,7 +242,7 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
 
   float h[16];
   const int64_t state_row = ((int64_t)slot * heads + head) * V + v_idx;
-  load_row_coal(h, state + state_row * K, sl);
+  load_state<STATE_FP16>(h, state + state_row * K, sl);
 
   __shared__ float sq[K];
   __shared__ float sk[H][K];
@@ -221,23 +296,24 @@ __global__ __launch_bounds__(THREADS) void gdp_recurrent_kernel(
       if (t + 1 < t1) {
         const int step_idx = t - t0;
         const int64_t irow = ((((int64_t)scratch * inter_steps + step_idx) * heads) + head) * V + v_idx;
-        store_row_coal(inter_ssm + irow * K, h, sl);
+        store_state<STATE_FP16>(inter_ssm + irow * K, h, sl, layer, state_row);
       } else {
         // Final verify step (count == s_len) written directly into committed state_pool[slot] -> zero-copy commit!
-        store_row_coal(state + state_row * K, h, sl);
+        store_state<STATE_FP16>(state + state_row * K, h, sl, layer, state_row);
       }
     }
     __syncthreads();
   }
 
-  if (inplace_state) {
-    store_row_coal(state + state_row * K, h, sl);
+  if ((!SAVE_INPUTS || !STATE_FP16) && inplace_state) {
+    store_state<STATE_FP16>(state + state_row * K, h, sl, layer, state_row);
   }
 }
 
+template<bool STATE_FP16>
 __global__ __launch_bounds__(THREADS) void gdp_commit_recompute_kernel(
     const __nv_bfloat16* __restrict__ inputs, const float* __restrict__ params,
-    float* __restrict__ state, const int32_t* __restrict__ slots,
+    State<STATE_FP16>* __restrict__ state, const int32_t* __restrict__ slots,
     const int32_t* __restrict__ counts, int batch, int capacity, int steps, int width,
     int num_slots, int heads) {
   const int layer = blockIdx.x / batch;
@@ -251,7 +327,7 @@ __global__ __launch_bounds__(THREADS) void gdp_commit_recompute_kernel(
   const int64_t state_row = (((int64_t)layer * num_slots + slot) * heads + head) * V + v_idx;
   auto* dst = state + state_row * K;
   float h[16];
-  load_row_coal(h, dst, sl);
+  load_state<STATE_FP16>(h, dst, sl);
 
   __shared__ float sk[H][K];
   __shared__ float s_eg;
@@ -275,7 +351,8 @@ __global__ __launch_bounds__(THREADS) void gdp_commit_recompute_kernel(
     update_state(h, sk, sl, s_eg, s_beta, values + head * H * V + v_idx);
     __syncthreads();
   }
-  store_row_coal(dst, h, sl);
+  const int64_t slot_row = ((int64_t)slot * heads + head) * V + v_idx;
+  store_state<STATE_FP16>(dst, h, sl, layer, slot_row);
 }
 
 void gdp_commit_recompute(torch::Tensor inputs, torch::Tensor params, torch::Tensor state,
@@ -289,10 +366,17 @@ void gdp_commit_recompute(torch::Tensor inputs, torch::Tensor params, torch::Ten
               && params.size(0) == layers && params.size(1) == 2 && params.size(2) == heads
               && state.size(3) == V && state.size(4) == K, "invalid GDP recompute geometry");
   auto stream = at::cuda::getCurrentCUDAStream();
-  gdp_commit_recompute_kernel<<<dim3(batch * layers, heads, V_SPLITS), THREADS, 0, stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(inputs.data_ptr<at::BFloat16>()), params.data_ptr<float>(),
-      state.data_ptr<float>(), slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), batch,
-      inputs.size(1), inputs.size(2), inputs.size(3), state.size(1), heads);
+  TORCH_CHECK(state.scalar_type() == at::kHalf || state.scalar_type() == at::kFloat,
+              "GDP state must be FP16 or FP32");
+  const auto launch = [&](auto fp16) {
+    constexpr bool STATE_FP16 = decltype(fp16)::value;
+    gdp_commit_recompute_kernel<STATE_FP16><<<dim3(batch * layers, heads, V_SPLITS), THREADS, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(inputs.data_ptr<at::BFloat16>()), params.data_ptr<float>(),
+        static_cast<State<STATE_FP16>*>(state.data_ptr()), slots.data_ptr<int32_t>(),
+        counts.data_ptr<int32_t>(), batch, inputs.size(1), inputs.size(2), inputs.size(3), state.size(1), heads);
+  };
+  if (state.scalar_type() == at::kHalf) launch(std::true_type{});
+  else launch(std::false_type{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -305,7 +389,7 @@ torch::Tensor gdp_recurrent(
     c10::optional<torch::Tensor> cu_seqlens,
     c10::optional<torch::Tensor> inter_ssm,
     c10::optional<torch::Tensor> inter_indices,
-    bool inplace_state, c10::optional<torch::Tensor> replay_inputs = std::nullopt,
+    bool inplace_state, int layer, c10::optional<torch::Tensor> replay_inputs = std::nullopt,
     c10::optional<torch::Tensor> replay_params = std::nullopt) {
   const int T = q.size(0);
   const int heads = q.size(1);
@@ -323,25 +407,34 @@ torch::Tensor gdp_recurrent(
                 && replay_params->is_contiguous() && replay_params->numel() == 2 * heads,
                 "invalid GDP verify replay buffers");
   }
-  gdp_recurrent_kernel<SAVE_INPUTS><<<grid, block, 0, stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(decay.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr<at::BFloat16>()),
-      A_log.data_ptr<float>(),
-      dt_bias.data_ptr<float>(),
-      state.data_ptr<float>(),
-      state_indices.data_ptr<int32_t>(),
-      cu_seqlens.has_value() ? cu_seqlens->data_ptr<int32_t>() : nullptr,
-      inter_ssm.has_value() ? inter_ssm->data_ptr<float>() : nullptr,
-      inter_indices.has_value() ? inter_indices->data_ptr<int32_t>() : nullptr,
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-      heads, inter_steps, 1.f / sqrtf((float)K), inplace_state,
-      q.stride(0), k.stride(0), v.stride(0), decay.stride(0), beta.stride(0),
-      replay_inputs ? reinterpret_cast<__nv_bfloat16*>(replay_inputs->data_ptr<at::BFloat16>()) : nullptr,
-      replay_params ? replay_params->data_ptr<float>() : nullptr,
-      replay_inputs ? replay_inputs->size(1) : 0, replay_inputs ? replay_inputs->size(2) : 0);
+  TORCH_CHECK(state.scalar_type() == at::kHalf || state.scalar_type() == at::kFloat,
+              "GDP state must be FP16 or FP32");
+  TORCH_CHECK(!inter_ssm || inter_ssm->scalar_type() == state.scalar_type(),
+              "GDP verify snapshots must match the state dtype");
+  const auto launch = [&](auto fp16) {
+    constexpr bool STATE_FP16 = decltype(fp16)::value;
+    gdp_recurrent_kernel<SAVE_INPUTS, STATE_FP16><<<grid, block, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(decay.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr<at::BFloat16>()),
+        A_log.data_ptr<float>(),
+        dt_bias.data_ptr<float>(),
+        static_cast<State<STATE_FP16>*>(state.data_ptr()),
+        state_indices.data_ptr<int32_t>(),
+        cu_seqlens.has_value() ? cu_seqlens->data_ptr<int32_t>() : nullptr,
+        inter_ssm.has_value() ? static_cast<State<STATE_FP16>*>(inter_ssm->data_ptr()) : nullptr,
+        inter_indices.has_value() ? inter_indices->data_ptr<int32_t>() : nullptr,
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+        heads, inter_steps, 1.f / sqrtf((float)K), inplace_state,
+        q.stride(0), k.stride(0), v.stride(0), decay.stride(0), beta.stride(0),
+        replay_inputs ? reinterpret_cast<__nv_bfloat16*>(replay_inputs->data_ptr<at::BFloat16>()) : nullptr,
+        replay_params ? replay_params->data_ptr<float>() : nullptr,
+        replay_inputs ? replay_inputs->size(1) : 0, replay_inputs ? replay_inputs->size(2) : 0, layer);
+  };
+  if (state.scalar_type() == at::kHalf) launch(std::true_type{});
+  else launch(std::false_type{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -353,9 +446,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                             torch::Tensor decay, torch::Tensor beta, torch::Tensor A_log,
                             torch::Tensor dt_bias, torch::Tensor state, torch::Tensor slots,
                             c10::optional<torch::Tensor> cu_seqlens, c10::optional<torch::Tensor> inter_ssm,
-                            c10::optional<torch::Tensor> inter_indices, bool inplace_state) {
+                            c10::optional<torch::Tensor> inter_indices, bool inplace_state, int layer) {
     return gdp_recurrent<false>(q, k, v, decay, beta, A_log, dt_bias, state, slots, cu_seqlens,
-                                inter_ssm, inter_indices, inplace_state);
+                                inter_ssm, inter_indices, inplace_state, layer);
   });
   m.def("gdp_verify_no_inter", [](torch::Tensor q, torch::Tensor k, torch::Tensor v,
                                  torch::Tensor decay, torch::Tensor beta, torch::Tensor A_log,
@@ -363,7 +456,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                                  torch::Tensor cu_seqlens, torch::Tensor scratch,
                                  torch::Tensor inputs, torch::Tensor params) {
     return gdp_recurrent<true>(q, k, v, decay, beta, A_log, dt_bias, state, slots, cu_seqlens,
-                               std::nullopt, scratch, false, inputs, params);
+                               std::nullopt, scratch, false, 0, inputs, params);
   });
   m.def("gdp_commit_recompute", &gdp_commit_recompute);
 }

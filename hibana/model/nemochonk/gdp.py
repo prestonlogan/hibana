@@ -218,7 +218,7 @@ class NemochonkGDP:
             v = flat[k_end:].view(t, self.num_v_heads, self.num_h, self.head_v_dim)
             if not split_ckpts:
                 core = b12x_gdp.gdp_prefill_with_plan(
-                    q, k, v, decay, beta, self.A_log, self.dt_bias, ssm_states, plan,
+                    q, k, v, decay, beta, self.A_log, self.dt_bias, ssm_states, plan, layer=self.layer_id,
                 )
             else:  # the b12x kernel saves one checkpoint per call, so run up to each earlier checkpoint and copy the state
                 parts = []
@@ -226,6 +226,7 @@ class NemochonkGDP:
                     a, b = part.start, part.end
                     parts.append(b12x_gdp.gdp_prefill_with_plan(
                         q[a:b], k[a:b], v[a:b], decay[a:b], beta[a:b], self.A_log, self.dt_bias, ssm_states, part,
+                        layer=self.layer_id,
                     ))
                     for slot in part.copy_to:
                         ssm_states[slot].copy_(ssm_states[part.slot])
@@ -253,7 +254,7 @@ class NemochonkGDP:
             initial_state=ssm_states, initial_state_indices=plan.cache_indices,
             has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc,
             inplace_state=True, return_chunk_states=has_ckpts, stable_numerics=False,
-            save_stride_chunks=max(1, plan.checkpoint_interval // GDP_BT),
+            save_stride_chunks=max(1, plan.checkpoint_interval // GDP_BT), layer=self.layer_id,
         )
         if has_ckpts:
             core, h_chunks = res
@@ -265,7 +266,12 @@ class NemochonkGDP:
             cseqs = ctx.checkpoint_seqs if ctx.batched else [0] * len(ctx.checkpoint_slots)
             for pos, slot, seq_i in zip(ctx.checkpoint_positions, ctx.checkpoint_slots, cseqs):
                 local = pos - prefixes[seq_i]
-                ssm_states[slot] = h_chunks[offsets[seq_i] + local // bt].to(ssm_states.dtype)
+                chunk = h_chunks[offsets[seq_i] + local // bt]
+                if ssm_states.dtype == torch.float16 and chunk.dtype != torch.float16:
+                    from hibana.kernels.gdp_state import copy_state_fp16_sr
+                    copy_state_fp16_sr(ssm_states[slot], chunk, self.layer_id, slot)
+                else:
+                    ssm_states[slot] = chunk.to(ssm_states.dtype)
         else:
             core = res
         return self._finish(core, gate)
@@ -282,6 +288,7 @@ class NemochonkGDP:
         core = gdp_verify.recurrent(
             q, k, v, decay, beta, self.A_log, self.dt_bias,
             ssm_states, ctx.slots, inplace_state=True,
+            layer=ctx.state_pool.layer_ids.index(self.layer_id) if ssm_states.dtype == torch.float16 else 0,
         )
         return self._finish(core, gate)
 
@@ -307,6 +314,7 @@ class NemochonkGDP:
                 ssm_states, ctx.seq_slots, cu_seqlens=ctx.cu_seqlens,
                 inter_ssm=ctx.inter_ssm[self.layer_id], inter_indices=ctx.verify_scratch,
                 inplace_state=False,
+                layer=ctx.state_pool.layer_ids.index(self.layer_id) if ssm_states.dtype == torch.float16 else 0,
             )
         return self._finish(core, gate)
 
