@@ -27,6 +27,10 @@ class _Graphs:
     def _context(self, b: int, st: dict, extras) -> ForwardContext:
         raise NotImplementedError
 
+    def _outputs(self, model, norm: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """What a replay returns, one row a token."""
+        raise NotImplementedError
+
     def capture(self, log=None) -> None:
         model, d = self.ex.model, self.device
         for b in self.sizes:
@@ -43,9 +47,7 @@ class _Graphs:
                 st[variant, "ctx"] = ctx  # the graph reads its tensors at every replay
 
                 def body(ctx=ctx, variant=variant):
-                    out = model.forward(st["tokens"], ctx)
-                    logits = model.logits(out["norm"])
-                    st[variant] = out["norm"], logits, logits.argmax(-1)
+                    st[variant] = self._outputs(model, model.forward(st["tokens"], ctx)["norm"])
                 self._graphs[b, variant] = graph_set.capture(self._pool, body)
             if log:
                 log(f"  captured graphs of {self.rows} rows for batch {b}")
@@ -61,7 +63,7 @@ class _Graphs:
         st["indptr"].copy_(upload([0, *torch.tensor(counts).cumsum(0).tolist()], torch.int32, self.device))
 
     def _replay(self, tokens, positions, slots, pages, attended: list[torch.Tensor], variant: str):
-        """The real rows' final norm, logits and argmax: the graph's buffers, valid until its next replay."""
+        """`_outputs` of the real rows: the graph's buffers, valid until its next replay."""
         n, size = tokens.shape[0], self.pick(slots.shape[0])
         st = self._st[size]
         for name, value in (("tokens", tokens), ("positions", positions), ("slots", slots), ("pages", pages)):
@@ -83,11 +85,14 @@ class DecodeGraphs(_Graphs):
         return ForwardContext(mode="decode", kv_pool=self.ex.kv_pool, state_pool=self.ex.state_pool, positions=st["positions"],
                               slots=st["slots"], out_pages=st["pages"], batch_size=b, extras=extras)
 
+    def _outputs(self, model, norm):
+        return norm, model.logits(norm)
+
     def run(self, tokens, positions, slots, out_pages, pages, *, return_features=False, side=None, variant="dense",
             rope_positions=None):
         """`rope_positions` are unused: no layer of this model has a positional encoding."""
         packed = upload([tokens, positions, slots], torch.int64, self.device)
-        norm, logits, _ = self._replay(packed[0], packed[1], packed[2], out_pages, pages, variant)
+        norm, logits = self._replay(packed[0], packed[1], packed[2], out_pages, pages, variant)
         return (logits, {"norm": norm}) if return_features else logits
 
 
@@ -99,16 +104,24 @@ class VerifyGraphs(_Graphs):
     def _context(self, b: int, st: dict, extras) -> ForwardContext:
         return self.spec.context(b, self.rows, st["positions"], st["slots"], st["pages"], extras)
 
+    def _outputs(self, model, norm):
+        return norm, *shortlist(model, norm)
+
     def run(self, tokens, positions, slots, pages, attended, variant: str):
         return self._replay(tokens, positions, slots, pages, attended, variant)
 
 
-def verify_context(executor, features: FeatureRequest, b: int, rows: int, positions, slots, pages, extras, ssm: dict, conv: dict) -> ForwardContext:
-    """`b` sequences of `rows` each, from committed state that stays as it is: the state after each row goes to `ssm` and
-    the convolution windows to `conv`."""
-    d = executor.device
+def shortlist(model, norm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The output head's candidates (`Bf16Linear.shortlist`), their logits and each row's best token."""
+    ids, logits = model.lm_head.shortlist(norm)
+    return ids, logits, ids.gather(1, logits.argmax(-1, keepdim=True)).squeeze(1)
+
+
+def verify_context(executor, features: FeatureRequest, b: int, rows: int, positions, slots, pages, extras, replay: dict, conv: dict) -> ForwardContext:
+    """`b` sequences of `rows` each, from committed state that stays as it is: what each row fed the recurrence goes to
+    `replay` and the convolution windows to `conv`."""
     return ForwardContext(
         feature_request=features, mode="verify", kv_pool=executor.kv_pool, state_pool=executor.state_pool, positions=positions,
-        pages=pages, seq_len=b * rows, cu_seqlens=torch.arange(0, b * rows + 1, rows, dtype=torch.int32, device=d), seq_slots=slots,
-        seq_prefix_lens=[0] * b, seq_lens=[rows] * b, verify_steps=rows, verify_scratch=torch.arange(b, dtype=torch.int32, device=d),
-        inter_ssm=ssm, verify_conv_windows=conv, extras=extras)
+        pages=pages, seq_len=b * rows, cu_seqlens=torch.arange(0, b * rows + 1, rows, dtype=torch.int32, device=executor.device), seq_slots=slots,
+        seq_prefix_lens=[0] * b, seq_lens=[rows] * b, verify_steps=rows,
+        verify_replay=replay, verify_conv_windows=conv, extras=extras)

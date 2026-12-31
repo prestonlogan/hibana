@@ -12,7 +12,7 @@ from hibana.v1.models.nemochonk.target.kernels import load
 CHUNK = 256
 SEGMENT = 1024  # the input widths the products take are multiples of this
 MAX_ROWS = 16
-ROUTE_ROWS = 4
+ROUTE_ROWS = 12
 
 
 @cache

@@ -1,4 +1,4 @@
-"""The drafter's CUDA graphs: every step of a round in one, or one step at a time."""
+"""The drafter's CUDA graphs: every step of a round in one, or one step at a time, and the K/V of accepted rows."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from hibana.v1.models.nemochonk.target.kernels import nemochonk_ops
 
 TABLE = 8192  # tokens the short-context attention takes; past them each step is planned and replayed alone
 SPLITS = 8
+KV_ROWS = 8  # the most accepted rows a graph writes
 
 
 class ShortAttention:
@@ -35,6 +36,7 @@ class DraftGraphs:
         self._workspace = torch.empty(128 * 2**20, dtype=torch.uint8, device=self.device)
         self._short: dict[tuple[int, int], dict] = {}  # (batch, depth)
         self._long: dict[int, dict] = {}  # one step
+        self._kv: dict[int, tuple] = {}  # rows -> graph and its inputs
         # Planning writes a pinned buffer whose copy waits behind the queued steps, so each step of a round has its own.
         self._pinned: list[torch.Tensor] = []
 
@@ -81,6 +83,20 @@ class DraftGraphs:
             self._capture(st, [st["planned"]])
             if log:
                 log(f"  captured draft graphs for batch {b}")
+
+        for n in range(1, KV_ROWS + 1):
+            rows = (torch.zeros(n, dtype=torch.int64, device=d), torch.zeros((n, self.layer.width), dtype=torch.bfloat16, device=d),
+                    self.layer.kv.pad_pages(n).clone())
+            self._kv[n] = graph_set.capture(self._pool, lambda rows=rows: self.layer.write_kv(*rows)), rows
+
+    def write_kv(self, *rows) -> None:
+        """`MtpLayer.write_kv`, from the graph of as many rows when there is one."""
+        if rows[0].shape[0] not in self._kv:
+            return self.layer.write_kv(*rows)
+        graph, inputs = self._kv[rows[0].shape[0]]
+        for buffer, value in zip(inputs, rows):
+            buffer.copy_(value)
+        graph.replay()
 
     def _plan(self, st: dict, pages: list[torch.Tensor], step: int) -> None:
         check_context_capacity([p.shape[0] for p in pages], self.max_context)

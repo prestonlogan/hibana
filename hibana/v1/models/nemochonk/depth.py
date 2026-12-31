@@ -7,7 +7,7 @@ from hibana.engine.config import current
 from hibana.engine.depth import parse_depths
 from hibana.engine.graphs import capture_sizes
 
-DEPTHS = {1: 3, 2: 2, 3: 2}  # by batch; 1 above these
+DEPTHS = {1: 3}  # by batch; 1 above these
 COPY_DEPTH = 8  # a single request repeating its own text
 LONG_CONTEXT, LONG_DEPTH = 8192, 2  # tokens past which the drafter's attention costs more, and the most drafts there
 

@@ -16,7 +16,7 @@ from hibana.v1.models.nemochonk.target.attention import Attention
 from hibana.v1.models.nemochonk.target.config import NUM_RESIDUAL_STREAMS, STOP_TOKENS, WIDE_RESIDUAL_MAX_FORGET, BlockSpec, blocks
 from hibana.v1.models.nemochonk.target.extras import Extras
 from hibana.v1.models.nemochonk.target.gdp import DeltaProduct
-from hibana.v1.models.nemochonk.target.linear import Bf16Linear
+from hibana.v1.models.nemochonk.target.linear import Bf16Linear, requantized_identity
 from hibana.v1.models.nemochonk.target.moe import DenseFfn, Moe
 from hibana.v1.models.nemochonk.target.vision import VISION_BYTES, NemochonkVision
 from hibana.v1.models.nemochonk.target.weights import Weights
@@ -85,7 +85,7 @@ class NemoChonk:
         check_load_headroom(target.weight_load_peak_bytes + (VISION_BYTES if current().vision else 0))
         specs = blocks(cfg["hybrid_layer_pattern"])
         # the prefix cache's records hold K/V and recurrent state as this engine's kernels and copies compute them
-        self.arithmetic_identity = {"engine": "v1", "requantized": bool(current().nemochonk_requant_dir)}
+        self.arithmetic_identity = {"engine": "v1", "requantized": requantized_identity()}
         beside = torch.cuda.Stream(device)
         w = Weights(snap)
         try:

@@ -53,11 +53,17 @@ def decide_greedy(y: torch.Tensor, z: torch.Tensor, relaxed: torch.Tensor | None
                     [r[2 * k + 2:] for r in packed])
 
 
-def decide_sampled(reqs, proposal, logits: torch.Tensor) -> Decision:
+def decide_sampled(reqs, proposal, logits: torch.Tensor, ids: torch.Tensor | None = None) -> Decision:
     """logits [b, k + 1, V], for a batch with a sampled request: rejection sampling against each draft's own law, the
-    whole batch on each row's candidates, or row by row when a law is dense or wider than them. One download."""
-    y, q, support = proposal.tokens, proposal.probabilities, proposal.support
-    b, k = y.shape
+    whole batch on each row's candidates, or row by row when a law is dense or wider than them. One download.
+
+    `ids` [b, k + 1, V], ascending: the token each logit is of, when they are a shortlist's; the last column is at -inf
+    and stands for every token outside it."""
+    drafts, q, support = proposal.tokens, proposal.probabilities, proposal.support
+    y, (b, k) = drafts, drafts.shape
+    if ids is not None:  # tokens become columns until the end
+        y = _columns(ids[:, :k], y.unsqueeze(-1)).squeeze(-1)
+        support = None if support is None else _columns(ids[:, :k], support)
     batched = None
     if (q is None) == (support is None):  # point masses, or a sparse law on its support
         rng = [[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))]
@@ -72,9 +78,17 @@ def decide_sampled(reqs, proposal, logits: torch.Tensor) -> Decision:
         rows = [_decide_row(r, y[i], logits[i], q[i] if q is not None else None, support[i] if support is not None else None)
                 for i, r in enumerate(reqs)]
         accepted, targets, flags = (torch.stack(column) for column in zip(*rows))
-    packed = torch.cat([y, accepted.view(-1, 1).to(y.dtype), targets.to(y.dtype), flags.to(y.dtype)], dim=1).tolist()
+    if ids is not None:
+        targets = torch.where(targets < 0, targets, ids.gather(-1, targets.clamp_min(0).unsqueeze(-1)).squeeze(-1))
+    packed = torch.cat([drafts, accepted.view(-1, 1).to(y.dtype), targets.to(y.dtype), flags.to(y.dtype)], dim=1).tolist()
     return Decision([r[:k] for r in packed], [r[k + 1:2 * k + 2] for r in packed], [r[k] for r in packed],
                     [r[2 * k + 2:] for r in packed])
+
+
+def _columns(ids: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+    """Where each row's `tokens` are in its ascending `ids`; the last column for one that is not there."""
+    at = torch.searchsorted(ids.contiguous(), tokens.contiguous().to(ids.dtype)).clamp_max(ids.shape[-1] - 1)
+    return torch.where(ids.gather(-1, at) == tokens, at, ids.shape[-1] - 1)
 
 
 def _decide_row(req, y, logits, q, support):

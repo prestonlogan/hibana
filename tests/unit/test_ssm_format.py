@@ -118,7 +118,7 @@ def test_fp16_is_nemotrons_and_halves_its_state():
 
 
 def test_formats_stay_on_their_recurrence():
-    """FP16 is Mamba-2's (the GDN targets keep their FP32 pools, bit-identical); the windows run on both
+    """FP16 is Mamba-2's and GDP's (the GDN targets keep their FP32 pools, bit-identical); the windows run on both
     (`Target.recurrence`, the launcher's table of the same name)."""
     from hibana.launch.settings import TARGET_SETTINGS
     from hibana.target import TARGETS
@@ -131,8 +131,8 @@ def test_formats_stay_on_their_recurrence():
     assert {t.recurrence for t in TARGETS.values()} == {"gdn", "mamba2", "gdp"}
     for name, t in TARGETS.items():
         assert TARGET_SETTINGS[name].get("recurrence", "gdn") == t.recurrence
-    for bad in ("fp16_sr", "int8", "int4"):
-        with pytest.raises(ValueError, match="gdp state is stored as fp32"):
+    for bad in ("int8", "int4"):
+        with pytest.raises(ValueError, match="gdp state is stored as fp32 or fp16_sr"):
             SsmFormat(bad).state_bytes_per_slot(NEMOCHONK)
         with pytest.raises(ValueError, match="gdp state"):
             StatePool(2, torch.device("cpu"), target=NEMOCHONK, ssm_format=SsmFormat(bad))

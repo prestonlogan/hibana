@@ -19,7 +19,7 @@ def profile(name: str, **how) -> dict[str, str]:
         "HIBANA_W3_DECODE": "0",
         "HIBANA_MOE_KEEP": "0",
         "HIBANA_MOE_BUDGET": "0",
-        "HIBANA_SSM_STATE": "fp32",
+        "HIBANA_SSM_STATE": "fp16_sr",
         "HIBANA_KV_FORMAT": "fp8",
         "HIBANA_SSD": "1",
         "HIBANA_STABLE_NUMERICS": "1",

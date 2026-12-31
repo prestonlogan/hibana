@@ -1,5 +1,5 @@
 // The writing step's small kernels: the residual streams, norms, the activation, candidate scores, the drafter's attention
-// over a page table and the commit of a verified row's recurrent state.
+// over a page table, the verified rows' convolution and the commit of its windows.
 
 #include <cuda_bf16.h>
 #include <torch/extension.h>
@@ -436,64 +436,76 @@ torch::Tensor mqa_decode(torch::Tensor q, torch::Tensor k_cache, torch::Tensor v
 }
 
 
-// The recurrent and convolution state after each request's last kept row, copied for all layers in one launch.
-// ssm_dst: [L, num_slots, S_elems] float32, ssm_src: [L, max_b, steps, S_elems] float32
-// conv_dst: [L, num_slots, C_elems] bf16,   conv_src: [L, max_b, steps, C_elems] bf16
-// meta: [B, 4] int32 = (req_row_i, dst_slot, step_idx, do_ssm)
-__global__ __launch_bounds__(256) void gdp_commit_ssm_kernel(
-    float* __restrict__ ssm_dst, const float* __restrict__ ssm_src,
-    const int32_t* __restrict__ meta, int L, int num_slots, int max_b, int steps, int64_t s_vec4) {
-  const int l = blockIdx.y;
-  const int bi = blockIdx.z;
-  const int do_ssm = meta[bi * 4 + 3];
-  if (!do_ssm) return;
-  const int row_i = meta[bi * 4 + 0];
-  const int slot = meta[bi * 4 + 1];
-  const int step = meta[bi * 4 + 2];
-  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= s_vec4) return;
-  const float4* src = reinterpret_cast<const float4*>(ssm_src + ((((int64_t)l * max_b + row_i) * steps + step) * (s_vec4 * 4)));
-  float4* dst = reinterpret_cast<float4*>(ssm_dst + (((int64_t)l * num_slots + slot) * (s_vec4 * 4)));
-  dst[idx] = src[idx];
-}
-
+// The convolution window after each request's last kept row, copied for all layers in one launch.
+// dst [L, slots, C] BF16, src [L, max batch, steps, C] BF16, slots and counts (rows kept) [B]
 __global__ __launch_bounds__(256) void gdp_commit_conv_kernel(
-    __nv_bfloat16* __restrict__ conv_dst, const __nv_bfloat16* __restrict__ conv_src,
-    const int32_t* __restrict__ meta, int L, int num_slots, int max_b, int steps, int64_t c_vec8) {
-  const int l = blockIdx.y;
-  const int bi = blockIdx.z;
-  const int row_i = meta[bi * 4 + 0];
-  const int slot = meta[bi * 4 + 1];
-  const int step = meta[bi * 4 + 2];
-  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= c_vec8) return;
-  const uint4* src = reinterpret_cast<const uint4*>(conv_src + ((((int64_t)l * max_b + row_i) * steps + step) * (c_vec8 * 8)));
-  uint4* dst = reinterpret_cast<uint4*>(conv_dst + (((int64_t)l * num_slots + slot) * (c_vec8 * 8)));
-  dst[idx] = src[idx];
+    uint4* __restrict__ dst, const uint4* __restrict__ src, const int32_t* __restrict__ slots, const int32_t* __restrict__ counts,
+    int num_slots, int max_batch, int steps, int64_t vectors) {
+  const int layer = blockIdx.y, seq = blockIdx.z;
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= vectors) return;
+  dst[((int64_t)layer * num_slots + slots[seq]) * vectors + i] =
+      src[(((int64_t)layer * max_batch + seq) * steps + counts[seq] - 1) * vectors + i];
 }
 
-void gdp_commit_states(torch::Tensor ssm_dst, torch::Tensor ssm_src,
-                       torch::Tensor conv_dst, torch::Tensor conv_src,
-                       torch::Tensor meta, bool any_ssm) {
-  const int B = meta.size(0);
-  if (B == 0) return;
-  const int L = ssm_dst.size(0), num_slots = ssm_dst.size(1);
-  const int max_b = ssm_src.size(1), steps = ssm_src.size(2);
-  const int64_t s_elems = ssm_dst.numel() / ((int64_t)L * num_slots);
-  const int64_t c_elems = conv_dst.numel() / ((int64_t)L * num_slots);
-  TORCH_CHECK((s_elems % 4) == 0 && (c_elems % 8) == 0, "gdp_commit_states alignment");
-  const int64_t s_vec4 = s_elems / 4, c_vec8 = c_elems / 8;
-  auto st = at::cuda::getCurrentCUDAStream();
-  if (any_ssm) {
-    gdp_commit_ssm_kernel<<<dim3((s_vec4 + 255) / 256, L, B), 256, 0, st>>>(
-        ssm_dst.data_ptr<float>(), ssm_src.data_ptr<float>(),
-        meta.data_ptr<int32_t>(), L, num_slots, max_b, steps, s_vec4);
-  }
-  gdp_commit_conv_kernel<<<dim3((c_vec8 + 255) / 256, L, B), 256, 0, st>>>(
-      reinterpret_cast<__nv_bfloat16*>(conv_dst.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(conv_src.data_ptr<at::BFloat16>()),
-      meta.data_ptr<int32_t>(), L, num_slots, max_b, steps, c_vec8);
+void gdp_commit_conv(torch::Tensor dst, torch::Tensor src, torch::Tensor slots, torch::Tensor counts) {
+  const int layers = dst.size(0), num_slots = dst.size(1), batch = slots.numel();
+  const int64_t bytes = dst.numel() / ((int64_t)layers * num_slots) * 2;
+  TORCH_CHECK(dst.is_contiguous() && src.is_contiguous() && bytes % sizeof(uint4) == 0 && counts.numel() == batch, "commit geometry");
+  const int64_t vectors = bytes / sizeof(uint4);
+  gdp_commit_conv_kernel<<<dim3((vectors + 255) / 256, layers, batch), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<uint4*>(dst.data_ptr<at::BFloat16>()), reinterpret_cast<const uint4*>(src.data_ptr<at::BFloat16>()),
+      slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), num_slots, src.size(1), src.size(2), vectors);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// SiLU with the approximations Triton's exp and division compile to: a verified row equals a decoded one.
+__device__ __forceinline__ float conv_silu(float x) {
+  float exp_neg, result;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(exp_neg) : "f"(__fmul_rn(x, -0x1.715476p+0f)));
+  asm("div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(__fadd_rn(1.f, exp_neg)));
+  return result;
+}
+
+// The 4-tap depthwise convolution and SiLU of `steps` rows a sequence. A thread walks one channel down the rows with its last
+// three inputs in registers and leaves them in `windows` after each row. BF16 products, FP32 sums.
+__global__ void verify_convolve_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ state, const __nv_bfloat162* __restrict__ weight,
+    const int32_t* __restrict__ slots, __nv_bfloat16* __restrict__ windows, __nv_bfloat16* __restrict__ out,
+    int dim, int steps, int capacity) {
+  const int seq = blockIdx.y, ch = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ch >= dim) return;
+  const auto* history = state + ((int64_t)slots[seq] * dim + ch) * 3;
+  __nv_bfloat16 h0 = history[0], h1 = history[1], h2 = history[2];
+  const auto w01 = weight[2 * ch], w23 = weight[2 * ch + 1];
+  for (int step = 0; step < steps; ++step) {
+    const int64_t at = ((int64_t)seq * steps + step) * dim + ch;
+    const auto cur = x[at];
+    const auto p01 = __hmul2(__halves2bfloat162(h0, h1), w01);
+    const auto p23 = __hmul2(__halves2bfloat162(h2, cur), w23);
+    float acc = __fadd_rn(__low2float(p01), __high2float(p01));
+    acc = __fadd_rn(acc, __low2float(p23));
+    acc = __fadd_rn(acc, __high2float(p23));
+    out[at] = __float2bfloat16(conv_silu(acc));
+    h0 = h1; h1 = h2; h2 = cur;
+    auto* win = windows + (((int64_t)seq * capacity + step) * dim + ch) * 3;
+    win[0] = h0; win[1] = h1; win[2] = h2;
+  }
+}
+
+torch::Tensor verify_convolve(torch::Tensor x, torch::Tensor state, torch::Tensor weight, torch::Tensor slots, torch::Tensor windows) {
+  const int dim = x.size(1), batch = slots.size(0), steps = x.size(0) / batch;
+  TORCH_CHECK(x.is_contiguous() && state.is_contiguous() && weight.is_contiguous() && windows.is_contiguous() && x.size(0) == steps * batch
+              && state.size(1) == dim && state.size(2) == 3 && weight.size(0) == dim && weight.size(1) == 4
+              && windows.size(0) >= batch && windows.size(1) >= steps && windows.size(2) == dim && windows.size(3) == 3, "convolution geometry");
+  auto out = torch::empty(x.sizes(), x.options());
+  verify_convolve_kernel<<<dim3((dim + 127) / 128, batch), 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(state.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat162*>(weight.data_ptr<at::BFloat16>()), slots.data_ptr<int32_t>(),
+      reinterpret_cast<__nv_bfloat16*>(windows.data_ptr<at::BFloat16>()), reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+      dim, steps, windows.size(1));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 }  // namespace
@@ -501,7 +513,8 @@ void gdp_commit_states(torch::Tensor ssm_dst, torch::Tensor ssm_src,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_gather_dot", &bf16_gather_dot);
   m.def("mqa_decode", &mqa_decode);
-  m.def("gdp_commit_states", &gdp_commit_states);
+  m.def("gdp_commit_conv", &gdp_commit_conv);
+  m.def("verify_convolve", &verify_convolve);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
   m.def("gated_rms_norm_64", &gated_rms_norm_64_cuda);
   m.def("clamped_relu2", &clamped_relu2_cuda);

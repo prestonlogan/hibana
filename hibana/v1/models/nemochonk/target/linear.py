@@ -6,6 +6,7 @@ bytes read per row, so they read a smaller copy where one exists (PORTS.md lists
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import torch
@@ -28,7 +29,7 @@ def requantized(kind: str, name: str, device: torch.device) -> tuple[torch.Tenso
     """The GPTQ copy of one matrix, (codes, scales), or None when no copies are configured or it has none.
 
     `HIBANA_NEMOCHONK_REQUANT_DIR` holds gdp5.safetensors (5-bit recurrent projections, by block) and mxfp6.safetensors
-    (6-bit feed-forward projections, by checkpoint name)."""
+    (6-bit feed-forward and attention projections, by checkpoint name)."""
     root = current().nemochonk_requant_dir
     if not root:
         return None
@@ -44,6 +45,15 @@ def requantized(kind: str, name: str, device: torch.device) -> tuple[torch.Tenso
     return tuple(f.get_tensor(f"{name}.{k}").to(device).contiguous() for k in (codes, scales))
 
 
+def requantized_identity() -> dict[str, str]:
+    """Which copies serve: a digest of each file's header, its tensors' names, shapes and provenance."""
+    root, found = current().nemochonk_requant_dir, {}
+    for kind in ("gdp5", "mxfp6") if root else ():
+        with open(Path(root).expanduser() / f"{kind}.safetensors", "rb") as f:
+            found[kind] = hashlib.sha256(f.read(int.from_bytes(f.read(8), "little"))).hexdigest()[:16]
+    return found
+
+
 class MxFp8Linear:
     """A published MXFP8 matrix, with an optional smaller copy for the writing steps."""
 
@@ -57,8 +67,9 @@ class MxFp8Linear:
     def load(cls, w, prefixes: list[str], device: torch.device) -> "MxFp8Linear":
         parts = [quantize_weight_to_mxfp8(w.get(f"{p}.weight").to(device), w.get(f"{p}.qscale_weight").to(device)) for p in prefixes]
         out = cls(torch.cat([q for q, _ in parts]), torch.cat([s for _, s in parts]))
-        if len(prefixes) == 1:
-            out.six_bit = requantized("mxfp6", prefixes[0], device)
+        out.six_bit = requantized("mxfp6", prefixes[0], device)  # one copy of the joined matrix, by its first part's name
+        if out.six_bit is not None and out.six_bit[0].shape[0] != out.out_features:
+            raise ValueError(f"the 6-bit copy of {prefixes[0]} has {out.six_bit[0].shape[0]} rows, not {out.out_features}")
         return out
 
     def add_four_bit(self) -> None:
@@ -137,7 +148,7 @@ class Bf16Linear:
         return self
 
     def add_asymmetric(self, *, exact_rows: int = 0, five_bit: tuple[torch.Tensor, torch.Tensor] | None = None) -> "Bf16Linear":
-        """An 8-bit copy whose last `exact_rows` rows stay BF16; `five_bit` serves the calls of up to 8 rows instead."""
+        """An 8-bit copy whose last `exact_rows` rows stay BF16; `five_bit` serves instead of it."""
         self.asym = q8g32_asym.pack(self.weight, exact_rows, five_bit)
         return self
 
@@ -165,14 +176,26 @@ class Bf16Linear:
             out = F.linear(flat, self.weight)
         return out.reshape(*x.shape[:-1], self.out_features)
 
+    def shortlist(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The output head's HEAD_CANDIDATES best tokens of each row, ascending, and their BF16 logits. One more column
+        stands for every other token: an id past the vocabulary at -inf."""
+        first = [w3.w3_linear(rows[:, :HEAD_COLUMNS].contiguous(), self.first_pass).topk(HEAD_CANDIDATES, dim=-1).indices
+                 for rows in x.split(HEAD_ROWS)]
+        ids = torch.cat(first).sort(dim=-1).values
+        logits = nemochonk_ops.bf16_gather_dot(x, self.weight, ids).to(x.dtype)
+        return F.pad(ids, (0, 1), value=self.out_features), F.pad(logits, (0, 1), value=float("-inf"))
+
+    def dense(self, ids: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        """A shortlist as logits over the vocabulary, -inf outside it."""
+        out = torch.full((ids.shape[0], self.out_features), float("-inf"), dtype=logits.dtype, device=ids.device)
+        return out.scatter_(1, ids[:, :-1], logits[:, :-1])
+
     def _packed(self, x: torch.Tensor) -> torch.Tensor | None:
         rows = x.shape[0]
         if self.asym is not None and rows <= q8g32_asym.MAX_ROWS:
             return q8g32_asym.gemv(x, self.asym)
         if self.first_pass is not None and rows <= HEAD_ROWS:
-            ids = w3.w3_linear(x[:, :HEAD_COLUMNS].contiguous(), self.first_pass).topk(HEAD_CANDIDATES, dim=-1).indices
-            out = torch.full((rows, self.out_features), float("-inf"), dtype=x.dtype, device=x.device)
-            return out.scatter_(1, ids, nemochonk_ops.bf16_gather_dot(x, self.weight, ids).to(x.dtype))
+            return self.dense(*self.shortlist(x))
         if self.nf11 is not None and rows <= nf11.MAX_ROWS:
             return nf11.gemv(x, self.nf11)
         if self.nf12 is not None and rows <= nf12.MAX_ROWS:

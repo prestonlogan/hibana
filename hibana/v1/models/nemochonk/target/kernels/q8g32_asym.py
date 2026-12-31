@@ -1,7 +1,7 @@
 """BF16 matrices as unsigned codes in groups of 32 with their own scale and minimum (csrc/q8g32_asym.cu).
 
 8-bit copies serve the recurrent and expert projections, a GPTQ 5-bit copy the widest one, and a searched 4-bit copy the
-drafter's, for up to MAX_ROWS (8-bit) or SMALL_ROWS (5- and 4-bit) rows."""
+drafter's, for up to MAX_ROWS (8- and 5-bit) or 8 (4-bit) rows."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from hibana.v1.models.nemochonk.target.kernels import load
 
 GROUP = 32
 MAX_ROWS = 16
-SMALL_ROWS = 8
 
 
 @cache
@@ -134,7 +133,7 @@ def pack(weight: torch.Tensor, exact_rows: int = 0, five_bit: tuple[torch.Tensor
 
 def gemv(x: torch.Tensor, w: Q8G32Asym) -> torch.Tensor:
     x = x.contiguous()
-    if w.five_bit is not None and x.shape[0] <= SMALL_ROWS:
+    if w.five_bit is not None:
         return module().q8g32_packed5_gemv_with_bf16_tail(x, *w.five_bit, w.exact)
     if w.exact is not None:
         return module().q8g32_asym_gemv_with_bf16_tail(x, w.codes, w.ranges, w.exact)

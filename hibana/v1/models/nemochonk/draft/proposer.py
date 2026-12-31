@@ -16,7 +16,7 @@ from hibana.v1.models.nemochonk.draft.head import CANDIDATES, DraftHead, likely_
 from hibana.v1.models.nemochonk.target.mtp import MtpLayer
 from hibana.v1.models.nemochonk.target.weights import Weights
 
-STOP_BELOW = 0.85  # a sampled single request stops drafting once its drafts' joint probability falls below this
+STOP_BELOW = 0.9  # a sampled single request stops drafting once its drafts' joint probability falls below this
 
 
 @dataclass
@@ -98,7 +98,7 @@ class Drafter:
             raise ValueError("the drafter does not follow the committed prefix")
         hidden = torch.cat([s.hidden for s in states])
         if len(requests) == 1 and (copied := self._copy(requests[0], depth)) is not None:
-            self.layer.write_kv(inputs.tokens, hidden, pages[0, :1])
+            self._write_kv(inputs.tokens, hidden, pages[0, :1])
             return Proposal(upload(copied, torch.int64, self.context.device).view(1, -1))
         sampled = any(not r.params.greedy for r in requests)
         attended = [torch.cat([r.pages[1:r.context_len - 1], pages[i, :depth]]) for i, r in enumerate(requests)]
@@ -155,7 +155,10 @@ class Drafter:
                 pages.append(req.pages[state.position + 1:req.committed_len])
             state.position, state.hidden, state.token = req.committed_len, norm[count - 1:count].clone(), int(out[-1])
         if tokens:
-            self.layer.write_kv(upload(tokens, torch.int64, self.context.device), torch.cat(hidden), torch.cat(pages))
+            self._write_kv(upload(tokens, torch.int64, self.context.device), torch.cat(hidden), torch.cat(pages))
+
+    def _write_kv(self, *rows) -> None:
+        (self.layer if self.graphs is None else self.graphs).write_kv(*rows)
 
     def capture_graphs(self, log=None, depths: dict[int, int] | None = None) -> None:
         """`depths`: how deep each batch size drafts."""

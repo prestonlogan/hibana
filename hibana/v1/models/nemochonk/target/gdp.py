@@ -1,7 +1,8 @@
 """The recurrent layers: a gated delta product with three Householder updates a token.
 
-Prompts run Hibana's chunked kernels with FP32 gates and the stable recurrence. The writing step has its own kernel
-(kernels/gdp_verify.py), which also leaves the state after each verified row for the round to commit."""
+Prompts run Hibana's chunked kernels with FP32 gates, FP32 state and the stable recurrence. The writing step has its own
+kernel (kernels/gdp_verify.py), which also keeps each verified row's inputs for the round to replay the accepted ones. A
+slot's state is FP16, rounded at random in proportion so small updates survive on average."""
 
 from __future__ import annotations
 
@@ -13,7 +14,6 @@ from hibana.engine.context import ForwardContext
 from hibana.kernels.conv1d import causal_conv1d_update
 from hibana.kernels.gdp import causal_conv1d_rowmajor_split
 from hibana.kernels.gdp_prefill import gdp_prefill
-from hibana.kernels.verify_conv import verify_convolve
 from hibana.v1.models.nemochonk.target.kernels import gdp_verify, nemochonk_ops
 from hibana.v1.models.nemochonk.target.linear import Bf16Linear, requantized
 from hibana.v1.models.nemochonk.target.prefill_plan import prefill_plan
@@ -64,23 +64,26 @@ class DeltaProduct:
         rows = causal_conv1d_rowmajor_split(
             qkv, self.conv, conv_states=conv_states, cu_seqlens=plan.starts, seq_lens_cpu=plan.lengths, cache_indices=plan.slots,
             has_initial_state=plan.resumed, activation="silu", q_dim=q_dim, k_dim=k_dim, v_dim=v_dim)
+        slots, n = plan.slots, plan.slots.numel()
+        ends = states.index_select(0, slots).float()
         out = gdp_prefill(
             *self._heads(*rows), -torch.exp(self.A_log) * F.softplus(decay.float() + self.dt_bias), torch.sigmoid(beta.float()),
-            initial_state=states, initial_state_indices=plan.slots, has_initial_state=plan.resumed, cu_seqlens=plan.starts,
+            initial_state=ends, initial_state_indices=torch.arange(n, dtype=torch.int32, device=qkv.device), has_initial_state=plan.resumed, cu_seqlens=plan.starts,
             seq_lens_cpu=plan.lengths, inplace_state=True, checkpoint_cu_starts=plan.snapshot_lookup,
             checkpoint_every_n_tokens=plan.interval, checkpoint_count=plan.snapshots, stable_numerics=True)
         if plan.snapshots:
             out, snapshots = out
-            states.index_copy_(0, plan.snapshot_slots, snapshots.index_select(0, plan.snapshot_rows))
+            ends = torch.cat([ends, snapshots.index_select(0, plan.snapshot_rows)])
+            slots = torch.cat([slots, plan.snapshot_slots.to(torch.int32)])
+        gdp_verify.store(ends, states, slots, self.layer_id)
         return out
 
     def _decode(self, qkv, decay, beta, conv_states, states, ctx) -> torch.Tensor:
         qkv = causal_conv1d_update(qkv.contiguous(), conv_states, self.conv, "silu", conv_state_indices=ctx.slots)
         return gdp_verify.recurrent(*self._heads(*qkv.split(self.qkv_sizes, dim=-1)), decay, beta, self.A_log, self.dt_bias,
-                                    states, ctx.slots)
+                                    states, ctx.slots, self.layer_id)
 
     def _verify(self, qkv, decay, beta, conv_states, states, ctx) -> torch.Tensor:
-        qkv = verify_convolve(qkv, conv_states, self.conv, ctx.seq_slots, ctx.verify_conv_windows[self.layer_id], ctx.verify_steps)
+        qkv = nemochonk_ops.verify_convolve(qkv, conv_states, self.conv, ctx.seq_slots, ctx.verify_conv_windows[self.layer_id])
         return gdp_verify.recurrent(*self._heads(*qkv.split(self.qkv_sizes, dim=-1)), decay, beta, self.A_log, self.dt_bias,
-                                    states, ctx.seq_slots, cu_seqlens=ctx.cu_seqlens, inter_ssm=ctx.inter_ssm[self.layer_id],
-                                    inter_indices=ctx.verify_scratch, inplace_state=False)
+                                    states, ctx.seq_slots, self.layer_id, ctx.verify_replay[self.layer_id])

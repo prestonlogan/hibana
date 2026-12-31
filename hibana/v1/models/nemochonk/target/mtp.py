@@ -38,6 +38,7 @@ class MtpLayer:
         self.planner = AttentionPlanner(AttentionGeometry(self.heads, 1, self.head_dim))
         import flashinfer
 
+        self._beside = torch.cuda.Stream(device)
         self._attention = flashinfer.BatchPrefillWithPagedKVCacheWrapper(torch.empty(128 * 2**20, dtype=torch.uint8, device=device), "NHD")
 
     @property
@@ -71,7 +72,12 @@ class MtpLayer:
     def forward(self, tokens: torch.Tensor, hidden: torch.Tensor, pages: torch.Tensor, attention=None) -> torch.Tensor:
         """The draft's hidden rows, one a sequence. `attention.run(q, kv)`: a planned wrapper; None: the last `plan`."""
         x = self._input(tokens, hidden)
+        main = torch.cuda.current_stream()
+        self._beside.wait_stream(main)
+        with torch.cuda.stream(self._beside):  # the routed experts read the layer's input, so they run beside the rest
+            routed = self.moe.routed(rms_norm(x, self.moe.shortcut_norm, self.eps))
         attended = (attention or self._attention).run(self._queries(x, pages), self.kv.cache(0))
         after = self.o(attended.reshape(-1, self.heads * self.head_dim)) + x
-        routed = self.moe.routed(rms_norm(x, self.moe.shortcut_norm, self.eps))
-        return self._norm("final", routed + self.moe.shared(self._norm("ffn", after)) + after)
+        shared = self.moe.shared(self._norm("ffn", after))
+        main.wait_stream(self._beside)
+        return self._norm("final", routed + shared + after)

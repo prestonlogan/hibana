@@ -447,31 +447,11 @@ __global__ void transpose_w2_col_kernel(
 }
 
 // Down projection, 4096 -> 768, from W2 stored by input neuron: a warp skips the neurons that are zero in its row and adds
-// the rest in ascending order, so the sum is the dense one's.
+// the rest in ascending order, so the sum is the dense one's. This is one warp's part: input split `sk`, 8 outputs a lane.
 template <int SPLIT_K>
-__global__ __launch_bounds__(32) void mxfp4_down_sparse_kernel(
-    const int32_t* __restrict__ flat_ids,
-    const float* __restrict__ flat_w,
-    const __nv_bfloat16* __restrict__ inter,
-    const uint8_t* __restrict__ w2_col,     // [E, I, N/2]
-    const uint8_t* __restrict__ s2_col,     // [E, I/32, N]
-    float* __restrict__ pair_out_split,     // [pairs, SPLIT_K, N]
-    int pairs, int I, int N) {
-  const int chunk = blockIdx.x;  // 0..2 (256 cols/warp, 8 cols/lane)
-  const int sk = blockIdx.y;     // 0..SPLIT_K-1
-  const int p = blockIdx.z;      // 0..pairs-1
-  const int lane = threadIdx.x;
-  if (p >= pairs) return;
-  const int out_base = chunk * 256 + lane * 8;
-  if (out_base >= N) return;
-  const int e = flat_ids[p];
-  float* dst = pair_out_split + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + out_base;
-  if (e < 0) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) dst[i] = 0.f;
-    return;
-  }
-
+__device__ __forceinline__ void mxfp4_down_sparse_slice(
+    const __nv_bfloat16* inter, const uint8_t* w2_col, const uint8_t* s2_col,
+    int p, int e, int I, int N, int out_base, int lane, int sk, float (&a)[8]) {
   const int N_half = N >> 1;
   const int n_grp = I >> 5;
   const int g_per = n_grp / SPLIT_K;
@@ -482,7 +462,8 @@ __global__ __launch_bounds__(32) void mxfp4_down_sparse_kernel(
   const uint8_t* w_base = w2_col + static_cast<int64_t>(e) * I * N_half + (out_base >> 1);
   const uint8_t* s_base = s2_col + static_cast<int64_t>(e) * n_grp * N + out_base;
 
-  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) a[i] = 0.f;
   for (int grp = g0; grp < g1; ++grp) {
     const int kbase = grp << 5;
     const __nv_bfloat16 val_lane = in_p[kbase + lane];
@@ -522,18 +503,58 @@ __global__ __launch_bounds__(32) void mxfp4_down_sparse_kernel(
       fma8_inline(v0, w0); fma8_inline(v1, w1); fma8_inline(v2, w2); fma8_inline(v3, w3);
     }
     const uint2 sb = __ldg(reinterpret_cast<const uint2*>(s_base + grp * N));
-    a0 = fmaf(t0, __int_as_float(static_cast<int32_t>(sb.x & 0xFFu) << 23), a0);
-    a1 = fmaf(t1, __int_as_float(static_cast<int32_t>((sb.x >> 8) & 0xFFu) << 23), a1);
-    a2 = fmaf(t2, __int_as_float(static_cast<int32_t>((sb.x >> 16) & 0xFFu) << 23), a2);
-    a3 = fmaf(t3, __int_as_float(static_cast<int32_t>((sb.x >> 24) & 0xFFu) << 23), a3);
-    a4 = fmaf(t4, __int_as_float(static_cast<int32_t>(sb.y & 0xFFu) << 23), a4);
-    a5 = fmaf(t5, __int_as_float(static_cast<int32_t>((sb.y >> 8) & 0xFFu) << 23), a5);
-    a6 = fmaf(t6, __int_as_float(static_cast<int32_t>((sb.y >> 16) & 0xFFu) << 23), a6);
-    a7 = fmaf(t7, __int_as_float(static_cast<int32_t>((sb.y >> 24) & 0xFFu) << 23), a7);
+    a[0] = fmaf(t0, __int_as_float(static_cast<int32_t>(sb.x & 0xFFu) << 23), a[0]);
+    a[1] = fmaf(t1, __int_as_float(static_cast<int32_t>((sb.x >> 8) & 0xFFu) << 23), a[1]);
+    a[2] = fmaf(t2, __int_as_float(static_cast<int32_t>((sb.x >> 16) & 0xFFu) << 23), a[2]);
+    a[3] = fmaf(t3, __int_as_float(static_cast<int32_t>((sb.x >> 24) & 0xFFu) << 23), a[3]);
+    a[4] = fmaf(t4, __int_as_float(static_cast<int32_t>(sb.y & 0xFFu) << 23), a[4]);
+    a[5] = fmaf(t5, __int_as_float(static_cast<int32_t>((sb.y >> 8) & 0xFFu) << 23), a[5]);
+    a[6] = fmaf(t6, __int_as_float(static_cast<int32_t>((sb.y >> 16) & 0xFFu) << 23), a[6]);
+    a[7] = fmaf(t7, __int_as_float(static_cast<int32_t>((sb.y >> 24) & 0xFFu) << 23), a[7]);
   }
-  const float wt = flat_w[p];
-  dst[0] = a0 * wt; dst[1] = a1 * wt; dst[2] = a2 * wt; dst[3] = a3 * wt;
-  dst[4] = a4 * wt; dst[5] = a5 * wt; dst[6] = a6 * wt; dst[7] = a7 * wt;
+}
+
+// w2_col [E, I, N/2], s2_col [E, I/32, N], pair_out_split [pairs, SPLIT_K, N]
+template <int SPLIT_K>
+__global__ __launch_bounds__(32) void mxfp4_down_sparse_kernel(
+    const int32_t* __restrict__ flat_ids, const float* __restrict__ flat_w, const __nv_bfloat16* __restrict__ inter,
+    const uint8_t* __restrict__ w2_col, const uint8_t* __restrict__ s2_col, float* __restrict__ pair_out_split, int I, int N) {
+  const int sk = blockIdx.y, p = blockIdx.z, lane = threadIdx.x;
+  const int out_base = blockIdx.x * 256 + lane * 8;
+  if (out_base >= N || flat_ids[p] < 0) return;  // the reduction skips a pair without an expert
+  float a[8];
+  mxfp4_down_sparse_slice<SPLIT_K>(inter, w2_col, s2_col, p, flat_ids[p], I, N, out_base, lane, sk, a);
+  float* dst = pair_out_split + (static_cast<int64_t>(p) * SPLIT_K + sk) * N + out_base;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) dst[i] = a[i] * flat_w[p];
+}
+
+// The same eight splits for 5 to 16 rows: a block holds all of one pair's, and turns them in shared memory so that every
+// store is 32 adjacent floats.
+template <int WARPS>
+__global__ __launch_bounds__(WARPS * 32) void mxfp4_down_sparse_pair_kernel(
+    const int32_t* __restrict__ flat_ids, const float* __restrict__ flat_w, const __nv_bfloat16* __restrict__ inter,
+    const uint8_t* __restrict__ w2_col, const uint8_t* __restrict__ s2_col, float* __restrict__ pair_out_split, int I, int N) {
+  const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (flat_ids[p] < 0) return;
+  __shared__ float partial[8][8][32];  // rows shifted by 4 banks each: both passes touch 32 different banks
+#pragma unroll 1
+  for (int sk = warp; sk < 8; sk += WARPS) {
+    float a[8];
+    mxfp4_down_sparse_slice<8>(inter, w2_col, s2_col, p, flat_ids[p], I, N, blockIdx.x * 256 + lane * 8, lane, sk, a);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) partial[sk][i][(lane + 4 * i) & 31] = a[i] * flat_w[p];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int sk = warp; sk < 8; sk += WARPS) {
+    float* dst = pair_out_split + (static_cast<int64_t>(p) * 8 + sk) * N + blockIdx.x * 256;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int c = j * 32 + lane;
+      dst[c] = partial[sk][c % 8][(c / 8 + 4 * (c % 8)) & 31];
+    }
+  }
 }
 
 template <int SPLIT_K>
@@ -613,25 +634,23 @@ torch::Tensor mxfp4_moe_small_sparse(
       reinterpret_cast<__nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
       I, K, static_cast<float>(clamp_scale), static_cast<float>(1.0 / clamp_scale));
 
-  if (split_k == 8) {
-    mxfp4_down_sparse_kernel<8><<<dim3((L + 255) / 256, 8, pairs), 32, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
-        w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
-        pair_split.data_ptr<float>(), pairs, I, L);
-    reduce_pairs_split_kernel<8><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), K, L);
+  const int tiles = (L + 255) / 256;
+#define DOWN(KERNEL, GRID, THREADS) KERNEL<<<GRID, THREADS, 0, stream>>>( \
+    topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()), \
+    w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(), pair_split.data_ptr<float>(), I, L)
+#define REDUCE(SPLITS) reduce_pairs_split_kernel<SPLITS><<<dim3(M, tiles), 256, 0, stream>>>( \
+    pair_split.data_ptr<float>(), topk_ids.data_ptr<int32_t>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), K, L)
+  if (split_k == 4) {
+    DOWN(mxfp4_down_sparse_kernel<4>, dim3(tiles, 4, pairs), 32);
+    REDUCE(4);
   } else {
-    mxfp4_down_sparse_kernel<4><<<dim3((L + 255) / 256, 4, pairs), 32, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(inter.data_ptr<at::BFloat16>()),
-        w2_col.data_ptr<uint8_t>(), s2_col.data_ptr<uint8_t>(),
-        pair_split.data_ptr<float>(), pairs, I, L);
-    reduce_pairs_split_kernel<4><<<dim3(M, (L + 255) / 256), 256, 0, stream>>>(
-        pair_split.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), K, L);
+    if (M < 5 || L % 256) DOWN(mxfp4_down_sparse_kernel<8>, dim3(tiles, 8, pairs), 32);
+    else if (M <= 8) DOWN(mxfp4_down_sparse_pair_kernel<8>, dim3(tiles, pairs), 256);
+    else DOWN(mxfp4_down_sparse_pair_kernel<4>, dim3(tiles, pairs), 128);
+    REDUCE(8);
   }
+#undef DOWN
+#undef REDUCE
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

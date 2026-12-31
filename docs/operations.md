@@ -269,7 +269,7 @@ The following table covers the other models.
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Inkling: keep 4, budget 12:48; NemoChonk: keep 6, budget 24:128 | as fast |
 | Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121 and SM110, TP=1/2/4, through 32K) | as fast |
 | Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Inkling 32; else 4 | 27B and NemoChonk 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |
-| Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; NemoChonk FP32 |
+| Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; NemoChonk FP32 (its v1 engine's `matched`: FP16 with stochastic rounding) |
 
 Relaxed acceptance for greedy requests accepts a drafted token the target ranks within its top-k and within a logit
 margin of its argmax, so outputs are no longer the target's exact greedy continuation; a request can pin exact
@@ -314,7 +314,8 @@ Four of the knobs take more than the table shows:
   saving pays with many requests (on one Spark the 27B decodes 30% faster at 16) but not at one, where it also
   delays a long prompt's first token, so `fast` keeps FP32. Nemotron's Mamba-2 state also takes `fp16_sr` (stochastic
   rounding keyed on token position and layer): half of FP32's state traffic, and in `fast` with expert sharing; its
-  `int8` and `int4` (65 and 53 MiB a slot against FP16's 82) are ungated.
+  `int8` and `int4` (65 and 53 MiB a slot against FP16's 82) are ungated. NemoChonk's v1 engine takes `fp16_sr` only, rounded
+  by the stored values and the layer.
 - **`HIBANA_QSA_PREFILL_BACKEND=original|auto|optimized`** (Flash-Next): `auto` runs the optimized SM121 sparse
   eager prefill through 32K where eligible and the original elsewhere; `optimized` requires it. Its score
   arithmetic and tie order differ, so `exact` keeps `original`; it makes 8K and 32K prefill 3-4% faster with

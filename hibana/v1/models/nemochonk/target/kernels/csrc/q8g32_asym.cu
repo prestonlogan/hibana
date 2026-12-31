@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -305,9 +306,54 @@ __global__ __launch_bounds__(128) void bf16_tail_gemv_kernel(
   }
 }
 
+// The 8-bit product for 5 to 8 inputs of up to 1,536 columns: 2 rows a block, 2 warps a row, VEC adjacent columns a lane.
+template <int M, int VEC>
+__global__ __launch_bounds__(128) void q8g32_asym_rows_kernel(
+    const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ q, const __half2* __restrict__ sz,
+    __nv_bfloat16* __restrict__ out, int N, int K) {
+  using Code = std::conditional_t<VEC == 8, uint64_t, uint32_t>;
+  using Input = std::conditional_t<VEC == 8, uint4, uint2>;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, sp = warp & 1;
+  const int row = blockIdx.x * 2 + (warp >> 1);
+  const int64_t row_start = static_cast<int64_t>(row) * K;
+  float acc[M] = {};
+  if (row < N) {
+    for (int k = (sp * 32 + lane) * VEC; k < K; k += 64 * VEC) {
+      const float2 params = __half22float2(__ldg(sz + (row_start + k) / 32));
+      const Code code = __ldcs(reinterpret_cast<const Code*>(q + row_start + k));
+      float wf[VEC];
+#pragma unroll
+      for (int i = 0; i < VEC; ++i) wf[i] = fmaf(static_cast<float>((code >> (8 * i)) & 255u), params.x, params.y);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const Input v = __ldg(reinterpret_cast<const Input*>(x + static_cast<int64_t>(m) * K + k));
+        const auto* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < VEC / 2; ++i) {
+          const float2 f = __bfloat1622float2(v2[i]);
+          dot = fmaf(f.x, wf[2 * i], fmaf(f.y, wf[2 * i + 1], dot));
+        }
+        acc[m] += dot;
+      }
+    }
+  }
+  __shared__ float partial[4][M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    float v = acc[m];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (lane == 0) partial[warp][m] = v;
+  }
+  __syncthreads();
+  if (sp == 0 && lane < M && row < N) out[static_cast<int64_t>(lane) * N + row] = __float2bfloat16(partial[warp][lane] + partial[warp + 1][lane]);
+}
+
 void launch_q8g32_asym_dispatch(
     const __nv_bfloat16* xp, const uint8_t* qp, const __half2* szp, __nv_bfloat16* op,
     int M, int N, int K, int out_stride, cudaStream_t st) {
+  const bool rows_kernel = K <= 1536 && out_stride == N;
   if (M <= 4) {
     const int split = (K >= 3072) ? 3 : ((K >= 1536) ? 2 : 1);
     constexpr int RPB = 2;
@@ -321,6 +367,10 @@ void launch_q8g32_asym_dispatch(
       switch (M) { case 1: GO(1,1,RPB1); break; case 2: GO(2,1,RPB1); break; case 3: GO(3,1,RPB1); break; case 4: GO(4,1,RPB1); break; }
     }
 #undef GO
+  } else if (rows_kernel && M == 6) {
+    q8g32_asym_rows_kernel<6, 4><<<(N + 1) / 2, 128, 0, st>>>(xp, qp, szp, op, N, K);
+  } else if (rows_kernel && M == 8) {
+    q8g32_asym_rows_kernel<8, 8><<<(N + 1) / 2, 128, 0, st>>>(xp, qp, szp, op, N, K);
   } else if (M <= 8) {
     dim3 g((N + 15) / 16);
     q8g32_asym_tc_gemm_kernel<8><<<g, 128, 0, st>>>(xp, qp, szp, op, M, N, K, out_stride);
@@ -683,19 +733,149 @@ void launch_q8g32_packedB_tail_dispatch(
 #undef GTB
 }
 
+template <int CHUNK>
+__device__ __forceinline__ uint32_t packed5_pair(const uint32_t (&words)[5], int pair) {
+  // The pairs in a chunk begin at 0, 10, 20 and 30 bits after its start.
+  constexpr int word = (CHUNK * 40) / 32, bit = (CHUNK * 40) % 32;
+  const uint32_t high = word + 1 < 5 ? words[word + 1] : 0u;
+  const int shift = bit + pair * 10;
+  return (shift < 32 ? __funnelshift_r(words[word], high, shift) : high >> (shift - 32)) & 1023u;
+}
+
+__device__ __forceinline__ void mma_16x8x16(
+    float (&acc)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void packed5_bf16_pair(
+    uint32_t code, float2 sz, uint32_t& high, uint32_t& low) {
+  const float w0 = fmaf(static_cast<float>(code & 31u), sz.x, sz.y);
+  const float w1 = fmaf(static_cast<float>(code >> 5), sz.x, sz.y);
+  const __nv_bfloat162 h = __floats2bfloat162_rn(w0, w1);
+  const float2 hi = __bfloat1622float2(h);
+  high = *reinterpret_cast<const uint32_t*>(&h);
+  low = pack_bf16x2(w0 - hi.x, w1 - hi.y);
+}
+
+// The 5-bit product for 7 to 16 inputs on the tensor cores. A block stages 8 rows' codes in shared memory; each weight is the
+// sum of two BF16 numbers, its rounding and what that leaves, so the product keeps the FP32 weight's precision. The BF16
+// rows at the end take blocks of their own.
+template <int MAX_M>
+__global__ __launch_bounds__(256) void q8g32_packed5_tc_kernel(
+    const __nv_bfloat16* __restrict__ x, const uint4* __restrict__ packed,
+    const __half2* __restrict__ sz, const __nv_bfloat16* __restrict__ tail,
+    __nv_bfloat16* __restrict__ out, int M, int N, int N_tail, int main_blocks) {
+  constexpr int K = 3072, GROUPS = K / 32, Q_VECS = GROUPS * 5 / 4, ROWS = 8, WARPS = 8;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int group_id = lane >> 2, pair = lane & 3;
+  const bool is_tail = blockIdx.x >= main_blocks;
+  const int row0 = (is_tail ? blockIdx.x - main_blocks : blockIdx.x) * ROWS;
+  const int row = row0 + group_id, rows = is_tail ? N_tail : N;
+
+  // Padding separates the rows used by the eight lane groups in an MMA.
+  __shared__ uint4 tile_q[ROWS][Q_VECS + 1];
+  __shared__ __half2 tile_sz[ROWS][GROUPS + 1];
+  if (!is_tail) {
+    for (int i = tid; i < ROWS * Q_VECS; i += WARPS * 32) {
+      const int r = i / Q_VECS, k = i % Q_VECS;
+      if (row0 + r < N) {
+        const uint4* src = packed + static_cast<int64_t>(row0 + r) * Q_VECS + k;
+        const uint32_t dst = __cvta_generic_to_shared(&tile_q[r][k]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+      }
+    }
+    for (int i = tid; i < ROWS * GROUPS; i += WARPS * 32) {
+      const int r = i / GROUPS, g = i % GROUPS;
+      if (row0 + r < N) tile_sz[r][g] = __ldcs(sz + static_cast<int64_t>(row0 + r) * GROUPS + g);
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+  }
+
+  float hi[4] = {}, lo[4] = {};
+#pragma unroll 1
+  for (int g = warp; g < GROUPS; g += WARPS) {
+    uint32_t b_high[4] = {}, b_low[4] = {};
+    if (row < rows) {
+      if (is_tail) {
+        const auto* w = reinterpret_cast<const uint32_t*>(tail + static_cast<int64_t>(row) * K) + g * 16 + pair;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) b_high[i] = __ldg(w + i * 4);
+      } else {
+        const auto* w = reinterpret_cast<const uint32_t*>(tile_q[group_id]) + g * 5;
+        const float2 params = __half22float2(tile_sz[group_id][g]);
+        const uint32_t words[5] = {w[0], w[1], w[2], w[3], w[4]};
+        packed5_bf16_pair(packed5_pair<0>(words, pair), params, b_high[0], b_low[0]);
+        packed5_bf16_pair(packed5_pair<1>(words, pair), params, b_high[1], b_low[1]);
+        packed5_bf16_pair(packed5_pair<2>(words, pair), params, b_high[2], b_low[2]);
+        packed5_bf16_pair(packed5_pair<3>(words, pair), params, b_high[3], b_low[3]);
+      }
+    }
+#pragma unroll
+    for (int chunk = 0; chunk < 4; chunk += 2) {
+      const int k_pair = g * 16 + chunk * 4 + pair;
+      const auto* a = reinterpret_cast<const uint32_t*>(x + static_cast<int64_t>(group_id) * K);
+      const uint32_t a0 = group_id < M ? __ldg(a + k_pair) : 0;
+      const uint32_t a2 = group_id < M ? __ldg(a + k_pair + 4) : 0;
+      uint32_t a1 = 0, a3 = 0;
+      if constexpr (MAX_M > 8) {
+        const auto* a_hi = a + 4 * K;
+        if (group_id + 8 < M) {
+          a1 = __ldg(a_hi + k_pair);
+          a3 = __ldg(a_hi + k_pair + 4);
+        }
+      }
+      mma_16x8x16(hi, a0, a1, a2, a3, b_high[chunk], b_high[chunk + 1]);
+      if (!is_tail) mma_16x8x16(lo, a0, a1, a2, a3, b_low[chunk], b_low[chunk + 1]);
+    }
+  }
+
+  __shared__ float partial[WARPS][MAX_M][ROWS];
+  const int col0 = pair * 2;
+  partial[warp][group_id][col0] = hi[0] + lo[0];
+  partial[warp][group_id][col0 + 1] = hi[1] + lo[1];
+  if constexpr (MAX_M > 8) {
+    partial[warp][group_id + 8][col0] = hi[2] + lo[2];
+    partial[warp][group_id + 8][col0 + 1] = hi[3] + lo[3];
+  }
+  __syncthreads();
+  for (int i = tid; i < M * ROWS; i += WARPS * 32) {
+    const int m = i / ROWS, n = i % ROWS;
+    if (row0 + n < rows) {
+      float sum = partial[0][m][n];
+#pragma unroll
+      for (int w = 1; w < WARPS; ++w) sum += partial[w][m][n];
+      const int col = (is_tail ? N : 0) + row0 + n;
+      out[static_cast<int64_t>(m) * (N + N_tail) + col] = __float2bfloat16(sum);
+    }
+  }
+}
+
 torch::Tensor q8g32_packed5_gemv_with_bf16_tail(
     torch::Tensor x, torch::Tensor q5, torch::Tensor sz, torch::Tensor w_tail) {
   const int M = x.size(0), K = x.size(1), N = q5.size(0), N_tail = w_tail.size(0);
-  TORCH_CHECK(M >= 1 && M <= 8, "packed5 gemv supports M<=8");
+  TORCH_CHECK(M >= 1 && (M <= 8 || (M <= 16 && K == 3072)), "packed5 gemv supports M <= 8, or 16 at K = 3072");
   const int N_tot = N + N_tail;
   auto out = torch::empty({M, N_tot}, x.options());
   auto st = at::cuda::getCurrentCUDAStream();
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  launch_q8g32_packedB_tail_dispatch<5>(xp, q5.data_ptr<uint8_t>(),
-                                     reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>()),
-                                     reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>()),
-                                     op, M, N, N_tail, K, N_tot, st);
+  auto* szp = reinterpret_cast<const __half2*>(sz.data_ptr<at::Half>());
+  auto* wp = reinterpret_cast<const __nv_bfloat16*>(w_tail.data_ptr<at::BFloat16>());
+  if (M >= 7 && K == 3072) {
+    const int main_blocks = (N + 7) / 8, blocks = main_blocks + (N_tail + 7) / 8;
+#define GTC(MAX) q8g32_packed5_tc_kernel<MAX><<<blocks, 256, 0, st>>>( \
+    xp, reinterpret_cast<const uint4*>(q5.data_ptr<uint8_t>()), szp, wp, op, M, N, N_tail, main_blocks)
+    if (M <= 8) GTC(8);
+    else GTC(16);
+#undef GTC
+  } else {
+    launch_q8g32_packedB_tail_dispatch<5>(xp, q5.data_ptr<uint8_t>(), szp, wp, op, M, N, N_tail, K, N_tot, st);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

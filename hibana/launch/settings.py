@@ -87,8 +87,8 @@ TARGET_SETTINGS = {
     **{name: registry.settings(name).DEFAULTS for name in registry.ENGINES},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
-# formats on GDN and Mamba-2, Mamba-2's FP16 with stochastic rounding, and FP32 on GDP.
-SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4"), "gdp": ("fp32",)}
+# formats on GDN and Mamba-2, and FP16 with stochastic rounding on Mamba-2 and in GDP's v1 engine.
+SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4"), "gdp": ("fp32", "fp16_sr")}
 
 # The serving profiles: the default of every speed/fidelity knob a setting does not fix.
 #   exact     the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)
@@ -723,7 +723,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     # (model/qwen4/config.py), and Flash-Next's does not fit beside its experts on one Spark
     _check(values.get("HIBANA_PLE_RESIDENT") != "1" or tp > 1 or name == "qwen4",
            "HIBANA_PLE_RESIDENT=1 holds the whole PLE table on one Spark for Qwen4 only")
-    ssm_states = SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
+    ssm_states = ("fp32",) if name == "nemochonk" and not v1 else SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
     ssm_choices = ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1] if len(ssm_states) > 1 else ssm_states[0]
     _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ssm_choices)
     _check(values.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16") in ("bf16", "fp8", "w3"), "HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3")

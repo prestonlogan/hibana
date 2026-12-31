@@ -120,16 +120,23 @@ The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/laun
 ([hibana/v1/models/nemochonk](../hibana/v1/models/nemochonk/PORTS.md)) instead of the shared one described above. It serves one
 profile, `matched`, and refuses the shared engine's trunk, 3-bit, expert-sharing and relaxed-acceptance settings.
 
-- **Weights.** Prompt chunks read the published formats. Steps of up to 8 rows a layer read smaller copies made at load:
+- **Weights.** Prompt chunks read the published formats. Steps of a few rows a layer read smaller copies made at load:
   lossless ones, 8-bit groups with their own range for the recurrent projections, and a 2-bit first pass of the output
   head. That pass picks 256 tokens per row, their logits come from the BF16 rows, and every other token has probability
   0, so a sampling law that would keep more than 256 tokens is cut there. The output is
   close to the published weights' and not equal bit for bit, and a prompt row and a written row of the same text differ
   slightly.
 - **Smaller copies (optional).** `HIBANA_NEMOCHONK_REQUANT_DIR` names a directory with `gdp5.safetensors` (5-bit GPTQ
-  recurrent projections) and `mxfp6.safetensors` (6-bit GPTQ feed-forward projections). They are read by the steps of up
-  to 8 rows in place of the 8-bit ones.
-- **Drafts.** The MTP layer drafts 3 tokens for one request, 2 for two or three and 1 above that, at most 2 once a request
+  recurrent projections) and `mxfp6.safetensors` (6-bit GPTQ feed-forward and, in newer files, attention projections). The
+  steps of up to 16 and 8 rows read them in place of the 8-bit ones; a matrix a file has no copy of keeps its 8-bit one.
+  Both files are assets of the
+  [v1.5.0 release](https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark/releases/tag/v1.5.0), under the
+  model's license.
+- **Recurrent state.** A slot's state is FP16 (`HIBANA_SSM_STATE=fp16_sr`), each store rounded up or down at random in
+  proportion so small updates survive on average; equal states round alike, so a repeated prompt leaves the same one.
+  Prompts compute in FP32. A round verifies from the committed state and then replays the accepted rows
+  (`HIBANA_VERIFY_STATE=reconstruct`).
+- **Drafts.** The MTP layer drafts 3 tokens for one request and 1 for more, at most 2 once a request
   passes 8,192 tokens; a single sampled request stops earlier when its drafts' joint probability falls. A single request that repeats its own text gets 8
   copied tokens instead. `HIBANA_SPEC_DEPTHS` replaces the depths; every draft is accepted by the exact rule.
 

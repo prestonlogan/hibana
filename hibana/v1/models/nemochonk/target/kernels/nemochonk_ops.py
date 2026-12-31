@@ -1,5 +1,5 @@
 """Small fused steps (csrc/nemochonk_ops.cu): the residual stream's norms, the activation, the output head's rescoring,
-the drafter's attention and the commit of a verified block's recurrent state."""
+the drafter's attention and a verified block's convolution."""
 
 from __future__ import annotations
 
@@ -38,6 +38,12 @@ def mqa_decode(q, k_cache, v_cache, kv_pages, kv_lens, part_o, part_m, part_l, s
     return module().mqa_decode(q, k_cache, v_cache, kv_pages, kv_lens, part_o, part_m, part_l, float(scale))
 
 
-def gdp_commit_states(ssm_dst, ssm_src, conv_dst, conv_src, meta, any_ssm: bool):
-    """Each `meta` row (request, slot, last kept row, copy the recurrent state): the verified state to its slot."""
-    return module().gdp_commit_states(ssm_dst, ssm_src, conv_dst, conv_src, meta, bool(any_ssm))
+def verify_convolve(x: torch.Tensor, states: torch.Tensor, weight: torch.Tensor, slots: torch.Tensor, windows: torch.Tensor) -> torch.Tensor:
+    """The causal convolution and SiLU of the same number of rows a slot, from states that stay as they are; the window
+    after each row goes to `windows` [slots, steps, channels, 3]."""
+    return module().verify_convolve(x.contiguous(), states, weight, slots, windows)
+
+
+def gdp_commit_conv(states: torch.Tensor, windows: torch.Tensor, slots: torch.Tensor, counts: torch.Tensor) -> None:
+    """Every layer's convolution window after each slot's first `counts` verified rows."""
+    module().gdp_commit_conv(states, windows, slots, counts)
