@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
 
 from hibana.engine import graph_set
 from hibana.engine.context import ForwardContext
+from hibana.engine.rejection import compact_argmax
 import dataclasses
 
 from hibana.engine.graphs import capture_sizes, check_context_capacity, graph_variants
@@ -38,6 +40,10 @@ def _verify_attention(ex, st: dict, b: int, rows: int):
     from hibana.kernels.verify_attn_cuda import verify_splits
     splits = verify_splits(b, pool.num_kv_heads, torch.cuda.get_device_properties(ex.device).multi_processor_count)
     return st["qo_indptr"], st["kv_indptr"], st["kv_indices"], splits
+
+
+def compact_head_verify_enabled() -> bool:
+    return os.environ.get("HIBANA_NEMOCHONK_COMPACT_HEAD_VERIFY", "0") == "1"
 
 
 class VerifyGraphs:
@@ -117,6 +123,16 @@ class VerifyGraphs:
         self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, flat,
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 
+    def _head(self, norm: torch.Tensor):
+        head = getattr(self.ex.model, "lm_head", None)
+        if (compact_head_verify_enabled() and getattr(head, "head_stage1_w2", None) is not None
+                and head.q8asym is None and 0 < head.head_stage1_r <= 512
+                and norm.is_cuda and norm.dtype == torch.bfloat16 and 0 < norm.shape[0] <= 16):
+            ids, vals = head.forward_compact(norm)
+            return (ids, vals), compact_argmax(ids, vals)
+        logits = self.ex.model.logits(norm)
+        return logits, logits.argmax(-1)
+
     def capture(self, log=None) -> None:
         for b in self.sizes:
             st = self._static(b)
@@ -125,15 +141,13 @@ class VerifyGraphs:
             self._plan(st, [torch.zeros(self.s_len + 1, dtype=torch.int32, device=self.device) for _ in range(b)])
 
             def warm():
-                self.ex.model.logits(self.ex.model.forward(st["tokens"], st["ctx"])["norm"]).argmax(-1)
+                self._head(self.ex.model.forward(st["tokens"], st["ctx"])["norm"])
 
             def body():
                 out = self.ex.model.forward(st["tokens"], st["ctx"])
                 st["norm"] = out["norm"]
                 st["features"] = out.get("features")
-                logits = self.ex.model.logits(out["norm"])
-                st["argmax"] = logits.argmax(-1)
-                st["logits"] = logits  # materialized by the graph anyway; traces read the target's top-k from it
+                st["logits"], st["argmax"] = self._head(out["norm"])
             self._graphs[b, "dense"] = graph_set.capture(self._pool, body, warmup=warm)
             if "selecting" in self.variants:  # the selecting variant writes the same outputs (device acceptance reads them)
                 self._graphs[b, "selecting"] = graph_set.capture(self._pool, lambda: self._sparse_body(st))
@@ -148,18 +162,23 @@ class VerifyGraphs:
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
-        logits = self.ex.model.logits(out["norm"])
-        st["logits"].copy_(logits)
-        st["argmax"].copy_(logits.argmax(-1))
+        logits, argmax = self._head(out["norm"])
+        if isinstance(logits, tuple):
+            for dst, src in zip(st["logits"], logits):
+                dst.copy_(src)
+        else:
+            st["logits"].copy_(logits)
+        st["argmax"].copy_(argmax)
 
     def pick(self, b: int) -> int:
         return graph_set.pick(self.sizes, b)
 
-    def run(self, tokens: torch.Tensor, positions: torch.Tensor, pages: torch.Tensor, slots: torch.Tensor, kv_all: list[torch.Tensor], *, sampled=False,
+    def run(self, tokens: torch.Tensor, positions: torch.Tensor, pages: torch.Tensor, slots: torch.Tensor, kv_all: list[torch.Tensor], *, sampled=False, full_logits=False,
             side=None, variant: str = "dense", rope_positions: torch.Tensor | None = None):
         """Returns (norm rows [b*s, H], argmax or logits [b*s(, V)], ctx, features,
         logits [b*s, V]) for the real rows; padded rows use slot 0, attend to page 0 and write the pool's padding pages.
-        The logits view is overwritten by the next replay. `side` is (requests,
+        A compact head returns (ids, values) [b*s, R] unless `full_logits` is requested.
+        Views are overwritten by the next replay. `side` is (requests,
         drafts, seqs, draft columns or None) for the model's side inputs; `variant` the graph to replay
         ("selecting": some row past Flash-Next's indexer budget)."""
         b = slots.shape[0]
@@ -190,7 +209,17 @@ class VerifyGraphs:
         layers = {lid: value[:n] for lid, value in st["features"].items()} if st["features"] else None
         if layers is not None and variant == "selecting" and st.get("selecting_queries") is not None:
             layers["queries"] = st["selecting_queries"][:n]
-        return st["norm"][:n], st["logits" if sampled else "argmax"][:n], st["ctx"], layers, st["logits"][:n]
+        logits = st["logits"]
+        if isinstance(logits, tuple):
+            ids, vals = (t[:n] for t in logits)
+            if full_logits:
+                vocab = self.ex.model.lm_head.out_features
+                logits = vals.new_full((n, vocab), float("-inf")).scatter_(1, ids, vals)
+            else:
+                logits = (ids, vals)
+        else:
+            logits = logits[:n]
+        return st["norm"][:n], logits if sampled else st["argmax"][:n], st["ctx"], layers, logits
 
 
 class RaggedVerifyGraphs:

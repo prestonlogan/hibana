@@ -22,6 +22,7 @@ from hibana.distributed import all_reduce_max, all_reduce_min, get_tp_info
 from hibana.engine import graph_set, sampling_rng, startup_cache
 from hibana.engine.rejection import Proposal, distribution, verify_batch, verify_rows
 from hibana.engine.sampler import request_logprobs
+from hibana.engine.spec_graphs import compact_head_verify_enabled
 from hibana.engine import accept_graphs
 from hibana.engine.accept_graphs import AcceptGraphs
 
@@ -538,8 +539,11 @@ class SpecDecoder:
         variant = self.ex.variant(seqs)
         graphs = self.width_graphs.get(k, self.verify_graphs)
         if self.ex.use_graphs and graphs is not None and variant in graphs.variants:
+            full_logits = compact_head_verify_enabled() and any(
+                r.grammar is not None or r.params.logprobs for r in batch.requests
+            )
             norm_rows, z_flat, ctx, layers, logits = graphs.run(batch.tokens, batch.positions, batch.pages,
-                                                               batch.slots, batch.kv_pages, sampled=batch.sampled,
+                                                               batch.slots, batch.kv_pages, sampled=batch.sampled, full_logits=full_logits,
                                                                rope_positions=batch.rope_positions,
                                                                side=(batch.requests, batch.proposal.tokens, seqs, batch.proposal.columns), variant=variant)
             if self._constrain(batch, logits) and not batch.sampled:
@@ -550,7 +554,7 @@ class SpecDecoder:
             if early is not None:  # HiDraft: pick while the launched forward's later layers still run
                 early(batch.requests, batch.kv_pages, layers, s_len, self.waiting)
             accept = getattr(graphs, "accept", None)
-            if accept is not None and self.device_accept and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
+            if accept is not None and self.device_accept and accept.has_bucket(b_sz) and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
                                                               else accept.eligible(batch.requests)):
                 if self.timing:
                     torch.cuda.synchronize()
@@ -558,7 +562,10 @@ class SpecDecoder:
                     return  # else a sampled law wider than its candidates: the host path below
             norm = norm_rows.view(b_sz, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
             layers = {lid: value.view(b_sz, s_len, -1).clone() for lid, value in layers.items()} if layers else None
-            z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len).clone()
+            if batch.sampled and isinstance(z_flat, tuple):
+                z = tuple(t.view(b_sz, s_len, -1) for t in z_flat)
+            else:
+                z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len).clone()
             relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                         self._cells(b_sz, s_len, k))
             self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed, logits=logits)
@@ -599,7 +606,13 @@ class SpecDecoder:
             host[0, i] = float(r.params.accept_top_k)
             host[1, i] = float(r.params.accept_margin)
         thresholds = host[:, :b_sz].to(self.device, non_blocking=True)
-        if logits.is_cuda:  # one pass over each row (kernels/relaxed_rank.py)
+        if isinstance(logits, tuple):
+            ids, vals = (t[cells.clamp_min(0)] for t in logits)
+            vals = vals.float()
+            ly = vals.masked_fill(ids != y.unsqueeze(-1), float("-inf")).amax(-1)
+            above = (vals > ly.unsqueeze(-1)).sum(-1)
+            gap = (vals.amax(-1) - ly).masked_fill(cells < 0, float("inf"))
+        elif logits.is_cuda:  # one pass over each row (kernels/relaxed_rank.py)
             from hibana.kernels.relaxed_rank import rank_gap
             above, gap = (t.view(b_sz, k) for t in rank_gap(logits, cells.reshape(-1), y.reshape(-1)))
         else:
@@ -675,7 +688,7 @@ class SpecDecoder:
     def _accept_batch(self, batch, z, features, relaxed=None, logits=None):
         self._accept(batch.requests, batch.proposal.tokens, z, features, batch.started, batch.prepared,
                      proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
-                     logits=logits, width=batch.proposal.tokens.shape[1] + 1)
+                     logits=None if isinstance(logits, tuple) else logits, width=batch.proposal.tokens.shape[1] + 1)
 
     def _accept(self, reqs, y, z, features: VerifiedFeatures, t0, t1, *, proposal=None, relaxed=None, confidence=None,
                 limits=None, logits=None, width=None, row_map=None) -> None:
@@ -714,9 +727,12 @@ class SpecDecoder:
             # laws wider than the candidates, verify row by row (`verify_rows`).
             acc_rows, corr_rows, target_rows, flag_rows = [], [], [], []
             batched = None
-            if (proposal.probabilities is None) == (proposal.support is None):  # point masses, or a sparse law on its support
-                batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities, proposal.support,
-                                       rng=[[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))])
+            if isinstance(z, tuple) or (proposal.probabilities is None) == (proposal.support is None):
+                rng = [[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))]
+                batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities,
+                                       proposal.support, rng=rng,
+                                       vocab=ex.model.lm_head.out_features if isinstance(z, tuple) else None,
+                                       on_wait=self.waiting if isinstance(z, tuple) else None)
             if batched is not None:
                 acc_b, corr_b, flags_b, argmax_b = batched
                 # sampled rows carry only their correction at index a (-1 elsewhere); greedy rows every argmax, for traces
@@ -743,8 +759,11 @@ class SpecDecoder:
                     corr_rows.append(c_t)
                     flag_rows.append(rx_t.to(torch.int64))
                     target_rows.append(torch.full((s_len,), -1, dtype=y.dtype, device=y.device).index_put_((a_t.reshape(1),), c_t.reshape(1)))
-            packed = torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
-                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1).tolist()
+            packet = torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
+                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1)
+            if compact_head_verify_enabled():
+                self.waiting()
+            packed = packet.tolist()
             y_l = [row[:k] for row in packed]
             acc = [row[k] for row in packed]
             # Sampled rows carry only their correction at index a (-1 elsewhere).

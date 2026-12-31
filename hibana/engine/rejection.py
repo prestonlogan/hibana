@@ -278,7 +278,58 @@ def candidate_laws(logits, params):
     return law / law.sum(-1, keepdim=True), index
 
 
-def verify_batch(tokens, logits, params, generators, q=None, support=None, rng=None):
+def minp_only(params):
+    return all(not p.greedy and not p.relaxed and p.min_p > 0.0 and p.top_k <= 0 and p.top_p >= 1.0
+               for p in params)
+
+
+def compact_argmax(ids: torch.Tensor, vals: torch.Tensor) -> torch.Tensor:
+    # Dense argmax breaks equal BF16 scores in favor of the lowest token id.
+    return ids.masked_fill(vals != vals.amax(-1, keepdim=True), torch.iinfo(ids.dtype).max).amin(-1)
+
+
+def _compact_laws(ids, vals, params, vocab, try_collector):
+    """The sampling law over a complete shortlist. Every other vocabulary logit is -inf."""
+    r = vals.shape[-1]
+    values, order = vals.sort(dim=-1, descending=True)
+    ids = ids.gather(-1, order)
+    settings = [
+        [max(p.temperature, 1e-6) if try_collector or p.greedy else p.temperature,
+         min(p.top_k, r) if 0 < p.top_k < vocab else r,
+         p.top_p, math.log(p.min_p) if not p.greedy and p.min_p > 0 else -math.inf]
+        for p in params
+    ]
+    rows = _rows("compact_laws", settings, vals.device)[:, None, :]
+    tempered = values.float() / rows[..., 0:1]
+    kth = tempered.gather(-1, (rows[..., 1:2].long() - 1).expand(*tempered.shape[:-1], 1))
+    keep = tempered >= tempered[..., :1] + rows[..., 3:4]
+    if try_collector and all(p.greedy or (p.min_p > 0 and p.top_p >= 1.0) for p in params):
+        # Match the dense min-p collector when its 128 slots suffice. Its
+        # comparison takes place before the temperature division.
+        delta = _rows("minp_d", [[t * mp if not p.greedy else 0.0] for p, (t, _, _, mp)
+                                 in zip(params, settings)], vals.device)[:, None, :]
+        raw = values.float()
+        in_minp = raw >= raw[..., :1].clamp_min(-1e30) + delta
+        use_collector = (in_minp.sum(-1) <= 128).all()
+        keep = torch.where(use_collector, in_minp, keep)
+    probs = tempered.masked_fill(~(keep & (tempered >= kth)), float("-inf")).softmax(-1)
+    top_p = rows[..., 2:3]
+    nucleus = (probs.cumsum(-1) - probs < top_p) | (top_p >= 1.0)
+    probs = probs.masked_fill(~nucleus, 0)
+    return probs / probs.sum(-1, keepdim=True), ids
+
+
+def _minp_inputs(tokens, params, generators):
+    b, k = tokens.shape
+    dev = tokens.device
+    deltas = _rows("minp_d", [[max(p.temperature, 1e-6) * math.log(p.min_p)] for p in params], dev)
+    deltas = deltas.expand(b, k + 1).reshape(-1).contiguous()
+    temps = _rows("minp_t1", [[max(p.temperature, 1e-6)] for p in params], dev).reshape(b).contiguous()
+    u = torch.stack([torch.rand(k + 1, device=dev, generator=g) for g in generators])
+    return deltas, u, temps
+
+
+def verify_batch(tokens, logits, params, generators, q=None, support=None, rng=None, *, vocab=None, on_wait=None):
     """Rejection sampling for a sampled batch on each row's candidates.
 
     tokens [B, k] drafts, logits [B, k + 1, V] (the verify output), one SamplingParams and generator per row, and
@@ -296,39 +347,62 @@ def verify_batch(tokens, logits, params, generators, q=None, support=None, rng=N
     With `rng` ([seed, offset] per row, engine/sampling_rng.py) on CUDA, rows that set top_k run in one fused
     kernel (kernels/sampled_verify.py) with Philox uniforms instead of the generators.
 
+    With vocab set, logits may be the compact pair (ids, BF16 values) [B, k + 1, R].
+
     Returns device tensors (accepted [B], correction [B], relaxed-only flags [B, k], argmax [B, k + 1] or
     None), or None when `candidate_laws` does: the caller then takes the per-row path."""
     b, k = tokens.shape
-    dev = logits.device
-    v = logits.shape[-1]
-    if rng is not None and logits.is_cuda and all(p.greedy or 0 < p.top_k < v for p in params):
-        fused = _verify_fused(tokens, logits, params, rng, q, support)
-        if fused is not None:
-            return fused
-    if (logits.is_cuda and logits.dtype == torch.bfloat16 and (v % 8 == 0)
-            and all((not p.greedy) and (not p.relaxed) and p.min_p > 0.0 and p.top_k <= 0 and p.top_p >= 1.0 for p in params)):
-        from hibana.kernels import nemochonk_ops
-        deltas = _rows("minp_d", [[max(p.temperature, 1e-6) * math.log(p.min_p)] for p in params], dev).expand(b, k + 1).reshape(-1).contiguous()
-        temps = _rows("minp_t1", [[max(p.temperature, 1e-6)] for p in params], dev).reshape(b).contiguous()
-        u = torch.stack([torch.rand(k + 1, device=dev, generator=g) for g in generators])
-        acc_f, corr_f, ovf = nemochonk_ops.minp_verify(logits, deltas, tokens, q, support, u, temps)
-        if int(ovf.item()) == 0:
-            return acc_f, corr_f, torch.zeros((b, k), dtype=torch.bool, device=dev), None
-    laws = candidate_laws(logits, params)
-    if laws is None:
-        return None
-    law, index = laws
-    c = law.shape[-1]
+    compact = isinstance(logits, tuple)
     any_greedy = any(p.greedy for p in params)
-    argmax = logits.argmax(-1) if any_greedy else None  # greedy rows: the same argmax as the greedy path
+    sparse_law = q is None or support is not None
+    if compact:
+        ids, vals = logits
+        dev = vals.device
+        if sparse_law and minp_only(params):
+            from hibana.kernels import nemochonk_ops
+
+            deltas, u, temps = _minp_inputs(tokens, params, generators)
+            acc, corr = nemochonk_ops.minp_verify_compact(vals, ids, deltas, tokens, q, support, u, temps)
+            return acc, corr, torch.zeros_like(tokens, dtype=torch.bool), None
+        if sparse_law and rng is not None and all(p.greedy or 0 < p.top_k < vocab for p in params):
+            c = min(vocab, max((p.top_k for p in params if not p.greedy), default=1) + 64)
+            fused = _verify_fused(tokens, logits, params, rng, q, support, candidates=c, on_wait=on_wait)
+            if fused is not None:
+                return fused
+        law, index = _compact_laws(ids, vals, params, vocab, try_collector=sparse_law)
+        argmax = compact_argmax(ids, vals) if any_greedy else None
+    else:
+        dev = logits.device
+        v = logits.shape[-1]
+        if rng is not None and logits.is_cuda and all(p.greedy or 0 < p.top_k < v for p in params):
+            fused = _verify_fused(tokens, logits, params, rng, q, support)
+            if fused is not None:
+                return fused
+        if logits.is_cuda and logits.dtype == torch.bfloat16 and (v % 8 == 0) and minp_only(params):
+            from hibana.kernels import nemochonk_ops
+
+            deltas, u, temps = _minp_inputs(tokens, params, generators)
+            acc_f, corr_f, ovf = nemochonk_ops.minp_verify(logits, deltas, tokens, q, support, u, temps)
+            if int(ovf.item()) == 0:
+                return acc_f, corr_f, torch.zeros((b, k), dtype=torch.bool, device=dev), None
+        laws = candidate_laws(logits, params)
+        if laws is None:
+            return None
+        law, index = laws
+        argmax = logits.argmax(-1) if any_greedy else None
+    c = law.shape[-1]
     p_y = (law[:, :k] * (index[:, :k] == tokens.unsqueeze(-1))).sum(-1)
     if q is None:  # point masses: the threshold is p_j[y_j], and q_j at p's candidates is 1 at y_j only
         threshold = p_y
         q_at = None
+    elif support is None:
+        q_y = q.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+        q_at = q.gather(-1, index[:, :k])
     else:
         q_y = (q * (support == tokens.unsqueeze(-1))).sum(-1)
-        threshold = torch.where(q_y > 0, (p_y / q_y.clamp_min(1e-30)).clamp_max(1), torch.zeros_like(p_y))
         q_at = (q.unsqueeze(-2) * (index[:, :k].unsqueeze(-1) == support.unsqueeze(-2))).sum(-1)  # q_j at p's candidates [B, k, C]
+    if q is not None:
+        threshold = torch.where(q_y > 0, (p_y / q_y.clamp_min(1e-30)).clamp_max(1), torch.zeros_like(p_y))
     u = torch.stack([torch.rand(k + 1, device=dev, generator=g) for g in generators])  # [B, k + 1]
     exact = u[:, :k] < threshold
     ok = exact
@@ -416,26 +490,41 @@ def gate_slots(p):
     return (float(gate[0]) if gate else 0.0, p.soft_scale, gate[1] if gate else 0.0, 0.0)
 
 
-def _verify_fused(tokens, logits, params, rng, q, support):
+def _verify_fused(tokens, logits, params, rng, q, support, candidates=None, on_wait=None):
     """verify_batch through kernels/sampled_verify.py: one vocabulary top-k, then one program per row. None when a
     row's top-k ties run past its candidates (the caller takes the candidate-law path)."""
     from hibana.engine import sampling_rng
     from hibana.kernels.sampled_verify import verify_candidates
     b, k = tokens.shape
-    dev = logits.device
-    c = min(logits.shape[-1], max((p.top_k for p in params if not p.greedy), default=1) + 64)
-    values, index = logits.topk(c, dim=-1)
+    compact = isinstance(logits, tuple)
+    if compact:
+        ids, vals = logits
+        dev = vals.device
+        c = min(candidates, vals.shape[-1])
+        values, order = vals.topk(c, dim=-1)
+        index = ids.gather(-1, order)
+        check_fit = c == candidates
+    else:
+        dev = logits.device
+        c = min(logits.shape[-1], max((p.top_k for p in params if not p.greedy), default=1) + 64)
+        values, index = logits.topk(c, dim=-1)
+        check_fit = True
     row_params = sampling_rng.rows("verify-params", [[1.0, 1, 1.0, 0.0, 0.0, 0, 0, 0] if p.greedy else
-                                                     [max(p.temperature, 1e-6), p.top_k, p.top_p, float(p.relaxed),
+                                                     [max(p.temperature, 1e-6), min(p.top_k, c), p.top_p, float(p.relaxed),
                                                       *gate_slots(p)] for p in params], torch.float32, dev)
     rng_t = sampling_rng.rows("verify-rng", rng, torch.int64, dev)
     accepted, correction, flags, fit = verify_candidates(values, index, tokens, row_params, rng_t, q, support)
     greedy = [p.greedy for p in params]
-    if not bool(fit.bool().logical_or(torch.tensor(greedy, device=dev) if any(greedy) else torch.zeros_like(fit, dtype=torch.bool)).all()):
-        return None
+    if check_fit:
+        greedy_t = torch.tensor(greedy, device=dev) if any(greedy) else torch.zeros_like(fit, dtype=torch.bool)
+        fits = fit.bool().logical_or(greedy_t).all()
+        if on_wait is not None:
+            on_wait()
+        if not bool(fits):
+            return None
     argmax = None
     if any(greedy):  # greedy rows: the exact-match prefix and the argmax after it, as the greedy path
-        argmax = logits.argmax(-1)
+        argmax = compact_argmax(ids, vals) if compact else logits.argmax(-1)
         g = _rows("greedy", [[float(x)] for x in greedy], dev).view(b) > 0
         g_acc = torch.cumprod((tokens == argmax[:, :k]).to(torch.int64), dim=1).sum(1)
         accepted = torch.where(g, g_acc, accepted)

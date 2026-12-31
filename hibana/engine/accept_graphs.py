@@ -73,6 +73,9 @@ class AcceptGraphs:
         p = spec.proposer
         return spec.replay is not None and spec.device.type == "cuda" and p.requirements.capabilities.device_feedback
 
+    def has_bucket(self, batch: int) -> bool:
+        return self.vg.pick(batch) in self._graphs
+
     def eligible(self, requests) -> bool:
         return all(r.params.greedy and (r.params.ignore_eos or len(r.params.stop_token_ids) <= MAX_STOPS) for r in requests)
 
@@ -177,6 +180,8 @@ class AcceptGraphs:
 
     def capture(self, log=None) -> None:
         for b in self.vg.sizes:
+            if isinstance(self.vg._st[b]["logits"], tuple):
+                continue  # These buckets use the host accept path, which consumes the shortlist.
             st = self._static(b)
             self._st[b] = st
             self._graphs[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st))

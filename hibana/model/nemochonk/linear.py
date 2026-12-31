@@ -425,6 +425,16 @@ class Bf16Linear:
     def dequantize(self) -> torch.Tensor:
         return self.weight.float()
 
+    def forward_compact(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The w2 shortlist's token ids and BF16 rescored logits for a small verify batch."""
+        from hibana.kernels import w3, nemochonk_ops
+
+        k = self.head_stage1_w2.in_features
+        stage1 = w3.w3_linear(flat[:, :k].contiguous(), self.head_stage1_w2)
+        cand = stage1.topk(self.head_stage1_r, dim=-1).indices
+        exact = nemochonk_ops.bf16_gather_dot(flat, self.weight, cand).to(flat.dtype)
+        return cand, exact
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
         rows = flat.shape[0]
@@ -432,14 +442,9 @@ class Bf16Linear:
             from hibana.kernels import q8g32_asym as q8asym_mod
             return q8asym_mod.gemv(flat, self.q8asym).reshape(*x.shape[:-1], self.out_features)
         if self.head_stage1_w2 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
-            from hibana.kernels import w3 as _w3_mod, nemochonk_ops
-            _d = self.head_stage1_w2.in_features
-            _flat_s1 = flat[:, :_d].contiguous() if _d < self.in_features else flat.contiguous()
-            part = _w3_mod.w3_linear(_flat_s1, self.head_stage1_w2)
-            cand = part.topk(self.head_stage1_r, dim=-1).indices
-            exact = nemochonk_ops.bf16_gather_dot(flat, self.weight, cand)
+            cand, exact = self.forward_compact(flat)
             out = torch.full((rows, self.out_features), float("-inf"), dtype=x.dtype, device=x.device)
-            out.scatter_(1, cand, exact.to(x.dtype))
+            out.scatter_(1, cand, exact)
             return out.reshape(*x.shape[:-1], self.out_features)
         if self.nf11 is not None and flat.is_cuda and flat.dtype == torch.bfloat16 and 0 < rows <= 16:
             from hibana.kernels import nf11 as nf11_mod

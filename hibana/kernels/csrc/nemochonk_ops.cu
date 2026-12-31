@@ -641,6 +641,153 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> minp_verify(
 }
 
 
+// Reduce one value per candidate. Synchronize before reusing warp scratch, including when
+// consecutive reductions (such as max and sum) use the same shared memory.
+template <int THREADS, bool MAX>
+__device__ __forceinline__ float compact_reduce(float v, float* scratch) {
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float other = __shfl_down_sync(0xffffffffu, v, o);
+    v = MAX ? fmaxf(v, other) : v + other;
+  }
+  __syncthreads();
+  if (lane == 0) scratch[threadIdx.x >> 5] = v;
+  __syncthreads();
+  float result = scratch[0];
+#pragma unroll
+  for (int w = 1; w < THREADS / 32; ++w) {
+    result = MAX ? fmaxf(result, scratch[w]) : result + scratch[w];
+  }
+  return result;
+}
+
+template <int THREADS>
+__global__ __launch_bounds__(THREADS) void minp_verify_compact_kernel(
+    const __nv_bfloat16* __restrict__ vals, const int64_t* __restrict__ ids,
+    const float* __restrict__ row_delta, const int64_t* __restrict__ tokens,
+    const float* __restrict__ q, const int64_t* __restrict__ support,
+    const float* __restrict__ u_rand, const float* __restrict__ temps,
+    int64_t* __restrict__ out_acc, int64_t* __restrict__ out_corr,
+    int k, int R, int W) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int row0 = b * (k + 1);
+  const float inv_t = 1.0f / temps[b];
+  __shared__ float scratch[THREADS / 32];
+  __shared__ bool accepted;
+
+  int a = 0;
+  int64_t cid = -1;
+  float p = 0.f;
+  for (; a <= k; ++a) {
+    const int r = row0 + a;
+    const int64_t i = (int64_t)r * R + tid;
+    const float v = tid < R ? __bfloat162float(vals[i]) : -INFINITY;
+    cid = tid < R ? ids[i] : -1;
+    const float max_logit = compact_reduce<THREADS, true>(v, scratch);
+    const float thr = fmaxf(max_logit, -1e30f) + row_delta[r];
+    const float x = __fmul_rn(v, inv_t);
+    const float m = __fmul_rn(max_logit, inv_t);
+    const float ex = isfinite(x) && v >= thr ? expf(x - m) : 0.f;
+    const float z = compact_reduce<THREADS, false>(ex, scratch);
+    p = z > 0.f ? ex / z : 0.f;
+    if (a == k) break;
+
+    const int64_t tok = tokens[(int64_t)b * k + a];
+    const float py = compact_reduce<THREADS, false>(cid == tok ? p : 0.f, scratch);
+    float qy = 1.f;
+    if (q != nullptr) {
+      const int64_t base = ((int64_t)b * k + a) * W;
+      float qy_part = 0.f;
+      for (int w = tid; w < W; w += THREADS) {
+        if (support[base + w] == tok) qy_part += q[base + w];
+      }
+      qy = compact_reduce<THREADS, false>(qy_part, scratch);
+    }
+    if (tid == 0) {
+      const float accept_p = qy > 0.f ? fminf(1.f, py / fmaxf(qy, 1e-30f)) : 0.f;
+      accepted = u_rand[r] < accept_p;
+    }
+    __syncthreads();
+    if (!accepted) break;
+  }
+
+  float sel = p;
+  if (a < k && p > 0.f) {
+    if (q == nullptr) {
+      if (cid == tokens[(int64_t)b * k + a]) sel = 0.f;
+    } else {
+      const int64_t base = ((int64_t)b * k + a) * W;
+      float q_at = 0.f;
+      for (int w = 0; w < W; ++w) {
+        if (support[base + w] == cid) q_at += q[base + w];
+      }
+      sel = fmaxf(p - q_at, 0.f);
+    }
+  }
+  const float mass = compact_reduce<THREADS, false>(sel, scratch);
+  __shared__ float cdf[THREADS];
+  __shared__ int64_t candidates[THREADS];
+  cdf[tid] = mass > 0.f ? sel : p;
+  candidates[tid] = cid;
+  __syncthreads();
+  if (tid == 0) {
+    float run = 0.f;
+    int pick = 0;
+    for (int i = 0; i < R; ++i) {
+      if (cdf[i] > 0.f) pick = i;
+      run += cdf[i];
+      cdf[i] = run;
+    }
+    const float target = u_rand[row0 + k] * run;
+    for (int i = 0; i < R; ++i) {
+      if (cdf[i] > target) { pick = i; break; }
+    }
+    out_acc[b] = a;
+    out_corr[b] = run > 0.f ? candidates[pick] : 0;
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor> minp_verify_compact(
+    torch::Tensor vals, torch::Tensor ids, torch::Tensor row_delta, torch::Tensor tokens,
+    c10::optional<torch::Tensor> q_opt, c10::optional<torch::Tensor> sup_opt,
+    torch::Tensor u_rand, torch::Tensor temps) {
+  TORCH_CHECK(vals.dim() == 3 && vals.sizes() == ids.sizes(), "expected matching [B, s_len, R] candidates");
+  const int B = vals.size(0), s_len = vals.size(1), R = vals.size(2);
+  const int k = s_len - 1;
+  TORCH_CHECK(B > 0 && s_len > 0 && R > 0 && R <= 512, "invalid compact candidate dimensions");
+  TORCH_CHECK(tokens.dim() == 2 && tokens.size(0) == B && tokens.size(1) == k &&
+              row_delta.numel() == B * s_len && u_rand.numel() == B * s_len && temps.numel() == B,
+              "invalid compact verification inputs");
+  TORCH_CHECK(q_opt.has_value() == sup_opt.has_value(), "q and support must be supplied together");
+  if (q_opt) {
+    TORCH_CHECK(q_opt->dim() == 3 && q_opt->size(0) == B && q_opt->size(1) == k &&
+                q_opt->sizes() == sup_opt->sizes(), "expected matching [B, k, W] draft laws");
+  }
+  auto opts = vals.options().dtype(torch::kInt64);
+  auto out_acc = torch::empty({B}, opts);
+  auto out_corr = torch::empty({B}, opts);
+  const auto* vp = reinterpret_cast<const __nv_bfloat16*>(vals.data_ptr<at::BFloat16>());
+  const auto* ip = ids.data_ptr<int64_t>();
+  const auto* delta = row_delta.data_ptr<float>();
+  const auto* tok = tokens.data_ptr<int64_t>();
+  const auto* qp = q_opt ? q_opt->data_ptr<float>() : nullptr;
+  const auto* sp = sup_opt ? sup_opt->data_ptr<int64_t>() : nullptr;
+  const auto* u = u_rand.data_ptr<float>();
+  const auto* t = temps.data_ptr<float>();
+  auto* acc = out_acc.data_ptr<int64_t>();
+  auto* corr = out_corr.data_ptr<int64_t>();
+  const int W = q_opt ? q_opt->size(2) : 0;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  if (R <= 256) {
+    minp_verify_compact_kernel<256><<<B, 256, 0, stream>>>(vp, ip, delta, tok, qp, sp, u, t, acc, corr, k, R, W);
+  } else {
+    minp_verify_compact_kernel<512><<<B, 512, 0, stream>>>(vp, ip, delta, tok, qp, sp, u, t, acc, corr, k, R, W);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out_acc, out_corr};
+}
+
 constexpr int MQA_SK = 8;
 
 __global__ __launch_bounds__(256) void mqa_splitkv_p1_kernel(
@@ -809,6 +956,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bf16_gather_dot", &bf16_gather_dot);
   m.def("minp_candidates", &minp_candidates);
   m.def("minp_verify", &minp_verify);
+  m.def("minp_verify_compact", &minp_verify_compact);
   m.def("mqa_decode_sk8", &mqa_decode_sk8);
   m.def("gdp_commit_states", &gdp_commit_states);
   m.def("wide_write_read_rms", &wide_write_read_rms_cuda);
