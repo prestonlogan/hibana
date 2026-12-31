@@ -36,10 +36,12 @@ def sparse_col(x: torch.Tensor, w_col: torch.Tensor, s_col: torch.Tensor) -> tor
 
 
 def gemv6(x: torch.Tensor, p6: torch.Tensor, p6_exp: torch.Tensor) -> torch.Tensor:
+    """Packed-6 dense GEMV for 1 to 12 input rows."""
     return module().mxfp6_gemv(x.contiguous(), p6, p6_exp)
 
 
 def gemv6_relu2(x: torch.Tensor, p6: torch.Tensor, p6_exp: torch.Tensor, clamp_scale: float) -> torch.Tensor:
+    """Packed-6 dense GEMV with fused clamped ReLU squared for 1 to 12 input rows."""
     return module().mxfp6_gemv_relu2(x.contiguous(), p6, p6_exp, float(clamp_scale))
 
 

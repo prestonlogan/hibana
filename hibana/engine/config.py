@@ -144,6 +144,7 @@ class EngineConfig:
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     nemochonk_moe_down_smem: bool = False   # HIBANA_NEMOCHONK_MOE_DOWN_SMEM: stage sparse MXFP4 down splits in shared memory
+    nemochonk_mxfp6_multi: bool = False       # HIBANA_NEMOCHONK_MXFP6_MULTI: NemoChonk scalar dense MXFP6 decode for 9-12 rows on layers with packed-6 copies
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
     vision_max_pixels: int = 16_777_216       # HIBANA_VISION_MAX_PIXELS: the Qwen targets' resize cap per image (16,384 tokens)
     # --- speculation
@@ -265,6 +266,7 @@ class EngineConfig:
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             bolt_experts=_str(e, "HIBANA_BOLT_EXPERTS", "b12x"),
             nemochonk_moe_down_smem=_flag(e, "HIBANA_NEMOCHONK_MOE_DOWN_SMEM"),
+            nemochonk_mxfp6_multi=_flag(e, "HIBANA_NEMOCHONK_MXFP6_MULTI"),
             vision=_flag(e, "HIBANA_VISION"),
             vision_max_pixels=_positive(e, "HIBANA_VISION_MAX_PIXELS", 16_777_216),
             spec=_str(e, "HIBANA_SPEC"),

@@ -7,6 +7,7 @@ import os
 import torch
 import torch.nn.functional as F
 
+from hibana.engine.config import current
 from hibana.kernels import nf12 as nf12_mod
 from hibana.weights.sharding import REPLICATED, Shard
 
@@ -211,6 +212,7 @@ class MxFp8Linear:
         self.p4: torch.Tensor | None = None          # packed-4 decode copy (HIBANA_NEMOCHONK_4BIT, built from dequantized weights)
         self.sz4: torch.Tensor | None = None
         self._p6_family = ""
+        self._dense6_multi = current().nemochonk_mxfp6_multi
         self._out_features = qweight.shape[0]
         self._in_features = qweight.shape[1]
 
@@ -312,13 +314,19 @@ class MxFp8Linear:
         s = (self.scale.to(torch.int32) << 23).view(torch.float32)
         return (self.qweight.float().view(self.out_features, self.scale.shape[1], -1) * s.unsqueeze(-1)).reshape(self.out_features, self.in_features)
 
+    def _use_dense6_multi(self, rows: int) -> bool:
+        return (
+            9 <= rows <= 12 and self._dense6_multi
+            and self.p6 is not None and self.p4 is None and self.w_col is None and self.p6s is None
+        )
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from b12x.gemm import blockscaled
         flat = x.reshape(-1, x.shape[-1]).contiguous()
         m = flat.shape[0]
         if m == 0:
             return torch.empty((*x.shape[:-1], self.out_features), dtype=x.dtype, device=x.device)
-        if (m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
+        if ((m <= 8 or self._use_dense6_multi(m)) and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
                 and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
             from hibana.kernels import mxfp8_gemv
             if self.p4 is not None:
@@ -346,8 +354,9 @@ class MxFp8Linear:
     def forward_relu2(self, x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1]).contiguous()
         m = flat.shape[0]
-        if (0 < m <= 8 and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
-                and self.qweight is not None and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
+        if (((0 < m <= 8 and self.qweight is not None) or self._use_dense6_multi(m))
+                and flat.is_cuda and flat.dtype == torch.bfloat16 and (self.in_features % 32 == 0)
+                and os.environ.get("HIBANA_NEMOCHONK_CUDA_MXFP8", "1") == "1"):
             from hibana.kernels import mxfp8_gemv
             if self.p4 is not None:
                 from hibana.kernels import q8g32_asym as q8asym_mod

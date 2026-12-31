@@ -539,7 +539,7 @@ torch::Tensor mxfp8_sparse_col(torch::Tensor x, torch::Tensor w_col, torch::Tens
 template <bool RELU2>
 torch::Tensor dispatch_dense6(torch::Tensor x, torch::Tensor w, torch::Tensor s, float cs, float ics) {
   const int M = x.size(0), K = x.size(1), N = w.size(0);
-  TORCH_CHECK(M >= 1 && M <= 8, "mxfp6_gemv supports 1 <= M <= 8");
+  TORCH_CHECK(M >= 1 && M <= 12, "mxfp6_gemv supports 1 <= M <= 12");
   TORCH_CHECK((K % 32) == 0 && w.size(1) == (K / 32) * 24, "mxfp6_gemv packed width mismatch");
   auto out = torch::empty({M, N}, x.options());
   auto st = at::cuda::getCurrentCUDAStream();
@@ -547,18 +547,20 @@ torch::Tensor dispatch_dense6(torch::Tensor x, torch::Tensor w, torch::Tensor s,
   auto* wp = w.data_ptr<uint8_t>();
   auto* sp = s.data_ptr<uint8_t>();
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  constexpr int RPB = 2;
-  const dim3 grid((N + RPB - 1) / RPB);
   const bool use_sp3 = ((K % 1536) == 0) && ((K % 2048) != 0);
-#define LAUNCH6(MM) do { \
+#define LAUNCH6(MM, RPB) do { \
+  const dim3 grid((N + RPB - 1) / RPB); \
   if (use_sp3) mxfp6_gemv_kernel<MM, 3, RPB, RELU2><<<grid, 3 * RPB * 32, 0, st>>>(xp, wp, sp, op, N, K, cs, ics); \
   else mxfp6_gemv_kernel<MM, 4, RPB, RELU2><<<grid, 4 * RPB * 32, 0, st>>>(xp, wp, sp, op, N, K, cs, ics); \
 } while (0)
   switch (M) {
-    case 1: LAUNCH6(1); break; case 2: LAUNCH6(2); break;
-    case 3: LAUNCH6(3); break; case 4: LAUNCH6(4); break;
-    case 5: LAUNCH6(5); break; case 6: LAUNCH6(6); break;
-    case 7: LAUNCH6(7); break; case 8: LAUNCH6(8); break;
+    case 1: LAUNCH6(1, 2); break; case 2: LAUNCH6(2, 2); break;
+    case 3: LAUNCH6(3, 2); break; case 4: LAUNCH6(4, 2); break;
+    case 5: LAUNCH6(5, 2); break; case 6: LAUNCH6(6, 2); break;
+    case 7: LAUNCH6(7, 2); break; case 8: LAUNCH6(8, 2); break;
+    // Keep the same split-K reduction with one output row per block.
+    case 9: LAUNCH6(9, 1); break; case 10: LAUNCH6(10, 1); break;
+    case 11: LAUNCH6(11, 1); break; case 12: LAUNCH6(12, 1); break;
   }
 #undef LAUNCH6
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -607,7 +609,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mxfp8_gemv", &mxfp8_gemv, "Streaming sm_121a MXFP8 GEMV for M=1..8");
   m.def("mxfp8_gemv_relu2", &mxfp8_gemv_relu2, "Fused streaming sm_121a MXFP8 GEMV + clamped_relu2 for M=1..8");
   m.def("mxfp8_sparse_col", &mxfp8_sparse_col, "Inline-ballot sparse column-major sm_121a MXFP8 GEMV for M=1..8");
-  m.def("mxfp6_gemv", &mxfp6_gemv, "Packed-6-bit dense GEMV for M=1..8 (Trial 189)");
-  m.def("mxfp6_gemv_relu2", &mxfp6_gemv_relu2, "Packed-6-bit dense GEMV + clamped_relu2 for M=1..8 (Trial 189)");
+  m.def("mxfp6_gemv", &mxfp6_gemv, "Packed-6-bit dense GEMV for M=1..12");
+  m.def("mxfp6_gemv_relu2", &mxfp6_gemv_relu2, "Packed-6-bit dense GEMV + clamped_relu2 for M=1..12");
   m.def("mxfp6_sparse_col", &mxfp6_sparse_col, "Packed-6-bit sparse column-major GEMV for M=1..8 (Trial 189)");
 }
