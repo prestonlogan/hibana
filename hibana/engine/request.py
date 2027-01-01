@@ -65,8 +65,9 @@ class Request(RequestState):
 
     def __post_init__(self):
         if self.params.constraint is not None and self.grammar is None:
-            from hibana.engine.grammar import GrammarState
-            self.grammar = GrammarState(self.params.constraint)
+            from hibana.engine.grammar import GrammarState, TokenBan
+            c = self.params.constraint
+            self.grammar = c if isinstance(c, TokenBan) else GrammarState(c)
 
     @property
     def prefill_len(self) -> int:

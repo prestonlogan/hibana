@@ -38,7 +38,7 @@ from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_
 from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
 from hibana.engine import config as engine_config
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
-from hibana.engine.grammar import Grammars
+from hibana.engine.grammar import Grammars, TokenBan
 from hibana.engine.sampler import InvalidRequest
 from hibana.engine.scheduler import QueueFull, Scheduler
 from hibana.tokenizer import SnapshotTokenizer
@@ -73,6 +73,11 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     markers = media.Markers(tok, vision) if vision is not None else None
     chat_format = getattr(tmpl, "chat_format", "qwen")  # how the target frames a turn (`Target.chat_format`)
     efforts = getattr(tmpl, "efforts", None)  # the template's own effort levels (`Target.template_efforts`)
+
+    # The token that opens a tool call on NemoChonk: `tool_choice` "none" bans it, keeps the tools in the prompt and says
+    # calls are off (`_calls_off`). Without the tools the model still calls ones it used earlier in the chat and makes up
+    # their names; with the ban alone 18 of 96 replies repeated "I will read that file" until max_tokens.
+    call_token = tok.token_to_id("[TOOL_CALLS]") if chat_format == "mistral" else None
 
     chat_tok = tok
     if chat_format == "muse":
@@ -303,9 +308,12 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 if not isinstance(body["add_generation_prompt"], bool):
                     raise InvalidRequest("add_generation_prompt must be a boolean")
                 kwargs["add_generation_prompt"] = body["add_generation_prompt"]
-            tools = None if body.get("tool_choice") == "none" else body.get("tools")  # as /v1/chat/completions renders
+            tools, off = body.get("tools"), body.get("tool_choice") == "none"  # as /v1/chat/completions renders
+            messages = _text_only(messages, images=vision is not None)
+            if off and tools and call_token is not None:
+                messages = _calls_off(messages)
             try:
-                ids, _, _, _ = await _chat_prompt(_text_only(messages, images=vision is not None), tools,
+                ids, _, _, _ = await _chat_prompt(messages, tools if call_token is not None or not off else None,
                                                   thinking, kwargs, boundary=False, decode=False)
             except TemplateError as exc:
                 raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
@@ -461,11 +469,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         messages = _text_only(messages, images=vision is not None)
         kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
         _schema_setting(kwargs, body)
-        tools = None if body.get("tool_choice") == "none" else body.get("tools")  # "none": generate without tool schemas
+        tools = None if body.get("tool_choice") == "none" else body.get("tools")
+        shown = body.get("tools") if call_token is not None else tools  # "none": the prompt keeps them if calls can be banned
         messages, stopped = _guard(messages, body)
+        if shown and not tools:
+            messages = _calls_off(messages)
         if stopped is not None:
             return _chat_stopped(body, refusal_guard.stop_message(stopped))
-        ids, in_reasoning, boundary, prompt_media = await _chat_prompt(messages, tools, thinking, kwargs)
+        ids, in_reasoning, boundary, prompt_media = await _chat_prompt(messages, shown, thinking, kwargs)
         # Without max_tokens (or max_completion_tokens) a reply may run to the end of the context window, as in the
         # OpenAI API, vLLM and SGLang: a fixed default cut off clients that leave it unset (Aider) mid-thought.
         limit = describe.get("context_length", targets.DEFAULT_TARGET.context_length)
@@ -478,6 +489,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         params.message_boundary = boundary
         if spec is not None:
             params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning, thinking)
+        elif shown and not tools:
+            params.constraint = TokenBan((call_token,))
         stop = _stops(body)
         n = body.get("n", 1)
         if type(n) is not int or not 1 <= n <= MAX_CHOICES:
@@ -608,9 +621,12 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         kwargs, thinking = _template_kwargs(body, default_effort, req.thinking, efforts)
         req.thinking = thinking
         tools = None if choice == "none" else req.tools
+        shown = req.tools if call_token is not None else tools
+        if shown and not tools:
+            req.messages = _calls_off(req.messages)
         try:
             ids, in_reasoning, at, prompt_media = await _chat_prompt(
-                req.messages, messages_api.shown_tools(tools, req.deferred), thinking, kwargs, boundary, decode)
+                req.messages, messages_api.shown_tools(shown, req.deferred), thinking, kwargs, boundary, decode)
         except TemplateError as exc:
             raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
         return req, tools, ids, in_reasoning, at, prompt_media
@@ -653,6 +669,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             if not tools:
                 raise InvalidRequest("a tool_choice that requires a call needs tools")
             params.constraint = await asyncio.to_thread(_constraint, forced, tools, in_reasoning, bool(req.thinking))
+        elif req.tools and not tools and call_token is not None:
+            params.constraint = TokenBan((call_token,))
         stop = _stops({"stop": body.get("stop_sequences")})
         ticket = await _submit(ids, params, prompt_media)
         mid = messages_api.new_id("msg")
@@ -825,6 +843,17 @@ def _tool_arguments_as_objects(messages: list[dict]) -> list[dict]:
             message = {**message, "tool_calls": parsed}
         out.append(message)
     return out
+
+
+CALLS_OFF = "[Tool calls are turned off for this reply. Answer now with what you already have, and say what is missing.]"
+
+
+def _calls_off(messages: list[dict]) -> list[dict]:
+    """The conversation with CALLS_OFF at the end of its last message, so the prefix cache keeps everything before it."""
+    *head, last = messages
+    content = last.get("content")
+    return [*head, {**last, "content": [*content, {"type": "text", "text": CALLS_OFF}] if isinstance(content, list) else
+                    f"{content}\n\n{CALLS_OFF}" if content else CALLS_OFF}]
 
 
 def _chat_parser(chat_format: str, in_reasoning: bool, tools: list | None):

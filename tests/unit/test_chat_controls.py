@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from hibana.api.server import create_app
+from hibana.api.server import CALLS_OFF, create_app
+from hibana.engine.grammar import TokenBan
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -332,4 +333,29 @@ def test_tokenize_counts_every_body_form_and_refuses_an_empty_one():
             for bad in ({}, {'model': 'm'}, {'messages': []}, {'prompt': [1, 2]}, {**body, 'add_generation_prompt': 'false'}):
                 response = await client.post('/tokenize', json=bad)
                 assert response.status_code == 400 and response.json()['error']['type'] == 'invalid_request_error', bad
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/messages'])
+@pytest.mark.parametrize('choice', ['none', 'auto'])
+def test_tool_choice_none_bans_nemochonks_call_token_and_keeps_its_tools(path, choice):
+    async def scenario():
+        queue = asyncio.Queue()
+        queue.put_nowait(([2], True, 'stop'))
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        tok = SimpleNamespace(encode=Mock(return_value=[1]), decode=lambda ids, **kwargs: 'ok', token_to_id={'[TOOL_CALLS]': 9}.get)
+        template = SimpleNamespace(render=Mock(return_value='prompt'), chat_format='mistral')
+        app = create_app(engine, tok, template, {})
+        schema = {'type': 'object', 'properties': {}}
+        chat = path.endswith('completions')
+        tools = [{'type': 'function', 'function': {'name': 'run', 'parameters': schema}}] if chat else [{'name': 'run', 'input_schema': schema}]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            response = await client.post(path, json={'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 8, 'tools': tools,
+                                                     'tool_choice': choice if chat else {'type': choice}})
+        assert response.status_code == 200
+        assert template.render.call_args.kwargs['tools'][0]['function']['name'] == 'run'
+        content = template.render.call_args_list[-1].args[0][-1]['content']
+        assert content == ('hi\n\n' + CALLS_OFF if choice == 'none' else 'hi')
+        constraint = engine.submit.await_args.args[1].constraint
+        assert constraint == (TokenBan((9,)) if choice == 'none' else None)
     asyncio.run(scenario())

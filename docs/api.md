@@ -36,7 +36,7 @@ When `HIBANA_MODEL_ALIAS` is set, chat and text completion responses report the 
 | `reasoning_effort` | `none` turns thinking off. `minimal`, `low`, `medium`, `high` turn it on and select the template's reasoning instruction (`low`, `low`, `medium`, `xhigh`; `xhigh` and `max` map to `xhigh`, the default). Omitted or unknown, the server's `HIBANA_REASONING_EFFORT` applies the same way, and with neither, thinking is on at the template's default; `chat_template_kwargs.reasoning_effort` takes precedence. Nemotron's templates have only `medium_effort` (`{reasoning effort: efficient}`): `low` and `medium` set it, `high` keeps full reasoning, and `chat_template_kwargs.medium_effort` takes precedence |
 | `tools` | Tool schemas passed to the template; generated calls are parsed |
 | `tool_choice` omitted/null/`auto` | Unconstrained model choice |
-| `tool_choice: "none"` | Omit tool schemas from the prompt and tool-call parsing |
+| `tool_choice: "none"` | No tool calls: the tool schemas and tool-call parsing are omitted. NemoChonk keeps the schemas, is told that calls are off and never emits its tool-call token |
 | `tool_choice: "required"` / `{"type":"function","function":{"name":...}}` | Constrained: one or more calls to any tool / exactly one call to that tool ([constrained output](#constrained-output)) |
 | `response_format` omitted/null/`{"type":"text"}` | Ordinary text output |
 | `response_format: {"type":"json_object"}` / `{"type":"json_schema","json_schema":{"schema":{...}}}` | Constrained: a JSON object / JSON valid against the schema ([constrained output](#constrained-output)) |
@@ -49,8 +49,9 @@ directory), `speculative.accept_default` (with `accept_soft_gate`: null, or the 
 `accept_margin`), `spec_stats` (rounds, proposed, accepted, emitted, `relaxed_accepts`) and, when
 tracing is on, `scheduler.traces` (records, bytes, `dropped`).
 
-`none` does not install a token constraint;
-it suppresses supplied tool schemas and returns ordinary generated content.
+`none` returns ordinary generated content. It suppresses supplied tool schemas and installs no token constraint,
+except on NemoChonk, which would call tools it used earlier in the chat and make up their names: there the prompt keeps
+the schemas, its last message ends with a note that calls are off, and the token that opens a call is banned.
 Hibana does not execute tools. Clients perform calls and submit subsequent turns.
 
 Thinking content is returned separately as `reasoning_content`; tool calls use
